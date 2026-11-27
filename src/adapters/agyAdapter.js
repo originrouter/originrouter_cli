@@ -10,7 +10,7 @@ import { readConfig } from '../persistence/state.js';
 import { agyPermissionPayload } from './agy/permissionPayload.js';
 import { AgyNativeExecutor } from './agy/nativeExecutor.js';
 import { AgyNativeScreen, agyScreenState } from './agy/nativeScreen.js';
-import { AgyConversationLog, newAgyLogPath } from './agy/conversationLog.js';
+import { AgyConversationLog, agyConversationRoot, newAgyLogPath } from './agy/conversationLog.js';
 import { agyOption, agySessionArguments, replaceAgyFlags } from './agy/nativeLaunch.js';
 import { loadAgyCatalog, agyLaunchSelection, agyEffortVariants, agyFooterConfiguration, agyNativeMenusSupported } from './agy/nativeCatalog.js';
 import { agyQuestions, questionPanel, questionSelection } from './agy/nativeQuestions.js';
@@ -84,6 +84,7 @@ export class AgyAdapter extends TerminalAdapter {
     this.questions = new Map(); this.completedQuestions = new Set();
     this.initialMessage = launch.initialMessage?.replace(/\r\n/g, '\n') ?? null;
     this.home = home;
+    this.summaryDir = home && join(home, '.gemini', 'antigravity-cli');
     this.launchSelection = agyLaunchSelection(this.args, this.home, this.cwd);
     this.startedAt = Date.now();
     const namedId = agyOption(this.args, '--conversation');
@@ -145,9 +146,40 @@ export class AgyAdapter extends TerminalAdapter {
   }
 
   observeConversationLog() {
-    for (const id of this.conversationLog?.read({ since: this.lastHookAt }) || []) {
-      this.bindNativeConversation(id);
+    const ids = this.conversationLog?.read({ since: this.lastHookAt }) || [];
+    if (ids.length) {
+      // The first scan can contain both the initial owner and a later
+      // navigation. Register the original run before considering the final view.
+      for (let i = 0; !this.nativeSessionId && i < ids.length - 1; i++) {
+        this.bindNativeConversation(agyConversationRoot(ids[i], this.summaryDir));
+      }
+      this.foregroundId = ids.at(-1);
+      this.nextIdentityCheck = 0;
+      this.firstHook = null;
     }
+    const candidate = this.foregroundId || this.firstHook?.id;
+    if (!candidate || candidate === this.nativeSessionId || this.switchTarget
+        || Date.now() < (this.nextIdentityCheck || 0)) return;
+    const root = agyConversationRoot(candidate, this.summaryDir, this.nativeSessionId);
+    this.nextIdentityCheck = root ? Infinity : Date.now() + 500;
+    if (!root) return;
+    // A nested panel can identify its owner on startup. Only a foreground
+    // top-level conversation can replace an already established run.
+    if (this.foregroundId) {
+      if (!this.nativeSessionId || root === candidate) this.bindNativeConversation(root);
+    } else if (!this.nativeSessionId && root === candidate) {
+      this.lastHookAt = this.firstHook.at;
+      this.bindNativeConversation(root);
+    }
+  }
+
+  get viewingOtherConversation() {
+    return Boolean(this.foregroundId && this.foregroundId !== this.nativeSessionId);
+  }
+
+  ownsTerminalInput() {
+    this.observeConversationLog();
+    return !this.viewingOtherConversation && !this.switchTarget;
   }
 
   describe() { return { ...super.describe(), runtime: 'agy-pty', structuredSources: ['agy-hooks', 'agy-transcript'] }; }
@@ -266,7 +298,21 @@ export class AgyAdapter extends TerminalAdapter {
     const epoch = this.epoch;
     this.hookServer = await startAgyHookServer({
       timeoutMs: this.timeoutMs,
-      onEvent: payload => epoch === this.epoch && this.onHook(payload),
+      onEvent: async payload => {
+        const id = payload.conversationId;
+        if (payload.hookEventName === 'PreToolUse' && id && id !== this.nativeSessionId) {
+          // A new worker can ask to use a tool before AGY commits its summary.
+          // Keep its request open briefly without applying a different run's policy.
+          for (let i = 0; i < 10 && epoch === this.epoch && !this.disposed && !this.switchTarget; i++) {
+            if (agyConversationRoot(id, this.summaryDir, this.nativeSessionId)) {
+              if (!this.nativeSessionId) this.nextIdentityCheck = 0;
+              break;
+            }
+            await sleep(150);
+          }
+        }
+        return epoch === this.epoch && !this.disposed && this.onHook(payload);
+      },
       delegateTool: payload => payload.toolCall?.name === 'ask_question',
       onPermission: (payload, id) => { if (epoch === this.epoch) this.permission(payload.toolCall || {}, id, this.timeoutMs); },
       onCancel: (id, reason) => {
@@ -290,6 +336,9 @@ export class AgyAdapter extends TerminalAdapter {
     this.conversationLog = new AgyConversationLog({ pid: result.pid, startedAt,
       path: logPath ? resolve(this.cwd || process.cwd(), logPath) : null });
     this.lastHookAt = 0;
+    this.foregroundId = null;
+    this.firstHook = null;
+    this.nextIdentityCheck = 0;
     this.processEpoch = epoch;
     this.pendingEvents.push({ type: 'agent.process.started', provider: 'agy', pid: result.pid, epoch });
     this.pendingEvents.push(this.promptCapabilitiesEvent());
@@ -324,12 +373,18 @@ export class AgyAdapter extends TerminalAdapter {
   }
   onHook(payload) {
     const nativeId = String(payload.conversationId || '');
-    this.observeConversationLog();
-    if (nativeId) {
-      this.lastHookAt = Date.now();
-      this.bindNativeConversation(nativeId);
+    if (nativeId && !this.nativeSessionId && !this.foregroundId && this.firstHook?.id !== nativeId) {
+      this.firstHook = { id: nativeId, at: Date.now() };
+      this.nextIdentityCheck = 0;
     }
-    if (this.switchTarget) return false;
+    this.observeConversationLog();
+    if (this.switchTarget || (!nativeId && this.viewingOtherConversation)) return false;
+    if (nativeId && nativeId !== this.nativeSessionId) {
+      // The broker still routes descendant tool approvals by conversation
+      // and call ID. Their turn, model and step numbers belong to the child.
+      return payload.hookEventName !== 'PreToolUse' || Boolean(this.nativeSessionId
+        && agyConversationRoot(nativeId, this.summaryDir, this.nativeSessionId) === this.nativeSessionId);
+    }
     this.observeInvocationModel(payload.modelName);
     if (payload.hookEventName === 'PreInvocation') {
       this.everInvoked = true;
@@ -384,6 +439,11 @@ export class AgyAdapter extends TerminalAdapter {
   }
   observeScreen(text) {
     if (this.disposed) return;
+    if (!this.ownsTerminalInput()) {
+      this.screenText = text;
+      this.ready = false;
+      return;
+    }
     const actualVersion = this.checkingNativeVersion
       ? text.match(/^\s*Antigravity CLI (\d+\.\d+\.\d+)\b/m)?.[1] : null;
     if (actualVersion) this.checkingNativeVersion = false;
@@ -442,7 +502,7 @@ export class AgyAdapter extends TerminalAdapter {
     this.observeConversationLog();
     if (!nativeId || this.nativeSessionId !== nativeId || !title || /[\x00-\x1f\x7f-\x9f]/.test(title)
         || this.state !== 'idle' || !this.ready || this.busy || this.userTyping || this.disposed
-        || this.switchTarget || this.reconfiguring || this.pendingConfiguration || this.inputTransaction
+        || this.viewingOtherConversation || this.switchTarget || this.reconfiguring || this.pendingConfiguration || this.inputTransaction
         || this.inFlightMessage || this.messages.length || this.questions.size || this.hookServer?.pending.size
         || !this.executor || !isCurrent()) return false;
     this.inputTransaction = true;
@@ -464,7 +524,9 @@ export class AgyAdapter extends TerminalAdapter {
       return false;
     };
     if (this.disposed) return refuse('native_session_stopped');
+    this.observeConversationLog();
     if (this.switchTarget) return refuse('native_session_switching');
+    if (this.viewingOtherConversation) return refuse('native_panel');
     if (this.queueUnavailable) return refuse('native_queue_unavailable');
     if (id && this.unconfirmedIds?.has(id)) return refuse('native_delivery_uncertain');
     if (id && (this.messageIds ||= new Set()).has(id)) return true;
@@ -533,7 +595,7 @@ export class AgyAdapter extends TerminalAdapter {
   async pump() {
     if (this.pumping || this.disposed || this.queueUnavailable || !this.executor) return;
     if (this.pendingConfiguration || this.messages.length) this.observeConversationLog();
-    if (this.switchTarget || this.queueBindingPending) return;
+    if (this.viewingOtherConversation || this.switchTarget || this.queueBindingPending) return;
     this.completeQuestions();
     if (this.ready && !this.models.length && this.catalogEnv && !this.refreshingCatalog && Date.now() - (this.catalogRefreshedAt || 0) > 30000) {
       this.refreshCatalog();
@@ -559,7 +621,12 @@ export class AgyAdapter extends TerminalAdapter {
         // echo of the same text when it lands.
         (this.suppressedUserTexts ||= []).push(entry.text);
         if (this.suppressedUserTexts.length > 16) this.suppressedUserTexts.shift();
-        this.pendingEvents.push({ type: 'user.text', provider: 'agy', text: entry.text });
+        this.pendingEvents.push({
+          type: 'user.text',
+          provider: 'agy',
+          text: entry.text,
+          ...(entry.id ? { eventId: `local-message-${entry.id}` } : {}),
+        });
       } catch {
         this.markDeliveryUncertain('native_input_write_failed');
         return;
@@ -629,6 +696,7 @@ export class AgyAdapter extends TerminalAdapter {
     executor?.write(data); return true;
   }
   onTerminalInput(data) {
+    if (!this.ownsTerminalInput()) return;
     const input = observeAgyLocalInput(this, data);
     // Same early-emission as the remote path: the editor draft is still on
     // screen while the Enter keystroke is delivered, so capture it before the
@@ -669,7 +737,7 @@ export class AgyAdapter extends TerminalAdapter {
       responseId: `native-${request.interactionId}`, action: 'submit', response: {}, decisionSource: 'native_terminal' });
   }
   async answerQuestion(entry, payload) {
-    if (this.inputTransaction || entry.epoch !== this.epoch || !this.executor) return false;
+    if (!this.ownsTerminalInput() || this.inputTransaction || entry.epoch !== this.epoch || !this.executor) return false;
     if (payload.action === 'cancel' || payload.action === 'deny') { this.executor.interrupt(); this.onInterrupt(); return true; }
     let answers;
     try { answers = entry.questions.map(q => questionSelection(q, payload.response?.answers?.[q.id])); }
@@ -677,7 +745,8 @@ export class AgyAdapter extends TerminalAdapter {
     this.inputTransaction = true;
     let timer;
     const confirmed = new Promise(resolve => { entry.done = resolve; });
-    const active = () => !this.disposed && entry.epoch === this.epoch && this.questions.get(entry.id) === entry;
+    const active = () => !this.disposed && entry.epoch === this.epoch
+      && this.questions.get(entry.id) === entry && this.ownsTerminalInput();
     const write = key => {
       if (!active()) throw new Error('native_question_no_longer_pending');
       this.executor.write(key);

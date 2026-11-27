@@ -81,9 +81,10 @@ export class TmuxExecutor {
     tmux(["send-keys", "-t", this.sessionName, ...parts]).catch(() => {});
   }
 
-  async submitMessage(data) {
-    if (!this.sessionName) return;
-    await tmux(["send-keys", "-t", this.sessionName, "-l", String(data || "")]);
+  async submitMessage(data, { bracketedPaste = false } = {}) {
+    if (!this.sessionName) return false;
+    const text = String(data || "");
+    await tmux(["send-keys", "-t", this.sessionName, "-l", bracketedPaste ? `\x1b[200~${text}\x1b[201~` : text]);
     await tmux(["send-keys", "-t", this.sessionName, "Enter"]);
   }
 

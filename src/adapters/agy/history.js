@@ -115,20 +115,96 @@ export function agyTranscriptModel(text) {
   return model;
 }
 
+const MAX_HISTORY_TEXT_CHARS = 64000;
+const MAX_HISTORY_THINKING_CHARS = 8192;
+const MAX_HISTORY_TOOL_CONTENT_CHARS = 4096;
+const MAX_HISTORY_PAGE_BYTES = 96000;
+
+function sliceWellFormed(value, maxChars) {
+  const text = String(value ?? '');
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function compactAgyHistoryItem(item) {
+  if (item.event) {
+    if (item.event.type === 'agent.tool_call.end') {
+      const content = typeof item.event.content === 'string'
+        ? sliceWellFormed(item.event.content, MAX_HISTORY_TOOL_CONTENT_CHARS)
+        : item.event.content;
+      const error = typeof item.event.error === 'string'
+        ? sliceWellFormed(item.event.error, MAX_HISTORY_TOOL_CONTENT_CHARS)
+        : item.event.error;
+      if (content === item.event.content && error === item.event.error) return item;
+      return {
+        ...item,
+        event: {
+          ...item.event,
+          ...(typeof content === 'string' ? { content } : {}),
+          ...(typeof error === 'string' ? { error } : {}),
+        },
+      };
+    }
+    if (item.event.type === 'agent.thinking' && typeof item.event.text === 'string') {
+      const text = sliceWellFormed(item.event.text, MAX_HISTORY_THINKING_CHARS);
+      return text === item.event.text
+        ? item
+        : { ...item, event: { ...item.event, text } };
+    }
+    return item;
+  }
+  if (typeof item.text === 'string') {
+    const text = sliceWellFormed(item.text, MAX_HISTORY_TEXT_CHARS);
+    return text === item.text ? item : { ...item, text };
+  }
+  return item;
+}
+
+// Re-reading and re-parsing a large transcript on every older-page request
+// burns CPU and stalls pagination. Cache the compacted timeline against the
+// file's (path, size, mtimeMs) — the same contract as Claude history.
+let cachedAgyTranscript = null;
+
+function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs) {
+  if (cachedAgyTranscript
+      && cachedAgyTranscript.transcriptPath === transcriptPath
+      && cachedAgyTranscript.size === size
+      && cachedAgyTranscript.mtimeMs === mtimeMs) {
+    return cachedAgyTranscript.items;
+  }
+  const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
+  const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8')).map((item, sequence) =>
+    compactAgyHistoryItem({
+      ...item,
+      sequence,
+      messageId: `${nativeId}:${item.id}`,
+      ...(item.event ? { event: { ...item.event, eventId: `${nativeId}:${item.id}` } } : {}),
+    }),
+  );
+  cachedAgyTranscript = { transcriptPath, size, mtimeMs, items };
+  return items;
+}
+
 export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50 } = {}) {
   if (!transcriptPath || !existsSync(transcriptPath)) return { messages: [], nextCursor: null, hasMore: false };
-  if (statSync(transcriptPath).size > 32 * 1024 * 1024) throw new Error('Antigravity transcript exceeds the local history size limit');
-  const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
-  const all = agyTranscriptItems(readFileSync(transcriptPath, 'utf8')).map((item, sequence) => ({ ...item, sequence,
-    messageId: `${nativeId}:${item.id}`, ...(item.event ? { event: { ...item.event, eventId: `${nativeId}:${item.id}` } } : {}) }));
-  const end = beforeCursor == null ? all.length : Math.max(0, Math.min(all.length, Number(beforeCursor) || 0));
+  const stat = statSync(transcriptPath);
+  if (stat.size > 32 * 1024 * 1024) throw new Error('Antigravity transcript exceeds the local history size limit');
+  const all = parsedAgyHistoryItemsFor(transcriptPath, stat.size, stat.mtimeMs);
+  const end = beforeCursor != null && beforeCursor !== '' && Number.isFinite(Number(beforeCursor))
+    ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
+    : all.length;
   const minimum = Math.max(0, end - Math.min(100, Math.max(1, Number(limit) || 50)));
   const messages = [];
   let bytes = 0, start = end;
   for (let i = end - 1; i >= minimum; i--) {
-    const item = { ...all[i], ...(all[i].text ? { text: all[i].text.slice(0, 64000) } : {}) };
+    const item = all[i];
     const size = Buffer.byteLength(JSON.stringify(item));
-    if (messages.length && bytes + size > 96000) break;
+    if (messages.length && bytes + size > MAX_HISTORY_PAGE_BYTES) break;
     messages.unshift(item); bytes += size; start = i;
   }
   return { messages, nextCursor: start ? String(start) : null, hasMore: start > 0 };

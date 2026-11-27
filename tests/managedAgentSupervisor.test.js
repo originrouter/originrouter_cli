@@ -223,6 +223,93 @@ for (const agentType of ["claude", "codex"]) {
   ));
   child.emit("exit", 0, null);
 }
+
+// Verify that an already-authorized protected workspace can be launched by
+// absolute path without tripping the raw-path preflight, while an unauthorized
+// protected path is still rejected before touching the filesystem.
+{
+  const fakeProtectedPath = join(
+    process.env.HOME || "/Users/tester",
+    "Desktop",
+    "authorized-demo-workspace",
+  );
+  const protectedCatalog = {
+    getLaunchReceipt: () => null,
+    getRegisteredWorkspaceWithoutFilesystem(path) {
+      if (path === fakeProtectedPath) {
+        return {
+          workspace_id: "ws-protected-auth",
+          device_id: "device-1",
+          display_name: "authorized-demo-workspace",
+          canonical_path: fakeProtectedPath,
+          trusted: true,
+          unattended_authorized_at: "2026-11-27T00:00:00.000Z",
+          unattended_authorization_subject: process.execPath,
+        };
+      }
+      return null;
+    },
+    getWorkspace(ref) {
+      if (ref === fakeProtectedPath) {
+        return {
+          workspace_id: "ws-protected-auth",
+          device_id: "device-1",
+          display_name: "authorized-demo-workspace",
+          canonical_path: workspace.canonical_path,
+          trusted: true,
+          unattended_authorized_at: "2026-11-27T00:00:00.000Z",
+          unattended_authorization_subject: process.execPath,
+        };
+      }
+      return null;
+    },
+    upsertSession() {},
+    recordLaunchReceipt() {},
+    finishSession() {},
+  };
+  const protectedSupervisor = new ManagedAgentSupervisor({
+    catalog: protectedCatalog,
+    deviceId: "device-1",
+    relayUrl: "https://relay.example.test",
+    nodePath: "/usr/bin/node",
+    binPath: "/opt/originrouter/bin/originrouter.js",
+    spawnFn(command, args, options) {
+      const c = new EventEmitter();
+      c.pid = 5432;
+      c.unref = () => {};
+      spawns.push({ command, args, options });
+      queueMicrotask(() => c.emit("spawn"));
+      return c;
+    },
+  });
+  const okAuthorized = await protectedSupervisor.start({
+    launchId: "launch-protected-authorized",
+    sessionId: "session-protected-authorized",
+    conversationId: "conv-protected-authorized",
+    runId: "run-protected-authorized",
+    agentType: "claude",
+    workspaceId: fakeProtectedPath,
+  });
+  assert.equal(okAuthorized.accepted, true);
+  assert.equal(okAuthorized.workspaceId, "ws-protected-auth");
+
+  const unauthorizedProtectedPath = join(
+    process.env.HOME || "/Users/tester",
+    "Desktop",
+    "unauthorized-demo-workspace",
+  );
+  await assert.rejects(
+    protectedSupervisor.start({
+      launchId: "launch-protected-unauthorized",
+      sessionId: "session-protected-unauthorized",
+      conversationId: "conv-protected-unauthorized",
+      runId: "run-protected-unauthorized",
+      agentType: "claude",
+      workspaceId: unauthorizedProtectedPath,
+    }),
+    (error) => Boolean(error.code) && error.code !== "WORKSPACE_NOT_FOUND",
+  );
+}
 catalog.close();
 
 console.log("managed Agent supervisor tests ok");

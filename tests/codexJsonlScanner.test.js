@@ -168,7 +168,77 @@ assert.equal(findCodexTranscript({
   cwd: "/exec/repo",
   startedAt: Date.now() - 5000,
 }), execPath);
+const childPath = join(sessionDir, "child.jsonl");
+writeFileSync(childPath, JSON.stringify({
+  type: "session_meta",
+  payload: { id: "worker", session_id: "primary", cwd: "/still-starting", originator: "codex-tui",
+    parent_thread_id: "primary", source: { subagent: { thread_spawn: { parent_thread_id: "primary" } } } },
+}) + "\n");
+const fallback = new CodexJsonlScanner({ cwd: "/still-starting", startedAt: Date.now() });
+assert.deepEqual(fallback.scan(), []);
+assert.equal(findCodexTranscript({ cwd: "/still-starting", startedAt: fallback.startedAt, sessionId: "primary" }), null);
+assert.equal(findCodexTranscript({ cwd: "/still-starting", startedAt: fallback.startedAt, sessionId: "worker" }), childPath);
+const primaryPath = join(sessionDir, "primary.jsonl");
+writeFileSync(primaryPath, JSON.stringify({
+  type: "session_meta", payload: { id: "primary", cwd: "/still-starting", originator: "codex-tui", source: "cli" },
+}) + "\n");
+assert.deepEqual(fallback.scan().map(event => event.sessionId), ["primary"]);
+assert.equal(mapCodexJsonLine(JSON.stringify({ type: "session_meta",
+  payload: { session_id: "primary", id: "fork", forked_from_id: "primary" } }))[0].sessionId, "fork");
 if (originalCodexHome == null) delete process.env.CODEX_HOME;
 else process.env.CODEX_HOME = originalCodexHome;
+
+// Large tool outputs must be compacted on history pages and pages must obey
+// the 96KB E2EE budget so dialogue turns fit alongside tool calls.
+{
+  const heavyPath = join(dir, "heavy-rollout.jsonl");
+  const bigOut = "z".repeat(45_000);
+  const heavyLines = [
+    { timestamp: "2026-07-17T00:00:01Z", type: "event_msg", payload: { type: "user_message", message: "check files" } },
+    { timestamp: "2026-07-17T00:00:02Z", type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec", arguments: { cmd: "cat a" } } },
+    { timestamp: "2026-07-17T00:00:03Z", type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: bigOut } },
+    { timestamp: "2026-07-17T00:00:04Z", type: "response_item", payload: { type: "function_call", call_id: "c2", name: "exec", arguments: { cmd: "cat b" } } },
+    { timestamp: "2026-07-17T00:00:05Z", type: "response_item", payload: { type: "function_call_output", call_id: "c2", output: [{ type: "input_text", text: bigOut }] } },
+    { timestamp: "2026-07-17T00:00:06Z", type: "response_item", payload: { type: "function_call", call_id: "c3", name: "exec", arguments: { cmd: "cat c" } } },
+    { timestamp: "2026-07-17T00:00:07Z", type: "response_item", payload: { type: "function_call_output", call_id: "c3", output: { stdout: bigOut } } },
+    { timestamp: "2026-07-17T00:00:08Z", type: "event_msg", payload: { type: "agent_message", message: "all good" } },
+  ];
+  writeFileSync(heavyPath, heavyLines.map(JSON.stringify).join("\n"));
+  const page = readCodexConversationHistory(heavyPath, { limit: 50 });
+  const dialogue = page.messages.filter((m) => m.role !== "event").map((m) => m.text);
+  assert.deepEqual(dialogue, ["check files", "all good"]);
+  const toolEnds = page.messages.filter((m) => m.event?.type === "agent.tool_call.end");
+  assert.equal(toolEnds.length, 3);
+  assert.ok(typeof toolEnds[0].event.content === "string" && toolEnds[0].event.content.length <= 4096);
+  assert.ok(Array.isArray(toolEnds[1].event.content) && toolEnds[1].event.content[0].text.length <= 4096);
+  assert.ok(typeof toolEnds[2].event.content === "string" && toolEnds[2].event.content.length <= 4096);
+  const encodedBytes = page.messages.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0);
+  assert.ok(encodedBytes <= 96 * 1024);
+
+  // Many large prose messages still paginate under 96KB.
+  const multiPagePath = join(dir, "multi-page.jsonl");
+  const manyLines = Array.from({ length: 8 }, (_, idx) => ({
+    timestamp: `2026-07-17T00:00:${String(idx).padStart(2, "0")}Z`,
+    type: "event_msg",
+    payload: { type: "agent_message", message: `${idx}:${"m".repeat(25_000)}` },
+  }));
+  writeFileSync(multiPagePath, manyLines.map(JSON.stringify).join("\n"));
+  const firstPage = readCodexConversationHistory(multiPagePath, { limit: 50 });
+  assert.equal(firstPage.hasMore, true);
+  assert.ok(firstPage.nextCursor !== null);
+  const firstPageBytes = firstPage.messages.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0);
+  assert.ok(firstPageBytes <= 96 * 1024);
+
+  // Appending invalidates the (path, size, mtimeMs) parse cache.
+  writeFileSync(
+    heavyPath,
+    [
+      ...heavyLines,
+      { timestamp: "2026-07-17T00:00:09Z", type: "event_msg", payload: { type: "user_message", message: "follow up" } },
+    ].map(JSON.stringify).join("\n"),
+  );
+  const refreshed = readCodexConversationHistory(heavyPath, { limit: 50 });
+  assert.equal(refreshed.messages.at(-1)?.text, "follow up");
+}
 
 console.log("codex jsonl scanner tests ok");

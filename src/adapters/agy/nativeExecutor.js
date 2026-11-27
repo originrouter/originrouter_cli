@@ -67,10 +67,12 @@ export class AgyNativeExecutor {
   }
   write(data) { if (!this.stopped) this.child?.write(data); }
   async submitMessage(text) {
-    if (this.stopped || !this.child || this.restarting) return false;
+    if (this.stopped || !this.child || this.restarting || this.adapter.ownsTerminalInput?.() === false) return false;
     const child = this.child, epoch = this.epoch, generation = this.inputGeneration || 0;
     child.write(String(text || ''));
     await new Promise(resolve => setTimeout(resolve, 30));
+    // Neither Enter nor kill-line belongs in a panel opened after the paste.
+    if (this.adapter.ownsTerminalInput?.() === false) return false;
     if (this.stopped || this.child !== child || epoch !== this.epoch || generation !== (this.inputGeneration || 0)) {
       // The text is already in the native editor but Enter will never follow;
       // leaving it there means the next submission appends to stale text.

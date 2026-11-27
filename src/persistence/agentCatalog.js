@@ -89,6 +89,23 @@ export class AgentCatalog {
         value TEXT NOT NULL
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS agent_conversation_deletions (
+        conversation_id TEXT PRIMARY KEY,
+        agent_type TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        local_cleaned INTEGER NOT NULL DEFAULT 0,
+        pending_cloud INTEGER NOT NULL DEFAULT 0,
+        next_cloud_attempt INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS agent_conversation_deletion_aliases (
+        kind TEXT NOT NULL,
+        identifier TEXT NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES agent_conversation_deletions(conversation_id),
+        PRIMARY KEY (kind, identifier)
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS agent_catalog_insert_queue (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         conversation_id TEXT NOT NULL
@@ -448,7 +465,7 @@ export class AgentCatalog {
     const migrate = this.db.transaction(() => {
       for (const record of Array.isArray(records) ? records : []) {
         const sessionId = safeText(record?.sessionId, 64);
-        if (!sessionId) continue;
+        if (!sessionId || this.isDeletedIdentity({ sessionId })) continue;
         this.upsertSession({
           sessionId,
           conversationId: sessionId,
@@ -770,6 +787,20 @@ export class AgentCatalog {
     return this.db.transaction(() => this._upsertSession(payload)).immediate();
   }
 
+  isDeletedIdentity({ conversationId, sessionId, agent, nativeSessionId } = {}) {
+    const query = this.db.prepare(`SELECT 1 FROM agent_conversation_deletion_aliases
+      WHERE kind = ? AND identifier = ?`);
+    return Boolean((conversationId && query.get("conversation", conversationId))
+      || (sessionId && query.get("session", sessionId))
+      || (agent && nativeSessionId && query.get(`native:${agent.toLowerCase()}`, nativeSessionId)));
+  }
+
+  requireUndeletedIdentity(identity) {
+    if (this.isDeletedIdentity(identity)) {
+      throw Object.assign(new Error("Agent conversation was deleted"), { code: "agent_conversation_deleted" });
+    }
+  }
+
   _upsertSession(payload) {
     const sessionId = safeText(payload.sessionId || payload.originrouterSessionId, 64);
     if (!sessionId) throw new Error("sessionId is required");
@@ -815,6 +846,8 @@ export class AgentCatalog {
     // says nothing about the provider's id does not unbind the conversation
     // from it.
     const effectiveNative = nativeSessionId || labelled?.native_session_id || "";
+    this.requireUndeletedIdentity({ conversationId: requestedConversationId, sessionId,
+      agent: effectiveAgent, nativeSessionId: effectiveNative });
     // The conversation that already holds this provider conversation, with
     // the rows that named it folded into one.
     const owner = effectiveNative

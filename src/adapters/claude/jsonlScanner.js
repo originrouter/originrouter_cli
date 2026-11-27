@@ -1,3 +1,4 @@
+import { completeJsonlChunk } from "../../utils/jsonl.js";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +12,7 @@ export function getClaudeProjectPath(cwd) {
   return join(claudeConfigDir, "projects", projectId);
 }
 
-/// The marker Claude Code writes into its transcript when the reader stops a
-/// turn from the terminal (Ctrl+C).
-///
-/// The text is the CLI's own, and it is the only trace of the interrupt: no
-/// terminal event reaches the device when the reader presses the key in the
-/// terminal. So the marker has to be read for what it is — the end of a turn.
+// Transcript fallback for Claude versions or runs without a turn-completion hook.
 export function isInterruptMarker(text) {
   const value = String(text || "").trim();
   return (
@@ -162,8 +158,8 @@ export class ClaudeJsonlScanner {
     const previous = this.fileOffset;
     if (text.length <= previous) return [];
 
-    const newContent = text.slice(previous);
-    this.fileOffset = text.length;
+    const newContent = completeJsonlChunk(text, previous);
+    this.fileOffset += newContent.length;
 
     const events = [];
     for (const line of newContent.split("\n")) {

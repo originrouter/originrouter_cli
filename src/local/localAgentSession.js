@@ -1,6 +1,7 @@
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { createAgentPermissionStateTracker } from "../runtime/agentPermissionStateTracker.js";
 import { AgentCatalog, isCurrentNativeRename } from '../persistence/agentCatalog.js';
+import { checkNativeAgentResume } from '../agent/agentConversationDeletion.js';
 import { agyOption } from '../adapters/agy/nativeLaunch.js';
 import { findLiveAgySession } from '../adapters/agy/conversationLog.js';
 import { agyTranscriptPath } from '../adapters/agy/history.js';
@@ -181,6 +182,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const requestedResumeId = agent === 'agy' ? agyOption(passthrough, '--conversation') : parseResumeArgv(passthrough);
   const findLiveSession = agent === 'agy' ? findLiveAgySession : findLiveClaudeSession;
   if (requestedResumeId) {
+    checkNativeAgentResume(relayAccount.stateDir, agent, requestedResumeId);
     const holder = findLiveSession(requestedResumeId);
     if (holder) {
       process.stderr.write(`${conversationAlreadyOpenMessage({ holder, agent })}\n`);
@@ -510,6 +512,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const observeNativeSessionId = (nextId, { transcriptPath = null } = {}) => {
     const id = String(nextId || "").trim().slice(0, 191);
     if (!id) return null;
+    if (id !== runNativeSessionId) {
+      try {
+        checkNativeAgentResume(relayAccount.stateDir, agent, id);
+      } catch (error) {
+        void refuseConversationOpen({ reason: error.message });
+        return null;
+      }
+    }
     if (!runNativeSessionId) {
       try {
         if (!requestedResumeId) tryAdoptPermissionForConversation(id);
@@ -1010,8 +1020,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       });
   };
   let structuredScanTail = Promise.resolve();
+  let queuedScan = null;
   const drainStructuredEvents = () => {
+    if (queuedScan) return queuedScan;
     const pending = structuredScanTail.then(async () => {
+      queuedScan = null;
       if (handoverStarted || typeof adapter.scanStructuredEvents !== "function") return;
       for (const event of adapter.scanStructuredEvents()) {
         let displayEvent = event;
@@ -1095,6 +1108,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         }
       }
     });
+    queuedScan = pending;
     structuredScanTail = pending.catch(() => {});
     return pending;
   };
@@ -1377,6 +1391,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   if (typeof adapter.beforeStart === "function") {
     try {
       await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, relayClient, send,
+        onEventsReady: () => {
+          if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
+        },
         interactions, resolveInteraction: payload => interactions.resolve(payload),
         // Adapter notices share the terminal with the pumped PTY stream. Flush
         // first so a notice lands after the frames already emitted, never
@@ -1577,6 +1594,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     throw error;
   });
   agentChildPid = started.pid ?? null;
+  adapter.setChildPid?.(agentChildPid);
   if (runtime === 'agy-acp') {
     initialModeStatus = adapter.modeStatusEvent();
     modeList = initialModeStatus.availableModes;
@@ -1609,6 +1627,16 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     runtime,
     executor: started.executor,
   });
+  const messageRefusal = (payload, applied, ctx) => {
+    if (applied !== false) return {};
+    const rejectedMessage = String(payload.message || '');
+    if (ctx?.messageRefusal) return { reason: ctx.messageRefusal, rejectedMessage };
+    if (agent !== 'agy') return {};
+    const reason = adapter.messageRefusalReason?.(payload.messageId || payload.commandId)
+      || 'Antigravity is not ready for this input.';
+    return { reason, rejectedMessage };
+  };
+
   localAgentBridge = new LocalAgentBridgeClient({
     stateDir,
     sessionId,
@@ -1650,7 +1678,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         applied = renameApplied !== null
           ? renameApplied
           : await handleRemoteEvent(payload, commandCtx);
-        if (payload?.type === "agent.command") {
+        if (payload?.type === "agent.command" || payload?.type === "agent.message") {
           // Fold the primitives' own refusal word into the result emitted
           // below — a busy terminal says turn_in_progress, not unsupported.
           agentCommandCtx = commandCtx;
@@ -1675,9 +1703,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           messageId: payload.messageId || payload.commandId,
           accepted: applied !== false,
           ...(adapter.describe().runtime === 'agy-pty' && applied !== false ? { deliveryState: 'queued' } : {}),
-          ...(agent === 'agy' && applied === false ? { reason: adapter.describe().runtime === 'agy-pty'
-            ? adapter.messageRefusalReason(payload.messageId || payload.commandId) : 'Antigravity is not ready for this input.',
-            rejectedMessage: String(payload.message || '') } : {}),
+          ...messageRefusal(payload, applied, agentCommandCtx),
         });
       }
       if (payload?.type === 'agent.supervisor.interrupt') {
@@ -1866,6 +1892,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     return;
   }
   if (typeof adapter.scanStructuredEvents === "function") {
+    void drainStructuredEvents().catch(() => {});
     scanTimer = setInterval(() => {
       void drainStructuredEvents();
     }, 1000);
@@ -1889,6 +1916,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
 
   process.stdout.on("resize", () => {
     executor.resize(process.stdout.columns || 100, process.stdout.rows || 30);
+    if (agent === "claude") adapter.resizeScreen?.(process.stdout.columns || 100, process.stdout.rows || 30);
     send("terminal.resize.local", {
       cols: process.stdout.columns || 100,
       rows: process.stdout.rows || 30,
@@ -1995,9 +2023,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         messageId: payload.messageId,
         accepted: applied !== false,
         ...(adapter.describe().runtime === 'agy-pty' && applied !== false ? { deliveryState: 'queued' } : {}),
-        ...(agent === 'agy' && applied === false ? { reason: adapter.describe().runtime === 'agy-pty'
-          ? adapter.messageRefusalReason(payload.messageId || payload.commandId) : 'Antigravity is not ready for this input.',
-          rejectedMessage: String(payload.message || '') } : {}),
+        ...messageRefusal(payload, applied, commandCtx),
       });
     }
     if (payload?.type === "agent.command") {

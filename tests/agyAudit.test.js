@@ -111,6 +111,19 @@ test('an old physical PTY error cannot report a new logical session failure', as
   assert.deepEqual(errors, ['current error']);
 });
 
+test('changing to a subagent panel after paste does not send Enter into its editor', async () => {
+  const writes = [];
+  let parentVisible = true;
+  const executor = new AgyNativeExecutor({ ownsTerminalInput: () => parentVisible }, () => ({
+    start: async () => ({ pid: 123 }), write: key => writes.push(key),
+  }));
+  await executor.start({ onOutput() {} });
+  const sent = executor.submitMessage('parent draft');
+  parentVisible = false;
+  assert.equal(await sent, false);
+  assert.deepEqual(writes, ['parent draft']);
+});
+
 test('an interrupt between paste and Enter never submits the cancelled draft afterwards', async () => {
   const writes = [];
   const child = { async start() { return { pid: 123 }; }, write: x => writes.push(x), interrupt: () => writes.push('interrupt') };
@@ -142,7 +155,7 @@ test('exact resume after a model switch removes the old latest-conversation sele
 });
 
 test('native live tool events and restored history redact credential fields', () => {
-  const a = new AgyAdapter();
+  const a = new AgyAdapter({ args: ['--conversation', 'native'] });
   const args = { Path: '/workspace/file', nested: { api_key: 'PRIVATE_MARKER' } };
   try {
     a.onHook({ conversationId: 'native', hookEventName: 'PreToolUse', stepIdx: 1,

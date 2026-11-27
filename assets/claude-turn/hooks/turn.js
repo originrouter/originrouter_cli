@@ -1,0 +1,19 @@
+async function report($, turnId, phase) {
+  const port = await $.env.get("ORIGINROUTER_CLAUDE_TURN_PORT");
+  if (!port || !/^\d+$/.test(port)) return;
+  await $.http.fetch("http://127.0.0.1:" + port + "/hook/event", {
+    method: "POST",
+    body: JSON.stringify({ hook_event_name: "OriginRouterTurn", turnId, phase }),
+  });
+}
+
+export function register(on) {
+  on("turn.start", async ($, event, next) => {
+    if (!event.agentId) await report($, event.turnId, "start").catch(() => {});
+    return next(event);
+  });
+  on("turn.complete", async ($, event, next) => {
+    if (!event.agentId) await report($, event.turnId, event.reason).catch(() => {});
+    return next(event);
+  });
+}

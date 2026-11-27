@@ -429,6 +429,7 @@ export class ExternalAgentRegistry {
   register(payload) {
     const sessionId = safeText(payload?.sessionId, 64);
     if (!sessionId) throw new Error("sessionId is required");
+    this.catalog?.requireUndeletedIdentity?.({ ...payload, sessionId });
     const existing = this.sessions.get(sessionId);
     if (conflictsWithAgyRun(existing, payload)) return this.project(existing);
     const incomingConversationId = safeText(payload?.conversationId, 96);
@@ -642,6 +643,10 @@ export class ExternalAgentRegistry {
       }
       this.adoptConversationTitle(session, conversation);
     } catch (error) {
+      if (error.code === "agent_conversation_deleted") {
+        this.sessions.delete(sessionId);
+        throw error;
+      }
       // The catalog refused the write. The run still works — it is the
       // App's view of the conversation that is degraded — but a failure
       // that is not reported is a failure nobody can fix.
@@ -660,6 +665,7 @@ export class ExternalAgentRegistry {
   update(sessionId, payload = {}) {
     const session = this.require(sessionId);
     if (conflictsWithAgyRun(session, payload)) return this.project(session);
+    this.catalog?.requireUndeletedIdentity?.({ ...session, ...payload, sessionId });
     this.noteWrapperContact(sessionId);
     const nextConversationId = safeText(payload.conversationId, 96);
     // A run that now holds a different conversation starts over: the events
@@ -998,6 +1004,10 @@ export class ExternalAgentRegistry {
     const events = [];
     let cursor = Number(after) || 0;
     for (const session of this.sessions.values()) {
+      if (this.catalog?.isDeletedIdentity?.(session)) {
+        this.sessions.delete(session.sessionId);
+        continue;
+      }
       if (wanted && !wanted.has(session.sessionId)) continue;
       for (const event of session.events) {
         const eventCursor = Number(event.localCursor || 0);
@@ -1133,11 +1143,12 @@ export class ExternalAgentRegistry {
 
   list({ includeCollaboration = true } = {}) {
     this.expireStale();
-    return Array.from(this.sessions.values())
-      .filter((session) => includeCollaboration || session.sessionKind !== "collaboration")
-      .map((session) =>
-      this.project(session),
-      );
+    const rows = [];
+    for (const session of this.sessions.values()) {
+      if (this.catalog?.isDeletedIdentity?.(session)) this.sessions.delete(session.sessionId);
+      else if (includeCollaboration || session.sessionKind !== "collaboration") rows.push(this.project(session));
+    }
+    return rows;
   }
 
   expireStale() {
@@ -1293,6 +1304,10 @@ export class ExternalAgentRegistry {
 
   require(sessionId) {
     const session = this.sessions.get(String(sessionId || ""));
+    if (this.catalog?.isDeletedIdentity?.(session || { sessionId })) {
+      this.sessions.delete(String(sessionId));
+      throw Object.assign(new Error("Agent conversation was deleted"), { code: "agent_conversation_deleted" });
+    }
     if (!session) {
       const error = new Error("unknown local agent session");
       error.code = "SESSION_NOT_FOUND";

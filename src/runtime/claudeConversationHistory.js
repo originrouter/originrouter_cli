@@ -9,6 +9,59 @@ const MAX_LIMIT = 100;
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 const MAX_PAGE_BYTES = 96 * 1024;
 const MAX_MESSAGE_BYTES = 64 * 1024;
+const MAX_TOOL_RESULT_CHARS = 4096;
+
+function sliceWellFormed(value, maxChars) {
+  const text = String(value ?? "");
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function compactToolResultContent(content) {
+  if (typeof content === "string") {
+    return sliceWellFormed(content, MAX_TOOL_RESULT_CHARS);
+  }
+  if (Array.isArray(content)) {
+    let remaining = MAX_TOOL_RESULT_CHARS;
+    const compacted = [];
+    for (const block of content) {
+      if (remaining <= 0) break;
+      if (block?.type === "text") {
+        const text = sliceWellFormed(block.text || "", remaining);
+        compacted.push({ type: "text", text });
+        remaining -= text.length;
+      } else {
+        const encoded = JSON.stringify(block);
+        if (encoded && encoded.length > remaining) break;
+        compacted.push(block);
+        remaining -= encoded ? encoded.length : 0;
+      }
+    }
+    return compacted;
+  }
+  if (content && typeof content === "object") {
+    try {
+      const encoded = JSON.stringify(content);
+      if (encoded && encoded.length > MAX_TOOL_RESULT_CHARS) {
+        return sliceWellFormed(encoded, MAX_TOOL_RESULT_CHARS);
+      }
+    } catch {
+      return "[unavailable]";
+    }
+  }
+  return content;
+}
+
+function compactHistoryEvent(event) {
+  if (event?.type !== "agent.tool_call.end") return event;
+  const content = compactToolResultContent(event.content);
+  return content === event.content ? event : { ...event, content };
+}
 
 function parseMessages(text) {
   const messages = [];
@@ -24,7 +77,7 @@ function parseMessages(text) {
     }
     for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex })) {
       messages.push(message.event
-        ? { ...message, sequence: messages.length }
+        ? { ...message, event: compactHistoryEvent(message.event), sequence: messages.length }
         : {
             ...message,
             text: Buffer.from(message.text, "utf8")

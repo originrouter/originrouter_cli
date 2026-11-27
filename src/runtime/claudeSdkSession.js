@@ -532,7 +532,6 @@ export async function runClaudeSdkSession(rawArgs) {
   const sessionTitle = () =>
     agentTitle || requestedTitle || defaultConversationTitle("claude");
   const initialMessage = safeLaunchMessage(options.initialMessage);
-  if (initialMessage) messageQueue.push(toUserMessage(initialMessage));
   const recentEvents = [];
   const abortController = new AbortController();
   const runtimeReporter = createRuntimeEventReporter({
@@ -1201,6 +1200,14 @@ export async function runClaudeSdkSession(rawArgs) {
     runtimeSettingsOverride?.cleanup();
     runtimeSettingsOverride = null;
     await interactions.cancelAll("session_stopped");
+    await localAgentBridge?.sendEvent({
+      type: "session.exited",
+      provider: "claude",
+      runtime: "claude-sdk",
+      sessionId,
+      code: 0,
+      signal: signal ?? null,
+    });
     await localAgentBridge?.close(signal ? "stopped" : "completed");
     localAgentBridge = null;
     await originrouterCodingProxy?.stop().catch(() => {});
@@ -1867,16 +1874,6 @@ export async function runClaudeSdkSession(rawArgs) {
   // this one is already there.
   refreshAgentTitle({ force: true });
   await report("session.started", { runtime: "claude-sdk", executor: "sdk" });
-  if (initialMessage) {
-    // The launch prompt bypasses the remote-message handler below, so mark it
-    // explicitly. The reporter uses this pairing to distinguish a real task
-    // result from a session that was merely opened and closed.
-    await sendAgentEvent({
-      type: "agent.task.started",
-      provider: "claude",
-      id: `launch:${sessionId}`,
-    });
-  }
   stopHeartbeat = collaborationWorker
     ? () => {}
     : startAgentSessionHeartbeat({ sessionId, ...relayAccount });
@@ -2042,12 +2039,22 @@ export async function runClaudeSdkSession(rawArgs) {
     // the choice at all.
     await reportSessionEffort();
     process.stderr.write("[originrouter] Managed Claude session ready.\n");
-    // The launch start is announced before the local bridge exists. Replay
-    // that start locally so the daemon can bind streaming samples to it.
-    if (initialMessage && supervisorTurnId) {
-      await localAgentBridge?.sendEvent({
-        type: "agent.task.started", provider: "claude", id: supervisorTurnId,
-        supervisorTurnId, eventId: `supervisor-start-${randomUUID()}`,
+    if (initialMessage) {
+      // Dispatch the launch prompt only after the local bridge and session
+      // metadata are live, emitting both `agent.task.started` and the
+      // deduplicatable `user.text` receipt before the SDK begins streaming.
+      const launchId = `launch:${sessionId}`;
+      await sendAgentEvent({
+        type: "agent.task.started",
+        provider: "claude",
+        id: launchId,
+      });
+      messageQueue.push(toUserMessage(initialMessage));
+      await sendAgentEvent({
+        type: "user.text",
+        provider: "claude",
+        text: initialMessage,
+        eventId: `local-message-${launchId}`,
       });
     }
     for await (const message of queryRef) {

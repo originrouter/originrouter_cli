@@ -117,7 +117,10 @@ export const COMMAND_CATALOG = [
       leaf("history", "Query display-safe agent history", {
         valuesFor: { "--agent": [...AGENT_NAMES, "agy"] },
         options: ["--search", "--agent", "--device", "--workspace", "--status", "--limit", "--archived", "--json"],
-        children: [leaf("show", "Show one conversation", { options: ["--json"] })],
+        children: [
+          leaf("show", "Show one conversation", { options: ["--json"] }),
+          leaf("delete", "Delete OriginRouter history for one conversation", { options: ["--yes", "--json"] }),
+        ],
       }),
     ],
   }),

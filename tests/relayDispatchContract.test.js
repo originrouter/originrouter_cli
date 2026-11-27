@@ -297,3 +297,130 @@ test("remote environment management is routed and never returns its credential",
   assert.equal(JSON.stringify(answers).includes("private-value"),false);
   service.close(); runtime.close();
 });
+
+test("server-originated App projection frames are harmlessly ignored by CLI dispatch", async () => {
+  const { dispatch, sent, runtime } = fixture();
+  for (const frame of [
+    { type: "device.connected", device_id: DEVICE_ID },
+    { type: "device.presence.changed", device_id: "cli-other", source: "originrouter_cli", online: false },
+    { type: "agent_event", event_id: "aev_1", session_id: "ags_1", event_type: "session_terminated" },
+    { type: "agent_session_presence", session_id: "ags_1", attached: false, status: "stopped" },
+  ]) {
+    await dispatch(frame);
+  }
+  assert.deepEqual(sent, []);
+  runtime.close();
+});
+
+test("agent.workspace.list returns registered workspaces with unattended readiness through the chain", async () => {
+  const { PROTECTED_DEVICE_MESSAGE_TYPES } = await import("../src/security/deviceE2eeRelayTransport.js");
+  assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has("agent.workspace.list"), true);
+  assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has("agent.workspace.list.result"), true);
+  assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has("agent.launch.result"), true);
+
+  const { dispatch, sent, sessionManager, runtime } = fixture();
+  sessionManager.agentCatalog.listWorkspaces = () => [
+    {
+      workspace_id: "ws-1",
+      device_id: DEVICE_ID,
+      display_name: "demo",
+      canonical_path: workspace,
+      repo_root: "",
+      trusted: true,
+    },
+  ];
+  await dispatch({
+    type: "agent.workspace.list",
+    requestId: "ws-list-1",
+    limit: 20,
+  });
+  await settle({ until: () => sent.some((item) => item.type === "agent.workspace.list.result") });
+  const reply = sent.find((item) => item.type === "agent.workspace.list.result");
+  assert.ok(reply);
+  assert.equal(reply.payload.requestId, "ws-list-1");
+  assert.equal(reply.payload.workspaces.length, 1);
+  assert.equal(reply.payload.workspaces[0].workspace_id, "ws-1");
+  assert.equal(reply.payload.workspaces[0].unattended_execution.remote_eligible, true);
+  runtime.close();
+});
+
+test("agent.launch.request replies with correlated agent.launch.result on both acceptance and rejection", async () => {
+  const { dispatch, sent, sessionManager, runtime } = fixture();
+  sessionManager.checkRemoteAgentResume = async (payload) => {
+    if (payload.resumeConversationId === "deleted-book") {
+      throw Object.assign(new Error("Agent conversation was deleted"), { code: "agent_conversation_deleted" });
+    }
+  };
+  sessionManager.managedAgentSupervisor = {
+    async start(payload) {
+      assert.notEqual(payload.resumeConversationId, "deleted-book");
+      if (payload.workspaceId === "missing-ws") {
+        const error = new Error("The requested workspace is not registered on this device.");
+        error.code = "WORKSPACE_NOT_FOUND";
+        throw error;
+      }
+      return {
+        launchId: payload.launchId,
+        sessionId: payload.sessionId,
+        conversationId: payload.conversationId,
+        runId: payload.runId,
+        agentType: payload.agentType,
+        workspaceId: "ws-1",
+        workspacePath: workspace,
+        pid: 9876,
+        accepted: true,
+      };
+    },
+  };
+
+  await dispatch({
+    type: "agent.launch.request",
+    requestId: "launch-req-ok",
+    launchId: "agl_ok",
+    sessionId: "ags_ok",
+    conversationId: "agc_ok",
+    runId: "agr_ok",
+    agentType: "claude",
+    workspaceId: "ws-1",
+  });
+  await dispatch({
+    type: "agent.launch.request",
+    requestId: "launch-req-fail",
+    launchId: "agl_fail",
+    sessionId: "ags_fail",
+    conversationId: "agc_fail",
+    runId: "agr_fail",
+    agentType: "claude",
+    workspaceId: "missing-ws",
+  });
+  await dispatch({
+    type: "agent.launch.request",
+    requestId: "launch-req-deleted",
+    launchId: "agl_deleted",
+    sessionId: "ags_deleted",
+    conversationId: "deleted-book",
+    resumeConversationId: "deleted-book",
+    runId: "agr_deleted",
+    agentType: "claude",
+    workspaceId: "ws-1",
+  });
+
+  await settle({ until: () => sent.filter((item) => item.type === "agent.launch.result").length === 3 });
+  const replies = Object.fromEntries(
+    sent
+      .filter((item) => item.type === "agent.launch.result")
+      .map((item) => [item.payload.requestId, item.payload]),
+  );
+  assert.equal(replies["launch-req-ok"].accepted, true);
+  assert.equal(replies["launch-req-ok"].workspaceId, "ws-1");
+  assert.equal(replies["launch-req-ok"].workspacePath, workspace);
+  assert.equal(replies["launch-req-ok"].pid, 9876);
+
+  assert.equal(replies["launch-req-fail"].accepted, false);
+  assert.equal(replies["launch-req-fail"].code, "WORKSPACE_NOT_FOUND");
+  assert.equal(replies["launch-req-fail"].reason, "WORKSPACE_NOT_FOUND");
+  assert.match(replies["launch-req-fail"].error, /not registered/i);
+  assert.equal(replies["launch-req-deleted"].accepted, false);
+  assert.equal(replies["launch-req-deleted"].code, "agent_conversation_deleted");
+  runtime.close();
+});

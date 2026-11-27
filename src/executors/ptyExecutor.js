@@ -177,10 +177,11 @@ export class PtyExecutor {
     this.terminal?.write(data);
   }
 
-  async submitMessage(data) {
+  async submitMessage(data, { bracketedPaste = false } = {}) {
     const terminal = this.terminal, generation = this._inputGeneration;
     if (!terminal || this._exited) return false;
-    terminal.write(String(data || ""));
+    const text = String(data || "");
+    terminal.write(bracketedPaste ? `\x1b[200~${text}\x1b[201~` : text);
     // Claude/Codex distinguish a standalone Enter key from a newline that is
     // part of a pasted input chunk. Keep them as separate PTY writes.
     await new Promise((resolve) => setTimeout(resolve, 30));

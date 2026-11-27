@@ -92,6 +92,39 @@ async function resolveRelayAuth({
   return { credential, token };
 }
 
+export async function requestAgentDeletionSync({ action, id, identity }, account) {
+  const auth = await resolveRelayAuth({ ...account, readCodingAuthFn: readCodingAuth,
+    ensureFreshAccessTokenFn: ensureFreshAccessToken });
+  if (auth.error) return { ok: false, error: auth.error };
+  const key = encodeURIComponent(id || "");
+  const routes = {
+    check: ["GET", `/catalog/conversations/${key}/deletion-check?${action === "check" ? new URLSearchParams(identity) : ""}`],
+    lookup: ["POST", "/conversation-deletions/lookup"],
+    delete: ["DELETE", `/catalog/conversations/${key}`],
+  };
+  const [method, path] = routes[action];
+  const body = method === "GET" ? undefined : JSON.stringify(identity);
+  try {
+    const response = await fetch(`${apiBase()}/cli/v1/agent${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${auth.token}`, "X-OriginRouter-Device-Id": auth.credential.deviceId,
+        ...(body ? { "Content-Type": "application/json" } : {}) },
+      body,
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    const payload = await response.json();
+    if (!relayAccountIsCurrent(account.expectedAccountStateDir, account.accountSelectionRoot)) {
+      return { ok: false, error: "account_changed" };
+    }
+    const data = payload?.data;
+    const valid = action === "lookup" ? Array.isArray(data?.matches) : typeof data?.conversation_id === "string";
+    return { ok: response.ok && payload?.code === 0 && valid, status: response.status,
+      data, error: payload?.detail?.code || (valid ? null : "invalid_deletion_response") };
+  } catch {
+    return { ok: false, error: "request_failed" };
+  }
+}
+
 export function buildRuntimeEventEnvelope({
   sessionId,
   agentType,

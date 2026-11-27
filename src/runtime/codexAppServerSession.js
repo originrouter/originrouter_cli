@@ -16,6 +16,7 @@ import {
 } from "../agent/agentTitleSource.js";
 import { applyConfiguredPricing } from "../collaboration/configuredPricing.js";
 import { workspaceDisplayPath, isCurrentNativeRename } from "../persistence/agentCatalog.js";
+import { checkNativeAgentResume } from "../agent/agentConversationDeletion.js";
 import {
   findCodexTranscript,
   readCodexConversationHistory,
@@ -158,6 +159,7 @@ export async function runCodexAppServerSession(rawArgs) {
   const relayAccount = captureRelayAccountContext(stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOptions(rawArgs);
+  checkNativeAgentResume(relayAccount.stateDir, "codex", options.resume);
   if (options.nativeConfig && options.provider) throw new Error("--provider cannot be combined with --native-config");
   const collaborationWorker = isCollaborationSessionPayload({
     ...options, sessionId: options.session,
@@ -1413,7 +1415,7 @@ export async function runCodexAppServerSession(rawArgs) {
     return true;
   };
 
-  const stopSession = async (signal = null, code = 0) => {
+  const stopSession = async (signal = null, code = 0, { exitProcess = false } = {}) => {
     if (stopped) return;
     stopped = true;
     outputSampler.reset();
@@ -1421,6 +1423,14 @@ export async function runCodexAppServerSession(rawArgs) {
     stopHeartbeat();
     await agentEventQueue.drain();
     await interactions.cancelAll("session_stopped");
+    await localAgentBridge?.sendEvent({
+      type: "session.exited",
+      provider: "codex",
+      runtime: "codex-app-server",
+      sessionId,
+      code: code ?? null,
+      signal: signal ?? null,
+    });
     await localAgentBridge?.close(
       signal ? "stopped" : code === 0 ? "completed" : "failed",
     );
@@ -1456,6 +1466,9 @@ export async function runCodexAppServerSession(rawArgs) {
     await runtimeReporter.flush();
     await telemetry.uploader.flush().catch(() => {});
     telemetry.queue.close();
+    if (exitProcess) {
+      setImmediate(() => process.exit(code ? 1 : 0));
+    }
   };
 
   const handleRemoteEvent = async (payload) => {
@@ -1606,7 +1619,7 @@ export async function runCodexAppServerSession(rawArgs) {
       return true;
     }
     if (payload.type === "session.stop") {
-      await stopSession("SIGTERM");
+      await stopSession("SIGTERM", 0, { exitProcess: true });
       return true;
     }
     return false;
@@ -1838,7 +1851,9 @@ export async function runCodexAppServerSession(rawArgs) {
     }
     process.stderr.write("[originrouter] Managed Codex session ready.\n");
     void eventLoop();
-    if (options.initialMessage) await sendMessage(options.initialMessage);
+    if (options.initialMessage) {
+      await sendMessage(options.initialMessage, `launch:${sessionId}`);
+    }
 
     for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
       const handler = () =>

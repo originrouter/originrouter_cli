@@ -49,6 +49,8 @@ import { RemoteCodingProxyManager } from "./proxy/remoteCodingProxyManager.js";
 import { runLocalAgentSession } from "./local/localAgentSession.js";
 import { readSessions } from "./persistence/sessionLog.js";
 import { AgentCatalog } from "./persistence/agentCatalog.js";
+import { deleteLocalAgentConversation } from "./agent/agentConversationDeletion.js";
+import { createInterface as createPrompt } from "node:readline/promises";
 import { AgentBudgetStore } from "./agent/agentBudgetStore.js";
 import {
   ensureStateDir,
@@ -290,6 +292,28 @@ async function handleAgentSettings(args) {
     const catalog = new AgentCatalog({ stateDir: ensureStateDir() });
     try {
       catalog.migrateLegacySessions(readSessions());
+      if (action === "delete") {
+        if (!value) throw new Error("Usage: originrouter agent history delete <conversation-id> [--yes] [--json]");
+        const conversation = catalog.getConversation(value);
+        if (!args.includes("--yes")) {
+          if (!process.stdin.isTTY || !process.stderr.isTTY) {
+            throw new Error("Confirm Agent history deletion with --yes when running noninteractively");
+          }
+          const prompt = createPrompt({ input: process.stdin, output: process.stderr });
+          try {
+            const title = (conversation?.title || value).replace(/[\x00-\x1f\x7f]/g, " ");
+            const answer = await prompt.question(`Delete OriginRouter history for ${title}? Native Agent history and workspace files are kept. [y/N] `);
+            if (!/^y(es)?$/i.test(answer.trim())) return;
+          } finally { prompt.close(); }
+        }
+        const result = deleteLocalAgentConversation(catalog, value);
+        if (args.includes("--json")) console.log(JSON.stringify(result));
+        else console.log({
+          sync_pending: "Removed on this device. Waiting to sync with the account.",
+          removed: "Agent conversation removed.",
+        }[result.state]);
+        return;
+      }
       if (action === "show") {
         if (!value) {
           throw new Error("Usage: originrouter agent history show <conversation-id> [--json]");
@@ -1454,7 +1478,11 @@ export async function main(argv) {
   }
 
   if (command === "sessions") {
-    const records = readSessions();
+    const catalog = new AgentCatalog({ stateDir: ensureStateDir() });
+    let records;
+    try {
+      records = readSessions().filter((row) => !catalog.isDeletedIdentity(row));
+    } finally { catalog.close(); }
     if (args.includes("--json")) {
       console.log(JSON.stringify(records, null, 2));
     } else {

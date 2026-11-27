@@ -90,4 +90,57 @@ else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
   assert.deepEqual(afterGrow.messages.map((item) => item.text), ["five"]);
 }
 
+// Large tool_result outputs must be compacted on history pages so dialogue
+// turns are not crowded out of the 96KB first page.
+{
+  const toolHeavyPath = join(dir, "tool-heavy.jsonl");
+  const bigStr = "a".repeat(30_000);
+  const bigBlocks = Array.from({ length: 10 }, () => ({ type: "text", text: "b".repeat(8_000) }));
+  const heavyRows = [
+    { type: "user", uuid: "hu1", timestamp: "2026-07-17T00:00:00Z", message: { content: "inspect repo" } },
+    {
+      type: "assistant",
+      uuid: "ha1",
+      timestamp: "2026-07-17T00:00:01Z",
+      message: {
+        content: [
+          { type: "text", text: "Checking files" },
+          { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/a" } },
+          { type: "tool_use", id: "t2", name: "Read", input: { file_path: "/b" } },
+          { type: "tool_use", id: "t3", name: "Read", input: { file_path: "/c" } },
+        ],
+      },
+    },
+    {
+      type: "user",
+      uuid: "hu2",
+      timestamp: "2026-07-17T00:00:02Z",
+      message: {
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: bigStr },
+          { type: "tool_result", tool_use_id: "t2", content: bigStr },
+          { type: "tool_result", tool_use_id: "t3", content: bigBlocks },
+        ],
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "ha2",
+      timestamp: "2026-07-17T00:00:03Z",
+      message: { content: [{ type: "text", text: "Done checking" }] },
+    },
+  ];
+  writeFileSync(toolHeavyPath, `${heavyRows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  const page = readClaudeConversationHistory(toolHeavyPath, { limit: 50 });
+  const dialogue = page.messages.filter((m) => m.role !== "event").map((m) => m.text);
+  assert.deepEqual(dialogue, ["inspect repo", "Checking files", "Done checking"]);
+  const toolEnds = page.messages.filter((m) => m.event?.type === "agent.tool_call.end");
+  assert.equal(toolEnds.length, 3);
+  assert.ok(typeof toolEnds[0].event.content === "string" && toolEnds[0].event.content.length <= 4096);
+  const blockChars = toolEnds[2].event.content.reduce((sum, part) => sum + (part.text?.length || 0), 0);
+  assert.ok(blockChars <= 4096);
+  const encodedBytes = page.messages.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item), "utf8"), 0);
+  assert.ok(encodedBytes <= 96 * 1024);
+}
+
 console.log("claude conversation history tests ok");

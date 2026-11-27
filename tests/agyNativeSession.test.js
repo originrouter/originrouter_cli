@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
+import { recordAgyConversation } from "./fixtures/agyConversationFamily.js";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
 import { AgyNativeQueueStore } from "../src/adapters/agy/nativeQueue.js";
 import { execFileSync } from "node:child_process";
@@ -111,6 +112,10 @@ test('in-terminal resume replaces a managed run even when the target has no tran
   const to = '00000000-0000-0000-0000-000000000002';
   const invocations = join(root, 'launches');
   try {
+    const worker = '00000000-0000-0000-0000-000000000003';
+    recordAgyConversation(root, from);
+    recordAgyConversation(root, worker, from, 1);
+    recordAgyConversation(root, to);
     const fake = join(root, 'agy');
     writeFileSync(fake, `#!${process.execPath}
 const fs = require('node:fs');
@@ -125,7 +130,13 @@ else {
   const line = 'I1124 09:50:33.678623     921 ';
   fs.writeFileSync(log, line + 'server.go:2723] Starting language server process with pid ' + process.pid + '\\n'
     + line + 'common.go:496] Resuming conversation ' + id + '\\n'
-    + line + 'conversation_manager.go:1082] Streaming conversation ${to}\\n');
+    + line + 'conversation_manager.go:1082] Streaming conversation ${worker}\\n');
+  setTimeout(() => {
+    fs.appendFileSync(log, line + 'conversation_manager.go:1082] Streaming conversation ' + id + '\\n');
+  }, 1400);
+  setTimeout(() => {
+    fs.appendFileSync(log, line + 'conversation_manager.go:1082] Streaming conversation ${to}\\n');
+  }, 2200);
   setTimeout(() => process.exit(9), 10000);
 }
 `, { mode: 0o755 });

@@ -1,3 +1,10 @@
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compareSemver } from "../update/semver.js";
+import { NativeTerminalScreen } from "../utils/nativeTerminalScreen.js";
+import { runCapture } from "../utils/detect.js";
+import { claudeSessionsDir } from "../local/claudeLiveSessions.js";
 import { TerminalAdapter } from "./terminalAdapter.js";
 import { startClaudeHookServer } from "./claude/hookServer.js";
 import { permissionRequestIdentity } from "./claude/hookIdentity.js";
@@ -531,6 +538,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     // from every repaint, not only while a change is pending: the badge is
     // how the session learns the level it is on, and it is redrawn whenever
     // the terminal repaints.
+    this.screen?.write(data);
     this.observeEffortInOutput(data);
     if (!this.modeChangeWaiter) return [];
     this.modeOutputBuffer = `${this.modeOutputBuffer}${data}`.slice(-12_000);
@@ -623,7 +631,32 @@ export class ClaudeAdapter extends TerminalAdapter {
     } finally { this.nativeControlActive = false; }
   }
 
-  async submitRemoteMessage(executor, message) {
+  resizeScreen(cols, rows) { this.screen?.resize(cols, rows); }
+
+  hasRestoredDraft() {
+    if (!this.checkInterruptedDraft || !this.screen) return false;
+    const buffer = this.screen.terminal.buffer.active;
+    let row = buffer.baseY + buffer.cursorY;
+    let line = buffer.getLine(row);
+    while (line?.isWrapped && row > 0) line = buffer.getLine(--row);
+    const text = line?.translateToString(true) || "";
+    const prompt = text.match(/^\s*❯[ \u00a0]?/);
+    if (!prompt) return false;
+    const draft = text.slice(prompt[0].length).trim();
+    // At column two an empty editor can paint a dim suggestion. The old
+    // prompt itself, or a cursor inside actual input, is evidence of a draft.
+    return Boolean(draft && (this.previousPrompt?.startsWith(draft) ||
+      buffer.baseY + buffer.cursorY > row || buffer.cursorX > prompt[0].length));
+  }
+
+  async submitRemoteMessage(executor, message, { onRefusal } = {}) {
+    if (this.checkInterruptedDraft) {
+      await this.screen?.flush;
+      if (this.hasRestoredDraft()) {
+        onRefusal?.("native_local_draft");
+        return false;
+      }
+    }
     if (this.disposed || this.nativeControlActive) return false;
     if (typeof executor?.submitMessage === 'function') return (await executor.submitMessage(message)) !== false;
     executor.write(message);
@@ -854,6 +887,7 @@ export class ClaudeAdapter extends TerminalAdapter {
 
   buildLaunch() {
     const args = [...this.args];
+    if (this.turnPlugin) args.push("--plugin-dir", this.turnPlugin);
     if (this.hookSettingsPath) {
       // Always last: Claude Code's flagSettings layer is what makes the
       // transport override outrank ~/.claude/settings.json, and the user
@@ -863,7 +897,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     return {
       command: "claude",
       args,
-      env: {},
+      env: this.turnPlugin ? { ORIGINROUTER_CLAUDE_TURN_PORT: String(this.hookServer.port) } : {},
     };
   }
 
@@ -876,7 +910,8 @@ export class ClaudeAdapter extends TerminalAdapter {
     return args.includes("-p") || args.includes("--print");
   }
 
-  async beforeStart({ sessionId, send }) {
+  async beforeStart({ sessionId, send, onEventsReady }) {
+    this.onEventsReady = onEventsReady;
     this.sessionId = sessionId ?? null;
     this.startedAt = Date.now();
     this.scanner = new ClaudeJsonlScanner({ transcriptPath: null, startedAt: this.startedAt });
@@ -891,6 +926,11 @@ export class ClaudeAdapter extends TerminalAdapter {
       ),
       onSessionStart: (sessionId, payload) => {
         this.sessionReady = true;
+        this.nativeSessionId = sessionId;
+        this.checkInterruptedDraft = false;
+        this.turnStartedMs = null;
+        this.promptId = null;
+        this.nativeTurnId = null;
         this.taskActive = false;
         const transcriptPath = payload.transcript_path || null;
         if (transcriptPath) {
@@ -1071,17 +1111,29 @@ export class ClaudeAdapter extends TerminalAdapter {
             }
           }
         }
-        if (hookEvent === "UserPromptSubmit") this.taskActive = true;
-        if (
-          hookEvent === "Stop" ||
-          hookEvent === "StopFailure" ||
-          hookEvent === "SessionEnd"
-        ) {
-          this.taskActive = false;
-        }
         this.observeMode(payload.permission_mode || payload.permissionMode);
+        if (hookEvent === "OriginRouterTurn") {
+          this.observeNativeTurn(payload);
+          return;
+        }
         const event = mapClaudeHookEvent(payload);
+        if (hookEvent === "UserPromptSubmit") {
+          this.previousPrompt = typeof payload.prompt === "string" ? payload.prompt : "";
+          this.checkInterruptedDraft = false;
+          this.nativeTurnId = null;
+          this.promptId = payload.prompt_id || null;
+          this.turnStartedMs = Date.now();
+          this.taskActive = true;
+        } else if (hookEvent === "Stop" || hookEvent === "StopFailure") {
+          if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
+          if (!this.taskActive && this.turnStartedMs) return;
+          this.taskActive = false;
+        } else if (hookEvent === "SessionEnd") {
+          this.taskActive = false;
+          this.nativeTurnId = null;
+        }
         if (event) this.pendingEvents.push(event);
+        if (event?.type.startsWith("agent.task.")) this.onEventsReady?.();
       },
     });
     this.hookSettingsPath = generateClaudeHookSettings({
@@ -1098,10 +1150,88 @@ export class ClaudeAdapter extends TerminalAdapter {
         agentInteractionTimeoutMsFromConfig(readConfig()),
       ),
     });
+    if (onEventsReady && !this.isNonInteractive(this.args)) {
+      this.screen = new NativeTerminalScreen(null, process.stdout.columns || 100, process.stdout.rows || 30);
+      const version = await runCapture("claude", ["--version"]);
+      const revision = version.output?.split(/\s+/)[0];
+      if (version.ok && [0, 1].includes(compareSemver(revision, "2.1.287"))) {
+        // The TUI generates type files inside --plugin-dir. Installed npm
+        // packages may be read-only and shared by multiple concurrent runs.
+        let directory;
+        try {
+          directory = mkdtempSync(join(dirname(this.hookSettingsPath), "turn-"));
+          cpSync(fileURLToPath(new URL("../../assets/claude-turn", import.meta.url)), directory, { recursive: true });
+          this.turnPlugin = directory;
+        } catch (error) {
+          try { if (directory) rmSync(directory, { recursive: true, force: true }); } catch {}
+          process.stderr.write(`[originrouter] Claude turn hook unavailable (${error.code || "copy failed"}); using standard hooks.\n`);
+        }
+      }
+    }
+  }
+
+  setChildPid(pid) {
+    this.childPid = pid;
+  }
+
+  observeNativeTurn({ turnId, phase }) {
+    if (!this.turnPlugin || !this.taskActive || typeof turnId !== "string" || !turnId) return;
+    if (phase === "start") {
+      this.nativeTurnId ??= turnId;
+      return;
+    }
+    if (turnId !== this.nativeTurnId) return;
+    const type = { aborted: "agent.task.aborted", answer: "agent.task.complete",
+      refusal: "agent.task.failed", error: "agent.task.failed" }[phase];
+    if (typeof type !== "string") return;
+    this.taskActive = false;
+    this.checkInterruptedDraft = phase === "aborted";
+    this.nativeTurnId = null;
+    this.pendingEvents.push({ type, provider: "claude", id: this.promptId || turnId,
+      eventId: `claude_turn_${turnId}_end`, reason: phase === "aborted" ? "user_interrupted" : phase });
+    this.onEventsReady?.();
+  }
+
+  reconcileIdleTurn() {
+    if (!this.taskActive || !this.childPid || !this.nativeSessionId || this.pendingInteractionInputs.size) return;
+    let record;
+    try {
+      record = JSON.parse(readFileSync(join(claudeSessionsDir(), `${this.childPid}.json`), "utf8"));
+    } catch { return; }
+    // Allow the native completion to report the outcome first. An older
+    // idle snapshot (including the initial one) cannot close a newer turn.
+    if (record.pid !== this.childPid || record.sessionId !== this.nativeSessionId ||
+        record.status !== "idle" || !Number.isFinite(record.statusUpdatedAt) ||
+        record.statusUpdatedAt <= this.turnStartedMs || Date.now() - record.statusUpdatedAt < 2000) return;
+    this.taskActive = false;
+    this.nativeTurnId = null;
+    this.checkInterruptedDraft = true;
+    this.pendingEvents.push({ type: "agent.ready", provider: "claude" });
   }
 
   scanStructuredEvents() {
-    return [...this.pendingEvents.splice(0), ...this.scanner.scan()];
+    const scanned = this.scanner.scan().filter(event => {
+      if (event.type !== "agent.task.aborted") return true;
+      if (this.turnStartedMs && (!this.taskActive || Date.parse(event.createdAt) < this.turnStartedMs)) return false;
+      this.taskActive = false;
+      this.checkInterruptedDraft = true;
+      this.nativeTurnId = null;
+      return true;
+    });
+    const events = this.pendingEvents.splice(0);
+    this.reconcileIdleTurn();
+    const last = events.at(-1);
+    // A tool start in a delayed transcript must not reopen a closed turn.
+    if (!this.taskActive && this.turnStartedMs && scanned.some(e => e.type === "agent.tool_call.start")) {
+      if (["agent.task.aborted", "agent.task.failed", "agent.task.complete"].includes(last?.type)) {
+        return [...events.slice(0, -1), ...scanned, last];
+      }
+      if (!this.pendingEvents.length && !this.pendingInteractionInputs.size &&
+          !scanned.some(e => e.type === "agent.task.aborted")) {
+        this.pendingEvents.push({ type: "agent.ready", provider: "claude" });
+      }
+    }
+    return [...events, ...scanned, ...this.pendingEvents.splice(0)];
   }
 
   getTranscriptPath() {
@@ -1190,6 +1320,8 @@ export class ClaudeAdapter extends TerminalAdapter {
 
   cleanup() {
     this.disposed = true;
+    this.screen?.dispose();
+    try { if (this.turnPlugin) rmSync(this.turnPlugin, { recursive: true, force: true }); } catch {}
     this.sessionReady = false;
     this.nativeControlEpoch = (this.nativeControlEpoch || 0) + 1;
     if (this.modeOutputTimer) {

@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { withAgentRunFileWrite } from "./sessionLog.js";
 
 import { ensureStateDir } from "./state.js";
 import { activeAccountStateDir } from "./accounts.js";
@@ -473,6 +474,10 @@ export class LocalAuditStore {
   }
 
   append(sessionId, payload) {
+    return withAgentRunFileWrite(this.stateDir, sessionId, () => this.appendRecord(sessionId, payload));
+  }
+
+  appendRecord(sessionId, payload) {
     const state = this.loadState(sessionId);
     const dedupeKey = `${payload.category}:${payload.correlationId}:${payload.phase}:${payload.outcome || ""}`;
     if (state.seen.has(dedupeKey)) return null;

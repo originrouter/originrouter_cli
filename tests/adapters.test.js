@@ -32,6 +32,16 @@ assert.equal(new ClaudeAdapter({ args: [] }).describe().runtime, "claude-pty");
   assert.equal(typeof adapter.hookSettingsPath, "string");
   const settings = JSON.parse(readFileSync(adapter.hookSettingsPath, "utf8"));
   assert.ok(settings.hooks.PermissionRequest, "headless runs must relay permissions");
+  hookOptions.onSessionStart("main", {});
+  adapter.scanStructuredEvents();
+  for (const name of ["SubagentStart", "SubagentStop"]) {
+    hookOptions.onHookEvent({ hook_event_name: name, session_id: "main", agent_id: "worker" });
+  }
+  const childEvents = adapter.scanStructuredEvents();
+  assert.equal(adapter.nativeSessionId, "main");
+  assert.ok(childEvents.some(e => e.type === "agent.subagent.started"));
+  assert.ok(childEvents.some(e => e.type === "agent.subagent.completed"));
+  assert.ok(!childEvents.some(e => e.type === "agent.session.start" || e.type === "agent.session_id"));
   adapter.cleanup();
 }
 

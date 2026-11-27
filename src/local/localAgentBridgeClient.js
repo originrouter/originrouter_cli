@@ -57,6 +57,7 @@ export class LocalAgentBridgeClient {
     this.pendingEvents = [];
     this.pendingInteractions = new Map();
     this.flushingEvents = false;
+    this.flushPromise = null;
     this.maxPendingEvents = 256;
     this.closed = false;
     // What the daemon last said about this session. The daemon's catalog may
@@ -274,31 +275,42 @@ export class LocalAgentBridgeClient {
   }
 
   async flushEvents() {
-    if (this.closed || this.flushingEvents) return this.pendingEvents.length === 0;
-    this.flushingEvents = true;
-    let delivered = true;
-    try {
-      if (!(await this.connect())) return false;
-      while (this.pendingEvents.length > 0 && this.endpoint && !this.closed) {
-        const event = this.pendingEvents[0];
-        try {
-          await request(
-            this.endpoint,
-            "POST",
-            `/agent/local/sessions/${encodeURIComponent(this.sessionId)}/events`,
-            { event },
-          );
-          this.pendingEvents.shift();
-        } catch {
-          delivered = false;
-          this.setEndpoint(null);
-          break;
-        }
+    if (this.closed) return this.pendingEvents.length === 0;
+    while (this.flushPromise) {
+      await this.flushPromise;
+      if (this.closed || this.pendingEvents.length === 0) {
+        return this.pendingEvents.length === 0;
       }
-      return delivered && this.pendingEvents.length === 0;
-    } finally {
-      this.flushingEvents = false;
     }
+    this.flushingEvents = true;
+    const run = (async () => {
+      let delivered = true;
+      try {
+        if (!(await this.connect())) return false;
+        while (this.pendingEvents.length > 0 && this.endpoint && !this.closed) {
+          const event = this.pendingEvents[0];
+          try {
+            await request(
+              this.endpoint,
+              "POST",
+              `/agent/local/sessions/${encodeURIComponent(this.sessionId)}/events`,
+              { event },
+            );
+            this.pendingEvents.shift();
+          } catch {
+            delivered = false;
+            this.setEndpoint(null);
+            break;
+          }
+        }
+        return delivered && this.pendingEvents.length === 0;
+      } finally {
+        this.flushingEvents = false;
+        if (this.flushPromise === run) this.flushPromise = null;
+      }
+    })();
+    this.flushPromise = run;
+    return run;
   }
 
   async pollCommands() {

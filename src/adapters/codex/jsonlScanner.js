@@ -1,3 +1,4 @@
+import { completeJsonlChunk } from "../../utils/jsonl.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -42,7 +43,8 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
       ...base,
       type: "agent.session.start",
       eventId: eventId(raw, lineIndex, "session"),
-      sessionId: payload.session_id || payload.id,
+      // New rollouts share session_id across the tree; id identifies this thread.
+      sessionId: payload.id || payload.session_id,
       transcriptPath: payload.transcript_path || null,
       cwd: payload.cwd,
     }];
@@ -243,7 +245,9 @@ export function findCodexTranscript({
         if (stat.mtimeMs < startedAt - 5000) continue;
         const meta = sessionMeta(path);
         if (String(meta.cwd || "") !== String(cwd || "")) continue;
-        if (sessionId && String(meta.session_id || meta.id || "") !== String(sessionId)) continue;
+        // A spawned agent inherits its parent's cwd and TUI originator.
+        if (!sessionId && (meta.parent_thread_id || meta.source?.subagent)) continue;
+        if (sessionId && String(meta.id || meta.session_id || "") !== String(sessionId)) continue;
         if (
           Array.isArray(originators)
           && meta.originator
@@ -257,9 +261,80 @@ export function findCodexTranscript({
   return candidates[0]?.path || null;
 }
 
-export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } = {}) {
-  if (!path || !existsSync(path)) return { messages: [], nextCursor: null, hasMore: false };
-  const lines = readFileSync(path, "utf8").split("\n");
+const MAX_HISTORY_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const MAX_HISTORY_TEXT_CHARS = 64_000;
+const MAX_HISTORY_THINKING_CHARS = 8_192;
+const MAX_HISTORY_TOOL_CONTENT_CHARS = 4_096;
+const MAX_HISTORY_PAGE_BYTES = 96 * 1024;
+
+function sliceWellFormed(value, maxChars) {
+  const text = String(value ?? "");
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function compactToolOutputContent(content) {
+  if (typeof content === "string") {
+    return sliceWellFormed(content, MAX_HISTORY_TOOL_CONTENT_CHARS);
+  }
+  if (Array.isArray(content)) {
+    let remaining = MAX_HISTORY_TOOL_CONTENT_CHARS;
+    const compacted = [];
+    for (const block of content) {
+      if (remaining <= 0) break;
+      if (block && typeof block === "object" && typeof block.text === "string") {
+        const text = sliceWellFormed(block.text, remaining);
+        compacted.push({ ...block, text });
+        remaining -= text.length;
+      } else {
+        const encoded = JSON.stringify(block);
+        if (encoded && encoded.length > remaining) break;
+        compacted.push(block);
+        remaining -= encoded ? encoded.length : 0;
+      }
+    }
+    return compacted;
+  }
+  if (content && typeof content === "object") {
+    try {
+      const encoded = JSON.stringify(content);
+      if (encoded && encoded.length > MAX_HISTORY_TOOL_CONTENT_CHARS) {
+        return sliceWellFormed(encoded, MAX_HISTORY_TOOL_CONTENT_CHARS);
+      }
+    } catch {
+      return "[unavailable]";
+    }
+  }
+  return content;
+}
+
+function compactCodexHistoryEvent(event) {
+  if (event?.type === "agent.tool_call.end" && event.content !== undefined) {
+    const content = compactToolOutputContent(event.content);
+    return content === event.content ? event : { ...event, content };
+  }
+  if (event?.type === "agent.thinking" && typeof event.text === "string") {
+    const text = sliceWellFormed(event.text, MAX_HISTORY_THINKING_CHARS);
+    return text === event.text ? event : { ...event, text };
+  }
+  return event;
+}
+
+let cachedCodexTranscript = null;
+
+function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
+  if (cachedCodexTranscript
+      && cachedCodexTranscript.transcriptPath === transcriptPath
+      && cachedCodexTranscript.size === size
+      && cachedCodexTranscript.mtimeMs === mtimeMs) {
+    return cachedCodexTranscript.items;
+  }
+  const lines = readFileSync(transcriptPath, "utf8").split("\n");
   const all = [];
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     for (const event of mapCodexJsonLine(lines[lineIndex], lineIndex)) {
@@ -267,7 +342,7 @@ export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } 
         all.push({
           messageId: event.eventId,
           role: event.type === "user.text" ? "user" : "assistant",
-          text: String(event.text).trim(),
+          text: sliceWellFormed(String(event.text).trim(), MAX_HISTORY_TEXT_CHARS),
           createdAt: event.createdAt,
           sequence: all.length,
         });
@@ -285,20 +360,42 @@ export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } 
         all.push({
           messageId: event.eventId,
           role: "event",
-          event,
+          event: compactCodexHistoryEvent(event),
           createdAt: event.createdAt,
           sequence: all.length,
         });
       }
     }
   }
+  cachedCodexTranscript = { transcriptPath, size, mtimeMs, items: all };
+  return all;
+}
+
+export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } = {}) {
+  if (!path || !existsSync(path)) return { messages: [], nextCursor: null, hasMore: false };
+  const stat = statSync(path);
+  if (stat.size > MAX_HISTORY_TRANSCRIPT_BYTES) {
+    throw new Error("Codex transcript exceeds the local history size limit");
+  }
+  const all = parsedCodexHistoryItemsFor(path, stat.size, stat.mtimeMs);
   const end = beforeCursor != null && beforeCursor !== "" && Number.isFinite(Number(beforeCursor))
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
   const pageSize = Math.max(1, Math.min(Number(limit) || 50, 100));
-  const start = Math.max(0, end - pageSize);
+  const minimumStart = Math.max(0, end - pageSize);
+  const messages = [];
+  let start = end;
+  let encodedBytes = 0;
+  for (let index = end - 1; index >= minimumStart; index -= 1) {
+    const item = all[index];
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+    if (messages.length > 0 && encodedBytes + itemBytes > MAX_HISTORY_PAGE_BYTES) break;
+    messages.unshift(item);
+    encodedBytes += itemBytes;
+    start = index;
+  }
   return {
-    messages: all.slice(start, end),
+    messages,
     nextCursor: start > 0 ? String(start) : null,
     hasMore: start > 0,
   };
@@ -320,12 +417,14 @@ export class CodexJsonlScanner {
     if (!this.transcriptPath || !existsSync(this.transcriptPath)) return [];
     const text = readFileSync(this.transcriptPath, "utf8");
     if (text.length <= this.fileOffset) return [];
-    const chunk = text.slice(this.fileOffset);
-    this.fileOffset = text.length;
+    const chunk = completeJsonlChunk(text, this.fileOffset);
+    this.fileOffset += chunk.length;
     const events = [];
     for (const line of chunk.split("\n")) {
       if (!line.trim()) continue;
       const mapped = mapCodexJsonLine(line, this.lineIndex).filter((event) => {
+        // Metadata identifies the live thread even when a resumed transcript is old.
+        if (event.type === "agent.session.start") return true;
         const timestamp = Date.parse(event.createdAt || "");
         return !Number.isFinite(timestamp) || timestamp >= this.startedAt - 1000;
       });

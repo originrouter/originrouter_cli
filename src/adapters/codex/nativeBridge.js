@@ -66,7 +66,7 @@ export function codexBridgeArgs(args, cwd) {
   return { config, serverCwd, tui: [...(hasCwd ? [] : ["-C", cwd]), ...tui] };
 }
 
-export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread }) {
+export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onTurn, onTurnRequest, onReply }) {
   const args = codexBridgeArgs(launch.args, cwd);
   if (!args) return null;
   const help = await runCapture("codex", ["--help"]);
@@ -120,10 +120,14 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   }
   function observe(frame) {
     if (!frame.method) {
+      onReply?.(frame);
       if (threadRequests.delete(frame.id) && frame.result?.thread) onThread(frame.result.thread);
       return;
     }
     const { item, threadId, itemId } = frame.params || {};
+    if (frame.method === "turn/started" || frame.method === "turn/completed") {
+      onTurn?.(threadId, frame.params?.turn?.id, frame.method);
+    }
     if (item?.type === "fileChange" && item.id) {
       const key = JSON.stringify([threadId, item.id]);
       if (frame.method === "item/started") fileChanges.set(key, item.changes);
@@ -184,6 +188,7 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       if (closed) return;
       let frame;
       try { frame = JSON.parse(bytes); } catch { close(); return; }
+      if (frame.method === "turn/start" || frame.method === "turn/steer") onTurnRequest?.(frame);
       if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) threadRequests.add(frame.id);
       if (!frame.method && frame.id != null) {
         const entry = pending.get(frame.id);

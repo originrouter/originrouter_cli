@@ -2,9 +2,10 @@
 // foreground conversation in its UI manager. Server-side conversation lookups
 // can refer to other threads and are deliberately ignored.
 import { closeSync, existsSync, mkdirSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readProcessStartEpochs } from '../../local/processLiveness.js';
 
 const logDir = () => join(homedir(), '.gemini', 'antigravity-cli', 'log');
@@ -85,6 +86,7 @@ export class AgyConversationLog {
       }
       this.inode = stat.ino;
       const end = all ? stat.size : Math.min(stat.size, this.offset + 4 * blockSize);
+      if (this.offset === end) return ids;
       const buffer = Buffer.allocUnsafe(blockSize);
       while (this.offset < end) {
         const n = readSync(fd, buffer, 0, Math.min(end - this.offset, blockSize), this.offset);
@@ -114,10 +116,34 @@ export class AgyConversationLog {
           if (id && id !== ids.at(-1)) ids.push(id);
         }
       }
-    } catch { /* The hook remains authoritative if the log is unavailable. */ }
+    } catch { /* No foreground observation. Keep the existing owner. */ }
     finally { if (fd !== undefined) closeSync(fd); }
     return ids;
   }
+}
+
+// AGY streams whichever panel is visible, including nested research agents.
+// An explicitly opened child may itself own a run; stop at that owner if supplied.
+// A missing row (or an older schema) is inconclusive; it cannot prove a switch.
+export function agyConversationRoot(id, dir = dirname(logDir()), owner = null) {
+  let db;
+  try {
+    db = new Database(join(dir, 'conversation_summaries.db'), { readonly: true, fileMustExist: true, timeout: 25 });
+    const row = db.prepare(`
+      WITH RECURSIVE family(id, parent, depth) AS (
+        SELECT conversation_id, parent_conversation_id, nesting_depth
+          FROM conversation_summaries WHERE conversation_id = @id
+        UNION
+        SELECT s.conversation_id, s.parent_conversation_id, s.nesting_depth
+          FROM conversation_summaries s JOIN family f ON s.conversation_id = f.parent
+          WHERE f.parent <> '' AND f.id IS NOT @owner
+      )
+      SELECT CASE WHEN parent = @owner THEN @owner ELSE id END AS id FROM family
+      WHERE id = @owner OR parent = @owner OR (parent = '' AND depth = 0)
+    `).get({ id, owner });
+    return row?.id || null;
+  } catch { return null; }
+  finally { db?.close(); }
 }
 
 export function findLiveAgySession(id, { excludePids = [], dir = logDir() } = {}) {
@@ -133,7 +159,11 @@ export function findLiveAgySession(id, { excludePids = [], dir = logDir() } = {}
     const startedAt = starts.get(log.pid);
     if (startedAt === undefined || Math.abs(startedAt - log.start) > 2500) continue;
     const reader = new AgyConversationLog({ pid: log.pid, path: log.path, startedAt });
-    if (reader.read({ all: true }).at(-1) === id) return { pid: log.pid, sessionId: id };
+    const views = reader.read({ all: true });
+    const visible = views.at(-1);
+    if (visible === id || (views.includes(id) && agyConversationRoot(visible, dirname(dir), id) === id)) {
+      return { pid: log.pid, sessionId: id };
+    }
   }
   return null;
 }

@@ -52,17 +52,26 @@ function codexPtyCommands() {
   // into the TUI it draws a panel nothing outside the terminal can see, so it
   // is not offered here at all.
   return [
-    "compact", "init", "review", "status", "usage",
-    "diff", "mcp", "rename", "goal",
-    "ps", "stop", "quit", "exit",
-  ].map((name) =>
+    ...[
+      "compact", "init", "review", "status", "usage",
+      "diff", "mcp", "rename", "goal",
+      "ps", "stop",
+    ].map((name) =>
+      cmd({
+        name,
+        description: "",
+        availableDuringTask: true,
+        route: "inject",
+      }),
+    ),
     cmd({
-      name,
-      description: "",
+      name: "quit",
+      aliases: ["exit"],
+      description: "Exit Codex",
       availableDuringTask: true,
-      route: "inject",
+      route: "app",
     }),
-  );
+  ];
 }
 
 function claudeManagedCommands({ nativeConfig = false } = {}) {
@@ -85,7 +94,7 @@ function claudeManagedCommands({ nativeConfig = false } = {}) {
     // exporting are the App's own actions, not the agent's.
     cmd({ name: "rename", description: "Rename this session", argumentHint: "<new name>", availableDuringTask: true, route: "app" }),
     cmd({ name: "export", description: "Export the conversation", availableDuringTask: true, route: "app" }),
-    cmd({ name: "quit", description: "End this session", availableDuringTask: true, route: "app" }),
+    cmd({ name: "quit", aliases: ["exit"], description: "End this session", availableDuringTask: true, route: "app" }),
     // Every session can be put on a reasoning level — it rides the same
     // applyEffort channel the App's effort control uses, not the CLI's /effort.
     cmd({ name: "effort", description: "Choose the reasoning effort for this session", argumentHint: "[level]", availableDuringTask: true }),
@@ -109,14 +118,23 @@ function claudePtyCommands({ nativeConfig = false } = {}) {
     "skill-doctor", "pause-memory",
   ];
   if (nativeConfig) names.push("model", "effort");
-  return names.map((name) =>
+  return [
+    ...names.map((name) =>
+      cmd({
+        name,
+        description: "",
+        availableDuringTask: true,
+        route: "inject",
+      }),
+    ),
     cmd({
-      name,
-      description: "",
+      name: "quit",
+      aliases: ["exit"],
+      description: "End this session",
       availableDuringTask: true,
-      route: "inject",
+      route: "app",
     }),
-  );
+  ];
 }
 
 // The command list a session advertises. `transport` is the runtime the

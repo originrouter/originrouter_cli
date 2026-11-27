@@ -1,4 +1,5 @@
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
+import { deleteLocalAgentConversation } from "../agent/agentConversationDeletion.js";
 // Stage 3: Daemon local HTTP API.
 //
 // Bound to 0.0.0.0 by default — see [DEFAULT_BIND_ADDRESS]. The browser-facing
@@ -345,6 +346,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     collaborationCoordinator,
     collaborationRuntime: ctx.collaborationRuntime || null,
     agentCatalog: ctx.agentCatalog || null,
+    syncAgentDeletions: ctx.syncAgentDeletions,
     managedAgentSupervisor: ctx.managedAgentSupervisor || null,
     deviceE2eeLocalGateway: ctx.deviceE2eeLocalGateway || null,
     localPairingManager: ctx.localPairingManager || null,
@@ -910,6 +912,16 @@ async function dispatch(ctx, req, res) {
         sessions: ctx.externalAgentRegistry.list({ includeCollaboration: false }),
       });
     }
+    if (req.method === "POST" && pathname === "/agent/catalog/deletions/lookup") {
+      if (!ctx.agentCatalog) return sendError(res, 503, "agent catalog unavailable");
+      const body = await readJsonBody(req).catch(() => null);
+      if (!Array.isArray(body?.session_ids) || body.session_ids.length > 200
+          || body.session_ids.some((id) => typeof id !== "string" || id.length > 64)) {
+        return sendError(res, 400, "Invalid Agent session identifiers");
+      }
+      return sendOk(res, { session_ids: body.session_ids.filter((sessionId) =>
+        ctx.agentCatalog.isDeletedIdentity({ sessionId })) });
+    }
     if (req.method === "POST" && pathname === "/agent/local/mcp-gateway") {
       const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
       if (body.__error) return sendError(res, 400, body.__error);
@@ -1408,6 +1420,20 @@ async function dispatch(ctx, req, res) {
     const catalogConversationMatch = pathname.match(
       /^\/agent\/catalog\/conversations\/([^/]+)$/,
     );
+    if (req.method === "DELETE" && catalogConversationMatch) {
+      if (!ctx.agentCatalog) return sendError(res, 503, "agent catalog unavailable");
+      const conversationId = decodeURIComponent(catalogConversationMatch[1]);
+      try {
+        const result = deleteLocalAgentConversation(ctx.agentCatalog, conversationId);
+        ctx.syncAgentDeletions?.().catch(() => {});
+        return sendOk(res, result);
+      } catch (error) {
+        const status = { invalid_conversation_id: 400, agent_conversation_not_found: 404,
+          agent_conversation_active: 409 }[error.code] || 503;
+        return sendError(res, status, status === 503 ? "Device cleanup pending" : error.message,
+          { reason: status === 503 ? "agent_local_cleanup_pending" : error.code });
+      }
+    }
     if (req.method === "GET" && catalogConversationMatch) {
       if (!ctx.agentCatalog) return sendError(res, 503, "agent catalog unavailable");
       const conversationId = decodeURIComponent(catalogConversationMatch[1]);
@@ -1525,6 +1551,9 @@ async function dispatch(ctx, req, res) {
     if (localAgentMatch) {
       const sessionId = decodeURIComponent(localAgentMatch[1]);
       const action = localAgentMatch[2];
+      if (ctx.agentCatalog?.isDeletedIdentity?.({ sessionId })) {
+        return sendError(res, 410, "Agent conversation was deleted", { reason: "agent_conversation_deleted" });
+      }
       // Keep runtime registration, heartbeats, event publication and command
       // polling intact. Only the collaboration coordinator may enqueue worker
       // commands; ordinary App routes must not become a second controller.

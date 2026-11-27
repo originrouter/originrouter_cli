@@ -15,6 +15,7 @@ import { agyEffortVariants, parseAgyModels, agyFooterConfiguration, agyNativeMen
 import { AgyNativeQueueStore } from '../src/adapters/agy/nativeQueue.js';
 import { prepareAgyAttachments } from '../src/adapters/agy/nativeAttachments.js';
 import { configureAgyDeviceMcp } from '../src/adapters/agy/mcpSettings.js';
+import { recordAgyConversation } from './fixtures/agyConversationFamily.js';
 import { AgyAdapter } from '../src/adapters/agyAdapter.js';
 import { agyTranscriptPath, agyTranscriptItems, readAgyConversationHistory } from '../src/adapters/agy/history.js';
 
@@ -250,6 +251,87 @@ test('native MCP uses its own namespace and preserves a user or ACP server name'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('background and foreground subagents keep the same run and scoped tool approvals', async () => {
+  const home = fixture();
+  const a = new AgyAdapter({ home, args: ['--conversation', 'main'] });
+  const writes = [], focus = [];
+  a.sessionId = 'wrapper';
+  a.timeoutMs = 3000;
+  a.executor = { submitMessage: async text => writes.push(text) };
+  a.conversationLog = { read: () => focus.splice(0) };
+  const tool = { name: 'read_file', id: 'same-step' };
+  const request = conversationId => fetch(a.hookServer.env.ORIGINROUTER_AGY_HOOK_URL, {
+    method: 'POST', headers: { authorization: 'Bearer ' + a.hookServer.env.ORIGINROUTER_AGY_HOOK_TOKEN },
+    body: JSON.stringify({ hookEventName: 'PreToolUse', conversationId, toolCall: tool }),
+  }).then(r => r.json());
+  try {
+    recordAgyConversation(home, 'main');
+    recordAgyConversation(home, 'worker', 'main', 1);
+    recordAgyConversation(home, 'other');
+    await a.openBroker();
+    a.onHook({ conversationId: 'main', hookEventName: 'PreInvocation', modelName: 'parent-model' });
+    const parentRequest = request('main');
+    assert.ok(await a.waitFor(() => a.hookServer.pending.has('main:same-step')));
+    const nestedRequest = request('nested');
+    await delay(80);
+    recordAgyConversation(home, 'nested', 'worker', 2);
+    assert.ok(await a.waitFor(() => a.hookServer.pending.has('nested:same-step')));
+    a.onHook({ conversationId: 'nested', hookEventName: 'Stop', fullyIdle: true, modelName: 'child-model' });
+    // A different root's hook alone is not a TUI navigation event either.
+    a.onHook({ conversationId: 'other', hookEventName: 'PreInvocation' });
+    assert.equal((await request('other')).decision, 'deny');
+    focus.push('worker');
+    a.observeScreen('>\n────────────\n? for shortcuts');
+    assert.equal(await a.renameWhenIdle('main', 'new title'), false);
+    assert.equal(a.busy, true);
+    assert.equal(a.sessionModel, 'parent-model');
+    const events = a.scanStructuredEvents();
+    assert.equal(events.filter(e => e.type === 'agent.interaction.requested').length, 2);
+    assert.equal(events.filter(e => e.type === 'agent.tool_call.start').length, 1);
+    assert.ok(!events.some(e => ['agent.session.start', 'agent.task.complete'].includes(e.type)));
+    assert.equal(a.hookServer.resolve('nested:same-step', 'deny'), true);
+    assert.equal(a.hookServer.resolve('main:same-step', 'allow'), true);
+    assert.equal((await nestedRequest).decision, 'deny');
+    assert.equal((await parentRequest).decision, 'auto_approve');
+    a.onHook({ conversationId: 'main', hookEventName: 'Stop', fullyIdle: true });
+    a.messages.push({ id: 'q', text: 'for the parent' });
+    await a.pump();
+    assert.deepEqual(writes, []);
+    focus.push('main');
+    a.observeScreen('>\n────────────\n? for shortcuts');
+    await a.pump();
+    assert.deepEqual(writes, ['for the parent']);
+    focus.push('other');
+    assert.deepEqual(a.scanStructuredEvents().filter(e => e.type === 'agent.session.start').map(e => e.sessionId), ['other']);
+    assert.deepEqual(a.scanStructuredEvents(), []);
+  } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test('unknown foreground waits for native lineage and a child hook cannot claim an unnamed launch', async () => {
+  const home = fixture(), a = new AgyAdapter({ home });
+  const focus = [];
+  a.conversationLog = { read: () => focus.splice(0) };
+  try {
+    a.onHook({ conversationId: 'worker', hookEventName: 'PreInvocation' });
+    assert.equal(a.nativeSessionId, null);
+    recordAgyConversation(home, 'main');
+    recordAgyConversation(home, 'worker', 'main', 1);
+    a.onHook({ conversationId: 'worker', hookEventName: 'PreInvocation' });
+    assert.equal(a.nativeSessionId, null);
+    focus.push('main');
+    assert.equal(a.scanStructuredEvents()[0].sessionId, 'main');
+    focus.push('unindexed');
+    assert.deepEqual(a.scanStructuredEvents(), []);
+    focus.push('main');
+    recordAgyConversation(home, 'unindexed');
+    assert.deepEqual(a.scanStructuredEvents(), []);
+    focus.push('late-root');
+    assert.deepEqual(a.scanStructuredEvents(), []);
+    recordAgyConversation(home, 'late-root');
+    assert.ok(await a.waitFor(() => a.scanStructuredEvents().some(e => e.type === 'agent.session.start' && e.sessionId === 'late-root')));
+  } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
+});
+
 test('late binding baselines older rows while preserving the current turn', () => {
   const home = fixture();
   const a = new AgyAdapter({ args: ['--continue'], cwd: home, home });
@@ -262,6 +344,7 @@ test('late binding baselines older rows while preserving the current turn', () =
         content: 'old answer', thinking: 'old thought', created_at: '2020-01-01T00:00:01Z' },
       { step_index: 3, type: 'USER_INPUT', content: 'current', created_at: new Date().toISOString() },
     ].map(JSON.stringify).join('\n'));
+    recordAgyConversation(home, 'thread');
     a.onHook({ hookEventName: 'PreInvocation', conversationId: 'thread' });
     const events = a.scanStructuredEvents();
     assert.deepEqual(events.filter(e => e.eventId).map(e => e.text), ['current']);
@@ -280,6 +363,8 @@ test('native foreground changes are detected without a hook and only from the ow
   const id2 = '00000000-0000-0000-0000-000000000002';
   const line = id => 'I1124 09:50:33.678623     921 conversation_manager.go:1082] Streaming conversation ' + id;
   try {
+    recordAgyConversation(home, id1);
+    recordAgyConversation(home, id2);
     writeFileSync(log, 'I1124 09:50:33.678620      23 server.go:2650] Starting language server process with pid 1234\n' + line(id1) + '\n');
     a.afterNativeStart({ pid: 9876 }, 1);
     assert.ok(!a.scanStructuredEvents().some(e => e.type === 'agent.session.start'));
@@ -304,6 +389,7 @@ test('late binding uses prelaunch byte offsets even for two messages in the same
   const a = new AgyAdapter({ home, args: ['-c'] });
   try {
     appendFileSync(path, row(1, '本轮消息'));
+    recordAgyConversation(home, 'thread');
     a.onHook({ conversationId: 'thread' });
     assert.deepEqual(a.scanStructuredEvents().filter(e => e.eventId).map(e => e.text), ['本轮消息']);
     assert.deepEqual(a.scanStructuredEvents(), []);
@@ -315,6 +401,8 @@ test('a foreground switch after a hook does not need the original ID to appear i
   const a = new AgyAdapter({ home, args: ['--log-file', path] });
   const first = '00000000-0000-0000-0000-000000000001', next = '00000000-0000-0000-0000-000000000002';
   try {
+    recordAgyConversation(home, first);
+    recordAgyConversation(home, next);
     a.afterNativeStart({ pid: 321 }, 1);
     a.onHook({ conversationId: first });
     a.scanStructuredEvents();
@@ -452,4 +540,51 @@ test('title synchronization submits only to the idle owner and does not enqueue 
   assert.deepEqual(sent, ['/rename Chosen']);
   assert.deepEqual(adapter.messages, []);
   assert(!adapter.pendingEvents.some(event => event.type === 'user.text'));
+});
+
+test('readAgyConversationHistory compacts oversized tool outputs and refreshes cache on append', () => {
+  const home = fixture();
+  const path = agyTranscriptPath('large-tools', home);
+  mkdirSync(dirname(path), { recursive: true });
+  const bigOutput = 'x'.repeat(45000);
+  const bigThinking = 't'.repeat(20000);
+  const rows = [
+    { step_index: 1, type: 'USER_INPUT', content: 'please inspect these files', created_at: '2026-11-26T00:00:01Z' },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-4-neon-high',
+      thinking: bigThinking,
+      content: 'Reading three large files now.',
+      tool_calls: [
+        { id: 'c1', name: 'read_file', args: { Path: '/a' } },
+        { id: 'c2', name: 'read_file', args: { Path: '/b' } },
+        { id: 'c3', name: 'read_file', args: { Path: '/c' } },
+      ],
+      created_at: '2026-11-26T00:00:02Z',
+    },
+    { step_index: 3, type: 'GENERIC', status: 'DONE', content: bigOutput, created_at: '2026-11-26T00:00:03Z' },
+    { step_index: 4, type: 'GENERIC', status: 'DONE', content: bigOutput, created_at: '2026-11-26T00:00:04Z' },
+    { step_index: 5, type: 'GENERIC', status: 'DONE', content: bigOutput, created_at: '2026-11-26T00:00:05Z' },
+    { step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-high', content: 'All checked.', created_at: '2026-11-26T00:00:06Z' },
+  ];
+  try {
+    writeFileSync(path, rows.map(JSON.stringify).join('\n') + '\n');
+    const page = readAgyConversationHistory(path);
+    const texts = page.messages.filter(m => m.role === 'user' || m.role === 'assistant').map(m => m.text);
+    assert.deepEqual(texts, ['please inspect these files', 'Reading three large files now.', 'All checked.']);
+    const toolEnds = page.messages.filter(m => m.event?.type === 'agent.tool_call.end');
+    assert.equal(toolEnds.length, 3);
+    assert.ok(toolEnds.every(m => m.event.content.length <= 4096));
+    const thinking = page.messages.find(m => m.event?.type === 'agent.thinking');
+    assert.ok(thinking && thinking.event.text.length <= 8192);
+    const pageBytes = page.messages.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0);
+    assert.ok(pageBytes <= 96000);
+
+    // Appending a new row changes file size/mtime and must invalidate the cache.
+    appendFileSync(path, JSON.stringify({ step_index: 7, type: 'USER_INPUT', content: 'follow up', created_at: '2026-11-26T00:00:07Z' }) + '\n');
+    const refreshed = readAgyConversationHistory(path);
+    assert.equal(refreshed.messages.at(-1)?.text, 'follow up');
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

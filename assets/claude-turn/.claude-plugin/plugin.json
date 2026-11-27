@@ -1,0 +1,6 @@
+{
+  "name": "originrouter-turn",
+  "version": "1.0.0",
+  "description": "Report the main terminal turn's lifecycle to OriginRouter.",
+  "author": { "name": "OriginRouter" }
+}

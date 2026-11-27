@@ -24,6 +24,7 @@ Usage:
   originrouter agent setup [--cloud|--native]
   originrouter agent history [--search <text>] [--agent claude|codex] [--device <id>] [--status <status>] [--json]
   originrouter agent history show <conversation-id> [--json]
+  originrouter agent history delete <conversation-id> [--yes] [--json]
   originrouter history [question] [--agent claude|codex] [--device <id>] [--workspace <id>] [--since <ISO>] [--until <ISO>] [--limit N] [--archived] [--json]
 
 Agent collaboration:

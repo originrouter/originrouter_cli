@@ -58,6 +58,7 @@ export class SessionManager {
     buildAgentProviderEnvFn = buildAgentProviderEnv,
     auditStore = null,
     agentCatalog = null,
+    checkRemoteAgentResume = null,
     managedAgentSupervisor = null,
     agentBudgetStore = null,
     runtimeTaskStore = null,
@@ -81,6 +82,7 @@ export class SessionManager {
     this.buildAgentProviderEnvFn = buildAgentProviderEnvFn;
     this.auditStore = auditStore;
     this.agentCatalog = agentCatalog;
+    this.checkRemoteAgentResume = checkRemoteAgentResume;
     this.managedAgentSupervisor = managedAgentSupervisor;
     this.agentBudgetStore = agentBudgetStore;
     this.runtimeTaskStore = runtimeTaskStore;
@@ -1041,6 +1043,46 @@ export class SessionManager {
       }
       return false;
     }
+    if (payload.type === "agent.workspace.list") {
+      isForeignRelayFrame(payload, this.deviceId);
+      const requestId = String(payload.requestId || "").slice(0, 96);
+      if (!requestId || !this.agentCatalog) return false;
+      Promise.resolve().then(() => {
+        const workspaces = this.agentCatalog.listWorkspaces({
+          search: payload.search || "",
+          deviceId: this.deviceId,
+          limit: payload.limit,
+        }).map((workspace) => {
+          let readiness = null;
+          try {
+            readiness = assessRegisteredWorkspaceForUnattended(workspace);
+          } catch (error) {
+            readiness = {
+              status: "blocked",
+              remote_eligible: false,
+              code: error?.code || "WORKSPACE_UNATTENDED_UNAVAILABLE",
+              summary: error?.message || "The workspace is not available for unattended execution.",
+              action: null,
+            };
+          }
+          return {
+            ...workspace,
+            unattended_execution: readiness,
+          };
+        });
+        return { workspaces };
+      }).then((result) => this.relayClient.send("agent.workspace.list.result", {
+        requestId,
+        ...result,
+      })).catch((error) => this.relayClient.send("agent.workspace.list.result", {
+        requestId,
+        error: error.message || "workspace list failed",
+        reason: error.code || "workspace_list_failed",
+      })).catch((error) => {
+        console.error(`[agent-workspace] ${error.message}`);
+      });
+      return true;
+    }
     if (payload.type === "agent.workspace.browse") {
       // The relay's envelope decided this frame was delivered here; the
       // payload's own `targetDeviceId` is the sender restating it, and it is
@@ -1105,10 +1147,49 @@ export class SessionManager {
       return true;
     }
     if (payload.type === "agent.launch.request") {
-      if (!this.managedAgentSupervisor) return false;
-      this.managedAgentSupervisor.start(payload).catch((error) => {
-        console.error(`[agent-launch] ${error.code || "launch_failed"}: ${error.message}`);
-      });
+      isForeignRelayFrame(payload, this.deviceId);
+      const requestId = String(payload.requestId || "").slice(0, 96);
+      const launchId = String(payload.launchId || payload.launch_id || "").slice(0, 96);
+      const sessionId = String(payload.sessionId || payload.session_id || "").slice(0, 64);
+      const replyLaunchResult = (body) => {
+        if (!requestId) return Promise.resolve();
+        return this.relayClient.send("agent.launch.result", {
+          requestId,
+          ...(launchId ? { launchId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...body,
+        }).catch((sendError) => {
+          console.error(`[agent-launch] reply failed: ${sendError.message}`);
+        });
+      };
+      if (!this.managedAgentSupervisor) {
+        if (!requestId) return false;
+        replyLaunchResult({
+          accepted: false,
+          code: "MANAGED_LAUNCH_UNAVAILABLE",
+          reason: "MANAGED_LAUNCH_UNAVAILABLE",
+          error: "Remote Agent launch is not enabled on this device.",
+        });
+        return true;
+      }
+      Promise.resolve()
+        .then(() => this.checkRemoteAgentResume?.(payload))
+        .then(() => this.managedAgentSupervisor.start(payload))
+        .then((launched) => replyLaunchResult({
+          ...launched,
+          accepted: true,
+        }))
+        .catch((error) => {
+          const code = String(error?.code || "LAUNCH_FAILED");
+          const message = String(error?.message || "Agent launch failed.");
+          console.error(`[agent-launch] ${code}: ${message}`);
+          return replyLaunchResult({
+            accepted: false,
+            code,
+            reason: code,
+            error: message,
+          });
+        });
       return true;
     }
     if (payload.type === "session.start") {

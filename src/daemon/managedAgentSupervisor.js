@@ -106,6 +106,8 @@ export class ManagedAgentSupervisor {
     if (!AGENTS.has(agent)) {
       throw launchError("UNSUPPORTED_AGENT", `Unsupported Agent: ${agent || "unknown"}`);
     }
+    this.catalog.requireUndeletedIdentity?.({ conversationId: resumeConversationId || conversationId,
+      sessionId, agent, nativeSessionId });
     if (agent === 'agy' && isCollaborationSessionPayload(payload)) throw launchError('UNSUPPORTED_AGENT', 'Antigravity collaboration is not supported.');
     let nativeConfig = agent === 'agy' || payload.nativeConfig === true || payload.native_config === true;
     if (nativeConfig && payload.provider) throw launchError('INVALID_PROVIDER', 'Native sessions cannot select an OriginRouter model provider.');
@@ -161,14 +163,24 @@ export class ManagedAgentSupervisor {
     // A raw path delivered from another device must be classified before any
     // catalog lookup can resolve or stat it. A workspace id is safe to look up
     // as metadata only and is checked below once its canonical path is known.
+    // If an absolute path was already locally authorized in SQLite (pure
+    // metadata lookup, zero filesystem syscalls), defer to
+    // `assessRegisteredWorkspaceForUnattended` below so subject & access checks
+    // run without falsely blocking an already-authorized protected directory.
     if (isAbsolute(workspaceReference)) {
-      try {
-        requireRemoteWorkspacePathPreflight(workspaceReference);
-      } catch (error) {
-        throw launchError(
-          error?.code || "WORKSPACE_UNATTENDED_UNAVAILABLE",
-          error?.message || "The workspace requires local authorization before remote use.",
-        );
+      const registered = this.catalog?.getRegisteredWorkspaceWithoutFilesystem?.(
+        workspaceReference,
+        { deviceId: this.deviceId },
+      );
+      if (!registered?.unattended_authorized_at) {
+        try {
+          requireRemoteWorkspacePathPreflight(workspaceReference);
+        } catch (error) {
+          throw launchError(
+            error?.code || "WORKSPACE_UNATTENDED_UNAVAILABLE",
+            error?.message || "The workspace requires local authorization before remote use.",
+          );
+        }
       }
     }
     if (Boolean(resumeConversationId) !== Boolean(nativeSessionId)) {

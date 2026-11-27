@@ -1,3 +1,4 @@
+import { watch } from "node:fs";
 import { startCodexNativeBridge } from "./codex/nativeBridge.js";
 import { TerminalAdapter } from "./terminalAdapter.js";
 import {
@@ -123,7 +124,7 @@ export class CodexAdapter extends TerminalAdapter {
     return events;
   }
 
-  async beforeStart({ sessionId, cwd, env, interactions }) {
+  async beforeStart({ sessionId, cwd, env, interactions, onEventsReady }) {
     // Stage 8.9: capture sessionId for dual-emit. The Codex event
     // mapper never sees sessionId; the adapter enriches here.
     this.sessionId = sessionId ?? null;
@@ -133,9 +134,27 @@ export class CodexAdapter extends TerminalAdapter {
     if (interactions && this.appServerAvailable === null) {
       this.nativeBridge = await startCodexNativeBridge({
         launch: this.buildLaunch(), sessionId, cwd: this.cwd, env, interactions,
+        onTurnRequest: frame => this.observeSubmissionRequest(frame),
+        onReply: frame => this.observeSubmissionReply(frame),
+        // The TUI can notify before its rollout is flushed. Keep a file
+        // notification armed until the ordered reader observes that boundary.
+        // Late tool rows then stay on the correct side of the turn end.
+        onTurn: (threadId, turnId, method) => {
+          if (this.nativeThread?.id !== threadId || !turnId) return;
+          this.rolloutBoundary = { turnId, start: method === "turn/started" };
+          if (!this.rolloutWatcher && this.nativeThread.path && onEventsReady) {
+            try {
+              this.rolloutWatcher = watch(this.nativeThread.path, { persistent: false }, onEventsReady);
+              this.rolloutWatcher.on("error", () => this.closeRolloutWatcher());
+            } catch { /* Periodic reconciliation covers unavailable files. */ }
+          }
+          onEventsReady?.();
+        },
         onThread: thread => {
-          if (thread.ephemeral || thread.parentThreadId || !thread.id) return;
+          if (thread.ephemeral || thread.parentThreadId || thread.source?.subAgent || !thread.id) return;
           if (this.nativeThread?.id !== thread.id) {
+            if (this.nativeThread) this.submission?.finish("native_delivery_uncertain");
+            this.closeRolloutWatcher();
             this.previousThread = this.nativeThread;
             this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
           }
@@ -145,6 +164,7 @@ export class CodexAdapter extends TerminalAdapter {
             type: "agent.session.start", provider: "codex", sessionId: thread.id,
             cwd: thread.cwd, transcriptPath: thread.path,
           });
+          onEventsReady?.();
         },
       });
       if (this.nativeBridge) return true;
@@ -227,22 +247,72 @@ export class CodexAdapter extends TerminalAdapter {
     this.nativeBridge?.onRegistered();
   }
 
+  // Keep the TUI in control of its composer, queue and native shortcuts.
+  // Bracketed paste gives multiline and burst input an explicit end before
+  // Enter. A successful PTY write alone cannot confirm native submission.
+  async submitRemoteMessage(executor, message, { isCommand, onRefusal } = {}) {
+    if (this.submission) return false;
+    const write = async options => {
+      if (executor.submitMessage) return (await executor.submitMessage(message, options)) !== false;
+      executor.write(message);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      executor.write("\r");
+      return true;
+    };
+    if (isCommand) return write();
+    let finish;
+    const receipt = new Promise(resolve => { finish = resolve; });
+    this.submission = { message, finish, startedAt: Date.now() };
+    const timer = setTimeout(() => finish("native_delivery_uncertain"), 8000);
+    try {
+      if (!(await write({ bracketedPaste: true }))) return false;
+      const reason = await receipt;
+      if (reason) onRefusal?.(reason);
+      return !reason;
+    } finally {
+      clearTimeout(timer);
+      this.submission = null;
+    }
+  }
+
+  observeSubmissionRequest({ id, params }) {
+    const pending = this.submission;
+    if (!pending || id == null || pending.requestId != null || !this.nativeThread ||
+        params?.threadId !== this.nativeThread.id || !Array.isArray(params.input)) return;
+    const text = params.input.filter(part => part?.type === "text").map(part => part.text).join("\n");
+    if (pending.message.trim() === text.trim()) pending.requestId = id;
+  }
+
+  observeSubmissionReply(frame) {
+    if (this.submission?.requestId != null && frame.id === this.submission.requestId) {
+      this.submission.finish(frame.error ? "native_not_ready" : null);
+    }
+  }
+
   scanStructuredEvents() {
     if (this.nativeBridge && !this.nativeThread?.path) return this.pendingEvents.splice(0);
     const scanned = this.nativeBridge
       ? this.scanner.scan().filter(event => event.type !== "agent.session.start")
       : this.scanner.scan();
-    if (!this.nativeBridge && this.scanner.transcriptPath && !this._reportedTranscriptPath) {
-      this._reportedTranscriptPath = true;
-      scanned.unshift({
-        type: "agent.session.start",
-        provider: "codex",
-        sessionId: this.sessionId,
-        transcriptPath: this.scanner.transcriptPath,
-        cwd: this.cwd,
-      });
+    for (const event of scanned) {
+      if (event.type === "agent.session.start") event.transcriptPath ||= this.scanner.transcriptPath;
+      const boundary = this.rolloutBoundary;
+      if (boundary && event.id === boundary.turnId && (boundary.start
+        ? event.type === "agent.task.started"
+        : ["agent.task.aborted", "agent.task.complete", "agent.task.failed"].includes(event.type))) {
+        this.closeRolloutWatcher();
+      }
+      if (!this.nativeBridge && event.type === "user.text" &&
+          this.submission && Date.parse(event.createdAt) >= this.submission.startedAt &&
+          event.text.trim() === this.submission.message.trim()) this.submission.finish(null);
     }
     return [...this.pendingEvents.splice(0), ...scanned];
+  }
+
+  closeRolloutWatcher() {
+    this.rolloutWatcher?.close();
+    this.rolloutWatcher = null;
+    this.rolloutBoundary = null;
   }
 
   transcriptForThread(id) {
@@ -294,6 +364,8 @@ export class CodexAdapter extends TerminalAdapter {
   }
 
   cleanup() {
+    this.closeRolloutWatcher();
+    this.submission?.finish("native_delivery_uncertain");
     this.nativeBridge?.close();
     for (const [callId, pending] of this.pendingApprovals) {
       pending.resolve("denied");

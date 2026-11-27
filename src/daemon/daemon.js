@@ -48,6 +48,7 @@ import { LocalAuditStore } from "../persistence/localAuditStore.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
 import { AiOperationReviewer } from "../runtime/aiOperationReviewer.js";
 import { AgentCatalog } from "../persistence/agentCatalog.js";
+import { checkRemoteAgentResume, resumeLocalAgentDeletions, syncAgentConversationDeletions } from "../agent/agentConversationDeletion.js";
 import { readSessions } from "../persistence/sessionLog.js";
 import { ExternalAgentRegistry } from "../local/externalAgentRegistry.js";
 import { RuntimeTaskStore } from "../runtime/runtimeTaskStore.js";
@@ -323,6 +324,11 @@ export async function startDaemon(args) {
   });
   const agentCatalog = new AgentCatalog({ stateDir });
   agentCatalog.migrateLegacySessions(readSessions());
+  try {
+    resumeLocalAgentDeletions(agentCatalog);
+  } catch (error) {
+    console.error(`[agent-history] local cleanup deferred: ${error.code || error.name}`);
+  }
   // History recorded before `device_name` existed has no device to show beside
   // the workspace path. This device is the only one whose name we can resolve.
   agentCatalog.backfillDeviceName({
@@ -331,14 +337,26 @@ export async function startDaemon(args) {
   });
   let agentActivitySyncInFlight = null;
   let agentHistorySyncInFlight = null;
+  let agentDeletionSyncInFlight = null;
+  const syncDeletions = async ({ outgoingOnly = false } = {}) => {
+    if (agentDeletionSyncInFlight) {
+      const current = agentDeletionSyncInFlight;
+      if (outgoingOnly || !current.outgoingOnly) return current.promise;
+      await current.promise;
+      return syncDeletions();
+    }
+    const promise = syncAgentConversationDeletions(agentCatalog, stateDir, undefined, { outgoingOnly })
+      .finally(() => { agentDeletionSyncInFlight = null; });
+    agentDeletionSyncInFlight = { outgoingOnly, promise };
+    return promise;
+  };
   let lastAgentActivitySyncError = null;
   let lastAgentHistorySyncError = null;
   const syncAgentActivityHistory = () => {
     if (agentActivitySyncInFlight) return agentActivitySyncInFlight;
-    agentActivitySyncInFlight = syncAgentActivityCatalog({
-      catalog: agentCatalog,
-      stateDir,
-    })
+    agentActivitySyncInFlight = syncDeletions()
+      .then((ready) => ready ? syncAgentActivityCatalog({ catalog: agentCatalog, stateDir })
+        : { ok: false, error: "agent_deletion_sync_deferred" })
       .then((result) => {
         if (result.ok) {
           if (result.synced > 0) {
@@ -479,6 +497,7 @@ export async function startDaemon(args) {
     remoteCodingIdentity,
     auditStore,
     agentCatalog,
+    checkRemoteAgentResume: (payload) => checkRemoteAgentResume(payload, stateDir),
     managedAgentSupervisor,
     agentBudgetStore,
     runtimeTaskStore,
@@ -608,6 +627,7 @@ export async function startDaemon(args) {
     collaborationCoordinator,
     collaborationRuntime,
     agentCatalog,
+    syncAgentDeletions: () => syncDeletions({ outgoingOnly: true }),
     managedAgentSupervisor,
     externalAgentRegistry,
     deviceE2eeLocalGateway,
@@ -772,6 +792,7 @@ export async function startDaemon(args) {
   const syncTitles = createNativeTitleSync({ catalog: agentCatalog, registry: externalAgentRegistry });
   let titleTimer = null;
   let agentActivitySyncTimer = null;
+  let agentDeletionSyncTimer = null;
   let deviceE2eeRefreshTimer = null;
   let authContextTimer = null;
   let compatibilityUpdateTimer = null;
@@ -779,6 +800,7 @@ export async function startDaemon(args) {
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(agentDeletionSyncTimer);
     console.log(`[daemon] received ${signal}, shutting down…`);
     runtimeSupervisor.stop();
     scheduledTaskScheduler.stop();
@@ -1079,6 +1101,14 @@ export async function startDaemon(args) {
     });
   }, 5 * 60_000);
   agentActivitySyncTimer.unref?.();
+  agentDeletionSyncTimer = setInterval(() => {
+    if (relayConnected) {
+      void syncDeletions({ outgoingOnly: true }).catch((error) => console.error(`[agent-history] cleanup deferred: ${error.code || error.name}`));
+    } else {
+      try { resumeLocalAgentDeletions(agentCatalog); } catch {}
+    }
+  }, 15_000);
+  agentDeletionSyncTimer.unref?.();
   deviceE2eeRefreshTimer = setInterval(() => {
     if (!relayConnected) return;
     syncDeviceE2eeIdentity().catch((error) => {
@@ -1263,6 +1293,14 @@ export async function startDaemon(args) {
               if (!routed) return;
             } else if (deviceE2eeRelay.rejectsPlaintext(payload)) {
               console.error(`[device-e2ee] rejected plaintext ${payload?.type || "message"}`);
+              return;
+            }
+            if (
+              routed.type === "device.connected" ||
+              routed.type === "device.presence.changed" ||
+              routed.type === "agent_event" ||
+              routed.type === "agent_session_presence"
+            ) {
               return;
             }
             if (routed.type === "device.name.changed") {
