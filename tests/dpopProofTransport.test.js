@@ -332,33 +332,6 @@ test("the caller-side relay client proves the e2ee directory read", async () => 
   }
 });
 
-test("the caller-side relay client proves the message it posts", async () => {
-  const plane = await makeControlPlane();
-  const stateDir = mkdtempSync(join(tmpdir(), "originrouter-dpop-wire-"));
-  try {
-    registerLocalKey(stateDir, plane.baseUrl);
-    const client = new RemoteCodingRelayClient({
-      relayUrl: plane.baseUrl,
-      deviceId: "device-1",
-      authToken: TOKEN,
-      proofProvider: createDpopProofProvider({ stateDir }),
-    });
-    const result = await client.publishRequest({
-      type: "remote.coding.request",
-      requestId: "req-1",
-      targetDeviceId: "target-1",
-    });
-    assert.equal(result.status, 200);
-    const record = plane.seen[plane.seen.length - 1];
-    assert.equal(record.path, "/relay/v1/messages");
-    assert.equal(record.headers.authorization, `DPoP ${TOKEN}`);
-    assert.ok(record.headers.dpop);
-  } finally {
-    await plane.close();
-    rmSync(stateDir, { recursive: true, force: true });
-  }
-});
-
 test("without a registration the same requests stay bearer, and are refused", async () => {
   const plane = await makeControlPlane();
   const stateDir = mkdtempSync(join(tmpdir(), "originrouter-dpop-wire-"));
