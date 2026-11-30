@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ManagedAgentSupervisor } from "../src/daemon/managedAgentSupervisor.js";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
+import { getAllRoutes, hashRoutes } from "../src/config/routes.js";
+import { buildCompatibilityRouteMap } from "../src/compatibility/routeMap.js";
+import { setSessionModel } from "../src/proxy/sessionModels.js";
+import { writeConfig, writeProxyState } from "../src/persistence/state.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "originrouter-managed-launch-"));
+process.env.ORIGINROUTER_HOME = stateDir;
 const catalog = new AgentCatalog({ stateDir });
 catalog.upsertSession({
   sessionId: "seed-session",
@@ -310,6 +315,66 @@ for (const agentType of ["claude", "codex"]) {
     (error) => Boolean(error.code) && error.code !== "WORKSPACE_NOT_FOUND",
   );
 }
+const launchConfig = {
+  providers: {
+    local: {
+      name: "local", type: "proxy", engine: "litellm", litellmProvider: "deepseek",
+      models: [{ id: "local-model", enabled: true }],
+    },
+  },
+};
+writeConfig(launchConfig);
+const routeMapPath = join(stateDir, "provider-route-map.json");
+writeFileSync(routeMapPath, JSON.stringify(buildCompatibilityRouteMap({ config: launchConfig })));
+writeProxyState({
+  state: "running", mode: "route", pid: process.pid, port: 40123,
+  routesHash: hashRoutes(getAllRoutes(launchConfig)), routeMapPath,
+  aliases: [],
+});
+const providerLaunch = {
+  launchId: "launch-with-provider",
+  sessionId: "run-with-provider",
+  conversationId: "conversation-with-provider",
+  agentType: "codex",
+  workspaceId: workspace.workspace_id,
+  initialMessage: "Use the selected provider.",
+};
+await assert.rejects(supervisor.start({ ...providerLaunch, launchProvider: "missing" }),
+  { code: "LAUNCH_PROVIDER_UNAVAILABLE" });
+const spawnsBeforeProvider = spawns.length;
+const [confirmed, concurrentRetry] = await Promise.all([
+  supervisor.start({ ...providerLaunch, launchProvider: "local" }),
+  supervisor.start({ ...providerLaunch, launchProvider: "local" }),
+]);
+assert.equal(confirmed.accepted, true);
+assert.equal(confirmed.launchProvider, "local");
+assert.equal(concurrentRetry.duplicate, true);
+assert.equal(concurrentRetry.launchProvider, "local");
+assert.equal(spawns.length, spawnsBeforeProvider + 1);
+const sourceFlag = "--originrouter-launch-provider";
+let providerArgs = spawns.at(-1).args;
+assert.equal(providerArgs[providerArgs.indexOf(sourceFlag) + 1], "local");
+setSessionModel(stateDir, providerLaunch.sessionId, {
+  agent: "codex", provider: "local", model: "local-model", launchProvider: "local",
+});
+child.emit("exit", 0, null);
+const providerDuplicate = await supervisor.start({ ...providerLaunch, launchProvider: "local" });
+assert.equal(providerDuplicate.duplicate, true);
+assert.equal(providerDuplicate.launchProvider, "local");
+catalog.updateSession(providerLaunch.sessionId, { nativeSessionId: "native-with-provider" });
+const providerResume = await supervisor.start({
+  ...providerLaunch,
+  launchId: "resume-with-provider",
+  sessionId: "resumed-with-provider",
+  resumeConversationId: providerLaunch.conversationId,
+  nativeSessionId: "native-with-provider",
+  initialMessage: "",
+});
+assert.equal(providerResume.accepted, true);
+providerArgs = spawns.at(-1).args;
+assert.equal(providerArgs[providerArgs.indexOf(sourceFlag) + 1], "local");
+assert.equal(providerArgs[providerArgs.indexOf("--model") + 1], "local-model");
+child.emit("exit", 0, null);
 catalog.close();
 
 console.log("managed Agent supervisor tests ok");

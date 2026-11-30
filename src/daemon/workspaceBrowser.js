@@ -1,6 +1,10 @@
 import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import {
+  assessRegisteredWorkspaceForUnattended,
+  requireRemoteWorkspacePathPreflight,
+} from "../runtime/unattendedWorkspaceReadiness.js";
 
 const DEFAULT_LIMIT = 40;
 const MAX_LIMIT = 80;
@@ -9,7 +13,7 @@ function safeText(value, maxLength = 4096) {
   return String(value ?? "").trim().slice(0, maxLength);
 }
 
-function expandHome(value) {
+export function expandWorkspaceBrowsePath(value) {
   const text = safeText(value);
   if (!text || text === "~") return homedir();
   // Accept both separators: on Windows `path.sep` is "\\", but users and
@@ -19,25 +23,36 @@ function expandHome(value) {
   return text;
 }
 
-async function canonicalDirectory(value) {
+export function requireRegisteredOrSafeWorkspacePath(path, { catalog, deviceId }) {
+  const registered = catalog?.getRegisteredWorkspaceWithoutFilesystem?.(path, { deviceId });
+  if (!registered?.trusted || !assessRegisteredWorkspaceForUnattended(registered, { checkAccess: false }).remote_eligible) {
+    requireRemoteWorkspacePathPreflight(path);
+  }
+  return registered;
+}
+
+async function canonicalDirectory(value, checkPath) {
   const absolute = isAbsolute(value) ? value : resolve(value);
-  const info = await stat(absolute);
+  checkPath?.(absolute);
+  const canonical = await realpath(absolute);
+  if (canonical !== absolute) checkPath?.(canonical);
+  const info = await stat(canonical);
   if (!info.isDirectory()) {
     const error = new Error("workspace path is not a directory");
     error.code = "WORKSPACE_NOT_DIRECTORY";
     throw error;
   }
-  return realpath(absolute);
+  return canonical;
 }
 
-async function resolveBrowseLocation(rawPath, rawQuery) {
-  const requested = expandHome(rawPath);
+async function resolveBrowseLocation(rawPath, rawQuery, checkPath) {
+  const requested = expandWorkspaceBrowsePath(rawPath);
   const query = safeText(rawQuery, 256);
   if (!requested) {
-    return { currentPath: await canonicalDirectory(homedir()), prefix: query };
+    return { currentPath: await canonicalDirectory(homedir(), checkPath), prefix: query };
   }
   try {
-    return { currentPath: await canonicalDirectory(requested), prefix: query };
+    return { currentPath: await canonicalDirectory(requested, checkPath), prefix: query };
   } catch (error) {
     if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
     let candidate = requested;
@@ -45,7 +60,7 @@ async function resolveBrowseLocation(rawPath, rawQuery) {
       const parent = dirname(candidate);
       try {
         return {
-          currentPath: await canonicalDirectory(parent),
+          currentPath: await canonicalDirectory(parent, checkPath),
           prefix: query || basename(candidate),
         };
       } catch (parentError) {
@@ -57,7 +72,7 @@ async function resolveBrowseLocation(rawPath, rawQuery) {
   }
 }
 
-function publicWorkspace(workspace) {
+function publicWorkspace(workspace, readiness) {
   if (!workspace) return null;
   return {
     workspace_id: workspace.workspace_id || "",
@@ -67,6 +82,7 @@ function publicWorkspace(workspace) {
     canonical_path: workspace.canonical_path || "",
     repo_root: workspace.repo_root || "",
     trusted: workspace.trusted === true,
+    unattended_execution: readiness,
   };
 }
 
@@ -76,9 +92,24 @@ export async function browseAgentWorkspaces({
   limit = DEFAULT_LIMIT,
   catalog = null,
   deviceId = "",
+  remote = false,
 } = {}) {
   const normalizedLimit = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || DEFAULT_LIMIT));
-  const location = await resolveBrowseLocation(path, query);
+  const checkPath = remote ? (candidate) => requireRegisteredOrSafeWorkspacePath(candidate, { catalog, deviceId }) : null;
+  const location = await resolveBrowseLocation(path, query, checkPath);
+  const workspaceInfo = (canonicalPath) => {
+    const exact = catalog?.getRegisteredWorkspaceWithoutFilesystem
+      ? catalog.getRegisteredWorkspaceWithoutFilesystem(canonicalPath, { deviceId })
+      : catalog?.getWorkspace(canonicalPath, { deviceId });
+    // Inherited trust does not establish OS access to a protected child.
+    const readiness = assessRegisteredWorkspaceForUnattended({ ...exact, canonical_path: canonicalPath });
+    const workspace = exact?.trusted
+      ? exact
+      : (!remote || readiness.status !== "requires_local_authorization")
+        ? catalog?.getTrustedWorkspaceForPath?.(canonicalPath, { deviceId })
+        : null;
+    return { workspace, readiness };
+  };
   const prefix = location.prefix.toLocaleLowerCase();
   const showHidden = prefix.startsWith(".");
   const children = await readdir(location.currentPath, { withFileTypes: true });
@@ -88,21 +119,20 @@ export async function browseAgentWorkspaces({
     if (prefix && !child.name.toLocaleLowerCase().startsWith(prefix)) continue;
     const candidate = join(location.currentPath, child.name);
     try {
+      const canonicalPath = await realpath(candidate);
       if (!child.isDirectory()) {
-        const info = await stat(candidate);
+        checkPath?.(canonicalPath);
+        const info = await stat(canonicalPath);
         if (!info.isDirectory()) continue;
       }
-      const canonicalPath = await realpath(candidate);
-      const exactWorkspace = catalog?.getWorkspace(canonicalPath, { deviceId });
-      const workspace = exactWorkspace?.trusted
-        ? exactWorkspace
-        : catalog?.getTrustedWorkspaceForPath?.(canonicalPath, { deviceId });
+      const { workspace, readiness } = workspaceInfo(canonicalPath);
       entries.push({
         name: child.name,
         path: canonicalPath,
         trusted: workspace?.trusted === true,
         workspace_id: workspace?.workspace_id || "",
         repo_root: workspace?.repo_root || "",
+        unattended_execution: readiness,
       });
     } catch {
       // A single unreadable or disappearing child must not break the page.
@@ -112,10 +142,7 @@ export async function browseAgentWorkspaces({
     numeric: true,
     sensitivity: "base",
   }));
-  const exactCurrentWorkspace = catalog?.getWorkspace(location.currentPath, { deviceId });
-  const currentWorkspace = exactCurrentWorkspace?.trusted
-    ? exactCurrentWorkspace
-    : catalog?.getTrustedWorkspaceForPath?.(location.currentPath, { deviceId });
+  const current = workspaceInfo(location.currentPath);
   const parent = dirname(location.currentPath);
   const pageEntries = entries.slice(0, normalizedLimit);
   // Bridge control messages are capped at 128 KiB. Very deep paths can make
@@ -131,7 +158,7 @@ export async function browseAgentWorkspaces({
     current_path: location.currentPath,
     parent_path: parent === location.currentPath ? "" : parent,
     query: location.prefix,
-    current_workspace: publicWorkspace(currentWorkspace),
+    current_workspace: publicWorkspace(current.workspace, current.readiness),
     entries: pageEntries,
     truncated: entries.length > pageEntries.length,
   };

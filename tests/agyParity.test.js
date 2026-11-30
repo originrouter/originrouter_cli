@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { AgyAcpClient } from '../src/adapters/agy/acpClient.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgyAcpAdapter } from '../src/adapters/agyAcpAdapter.js';
 import { agyPromptContent, agyToolContent } from '../src/adapters/agy/acpContent.js';
-import { agyTranscriptItems } from '../src/adapters/agy/history.js';
+import { agyTranscriptItems, agyTranscriptPath, readAgyConversationHistory } from '../src/adapters/agy/history.js';
 import { handleRemoteEvent } from '../src/local/agentSessionPrimitives.js';
 import { ExternalAgentRegistry } from '../src/local/externalAgentRegistry.js';
 import { evaluateAutonomyInteraction } from '../src/runtime/agentAutonomyPolicy.js';
@@ -78,6 +81,37 @@ test('recovery cancels only its current turn and acknowledges the native respons
   assert.equal(events.filter(e => e.type === 'agent.task.aborted').length, 1);
   assert.equal(events.some(e => e.type === 'agent.task.complete'), false);
   a.cleanup();
+});
+
+test('a failed ACP compaction reports its result before a steering prompt settles', async () => {
+  const a = await adapter();
+  const root = mkdtempSync(join(tmpdir(), 'agy-acp-compact-'));
+  a.historyStateDir = root;
+  const path = a.transcriptPath = agyTranscriptPath(a.nativeSessionId, root);
+  mkdirSync(dirname(path), { recursive: true });
+  const add = (step_index, type, content, extra = {}) => appendFileSync(path, JSON.stringify({
+    step_index, type, content, status: 'DONE', created_at: new Date().toISOString(), ...extra,
+  }) + '\n');
+  try {
+    assert.equal(await a.submitRemoteMessage(null, '/compact', { isCommand: true, requestId: 'compact-1' }), true);
+    assert.equal(await a.submitRemoteMessage(null, 'steer'), true);
+    a.client.prompts[0].reject(new Error('compaction failed'));
+    await delay(0);
+    assert.equal(a.busy, true);
+    const result = a.scanStructuredEvents().find(event => event.commandRequestId === 'compact-1');
+    assert.equal(result?.phase, 'failed');
+    a.client.prompts[1].resolve({ stopReason: 'end_turn' });
+    await delay(0);
+    assert.equal(a.busy, false);
+    assert.ok(!a.scanStructuredEvents().some(event => event.commandRequestId === 'compact-1'));
+    add(1, 'USER_INPUT', '/compact');
+    const bound = a.scanStructuredEvents();
+    assert.deepEqual(bound.map(event => event.phase), ['submitted', 'failed']);
+    assert.equal(readAgyConversationHistory(path, { stateDir: root }).messages[0].event.phase, 'failed');
+    assert.deepEqual(a.scanStructuredEvents(), []);
+    add(2, 'CHECKPOINT', '# Resuming from a compaction', { source: 'SYSTEM' });
+    assert.ok(a.scanStructuredEvents().some(event => event.commandRequestId === 'compact-1' && event.phase === 'completed'));
+  } finally { a.cleanup(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test('native MCP configuration is scoped to the wrapper state and session', async () => {

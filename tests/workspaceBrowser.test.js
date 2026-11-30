@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { browseAgentWorkspaces } from "../src/daemon/workspaceBrowser.js";
+import { browseAgentWorkspaces, requireRegisteredOrSafeWorkspacePath } from "../src/daemon/workspaceBrowser.js";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
 
 const root = mkdtempSync(join(tmpdir(), "originrouter-workspace-browser-"));
@@ -68,6 +68,7 @@ try {
   });
   assert.equal(page.entries[0].trusted, true);
   assert.equal(page.entries[0].workspace_id, workspace.workspace_id);
+  assert.equal(page.entries[0].unattended_execution.remote_eligible, true);
 
   page = await browseAgentWorkspaces({
     path: alpha,
@@ -76,9 +77,32 @@ try {
   });
   const nestedEntry = page.entries.find((item) => item.name === "nested-app");
   assert.equal(nestedEntry.trusted, true);
+  assert.equal(nestedEntry.unattended_execution.remote_eligible, true);
   assert.equal(nestedEntry.workspace_id, "", "inherited children must launch by exact path");
   const outsideLink = page.entries.find((item) => item.name === "outside-link");
   assert.equal(outsideLink.trusted, false, "symlinks outside the trusted parent must not inherit");
+
+  if (process.platform === "darwin") {
+    const protectedPath = join(homedir(), "Desktop", "workspace-preflight-fixture");
+    let registered = {
+      canonical_path: protectedPath,
+      trusted: true,
+      unattended_authorized_at: "2026-11-28T00:00:00.000Z",
+      unattended_authorization_subject: process.execPath,
+    };
+    const context = { deviceId: "device-1", catalog: {
+      getRegisteredWorkspaceWithoutFilesystem: () => registered,
+    } };
+    assert.equal(requireRegisteredOrSafeWorkspacePath(protectedPath, context), registered);
+    registered = { ...registered, unattended_authorization_subject: "/different/runtime/node" };
+    assert.throws(() => requireRegisteredOrSafeWorkspacePath(protectedPath, context), {
+      code: "TARGET_WORKSPACE_AUTHORIZATION_REQUIRED",
+    });
+    registered = null;
+    assert.throws(() => requireRegisteredOrSafeWorkspacePath(protectedPath, context), {
+      code: "TARGET_WORKSPACE_AUTHORIZATION_REQUIRED",
+    });
+  }
   assert.equal(
     catalog.getTrustedWorkspaceForPath(nested, { deviceId: "device-1" })
       .inherited_from_workspace_id,

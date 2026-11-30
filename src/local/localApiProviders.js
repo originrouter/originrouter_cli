@@ -23,6 +23,7 @@ import {
   remoteShareModelEntries,
 } from "../config/providerModels.js";
 import { readConfig, writeConfig } from "../persistence/state.js";
+import { managedLaunchProviderAgents } from "../config/managedAgentProvider.js";
 import { sendError, sendOk } from "./localApiHttp.js";
 import { projectRoutesForApi, projectSession } from "./localApiProjections.js";
 import { saveRoutesAndMaybeRestartProxy } from "./localApiRoutes.js";
@@ -42,6 +43,7 @@ export function handleProvidersList(ctx) {
   // their saved selection until they migrate to `route set codex.main`.
   const codexRoute = getAgentRoutes(config, "codex");
   for (const p of providers) {
+    p.launchAgents = managedLaunchProviderAgents(p);
     p.current = {
       claude: (routes.main?.provider === p.name || routes.small?.provider === p.name) ? p.name : null,
       codex:  codexRoute.main?.provider === p.name

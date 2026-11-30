@@ -66,7 +66,7 @@ export function codexBridgeArgs(args, cwd) {
   return { config, serverCwd, tui: [...(hasCwd ? [] : ["-C", cwd]), ...tui] };
 }
 
-export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onTurn, onTurnRequest, onReply }) {
+export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem }) {
   const args = codexBridgeArgs(launch.args, cwd);
   if (!args) return null;
   const help = await runCapture("codex", ["--help"]);
@@ -103,10 +103,13 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       reason: entry.winner === "terminal" ? "answered_on_terminal" : reason,
     });
   }
+  const childRequests = new Map();
+  const childRequestPrefix = "or-child-" + randomUUID() + "-";
   function close() {
     if (closed) return;
     closed = true;
     for (const id of pending.keys()) finish(id, "codex_disconnected");
+    for (const settle of childRequests.values()) settle({ error: true });
     terminal?.terminate();
     endpoint.close();
     server?.stdin.end();
@@ -127,6 +130,10 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
     const { item, threadId, itemId } = frame.params || {};
     if (frame.method === "turn/started" || frame.method === "turn/completed") {
       onTurn?.(threadId, frame.params?.turn?.id, frame.method);
+    }
+    if (frame.method === "thread/compacted" ||
+        (item?.type === "contextCompaction" && ["item/started", "item/completed"].includes(frame.method))) {
+      onCompactItem?.(frame);
     }
     if (item?.type === "fileChange" && item.id) {
       const key = JSON.stringify([threadId, item.id]);
@@ -181,6 +188,10 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       if (closed || socket.readyState !== WebSocket.OPEN) return;
       let frame;
       try { frame = JSON.parse(line); } catch { return; }
+      if (!frame.method && typeof frame.id === "string" && frame.id.startsWith(childRequestPrefix)) {
+        childRequests.get(frame.id)?.(frame);
+        return;
+      }
       socket.send(line);
       observe(frame);
     });
@@ -188,7 +199,11 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       if (closed) return;
       let frame;
       try { frame = JSON.parse(bytes); } catch { close(); return; }
-      if (frame.method === "turn/start" || frame.method === "turn/steer") onTurnRequest?.(frame);
+      if ((frame.method === "turn/start" || frame.method === "turn/steer") && onTurnRequest?.(frame) === false) {
+        socket.send(JSON.stringify({id:frame.id,error:{code:-32602,message:"The App message belongs to another thread."}}));
+        return;
+      }
+      if (frame.method === "thread/compact/start") onCompactRequest?.(frame);
       if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) threadRequests.add(frame.id);
       if (!frame.method && frame.id != null) {
         const entry = pending.get(frame.id);
@@ -200,6 +215,21 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   });
   return {
     close,
+    request(method, params) {
+      if (closed || !server?.stdin.writable) return Promise.reject(new Error("Codex disconnected"));
+      const id = childRequestPrefix + randomUUID();
+      return new Promise((resolve, reject) => {
+        const settle = frame => {
+          clearTimeout(timer);
+          childRequests.delete(id);
+          if (frame.error) reject(new Error("Codex did not confirm the subagent request"));
+          else resolve(frame.result);
+        };
+        const timer = setTimeout(() => settle({ error: true }), 5000);
+        childRequests.set(id, settle);
+        try { send({ id, method, params }); } catch { settle({ error: true }); }
+      });
+    },
     hasPendingInput: () => pending.size > 0,
     resolvePermission(payload) {
       const interactionId = payload.interactionId || payload.callId;

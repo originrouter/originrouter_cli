@@ -15,8 +15,13 @@
  *
  * Pure move: the logic is unchanged from `daemon.js`.
  */
-export function createRelayDispatch({ collaborationRuntime, externalAgentRelayRouter, sessionManager }) {
+export function createRelayDispatch({ collaborationRuntime, externalAgentRelayRouter, sessionManager, remoteCodingBridge = null }) {
   return async function dispatchRoutedRelayEvent(routed) {
+    // Remote coding responses claim first: they are ciphertext addressed to a
+    // local HTTP consumer, and nothing downstream understands them. The claim
+    // is by response-type only — the request direction still belongs to the
+    // session manager's worker-side handler.
+    if (remoteCodingBridge?.dispatch(routed)) return true;
     const collaborationHandled = await collaborationRuntime.handleRelayEvent(routed);
     if (collaborationHandled) return true;
     const externalHandled = await externalAgentRelayRouter.handle(routed);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { removeAgyCompactionOutcomes } from "../adapters/agy/history.js";
 import { isAccountStateDir } from "../persistence/accounts.js";
 import { AgentCatalog } from "../persistence/agentCatalog.js";
 import { removeSessionLogEntries } from "../persistence/sessionLog.js";
@@ -124,6 +125,9 @@ function cleanDevice(catalog, deletion) {
   for (const id of deletion.session_ids) {
     const digest = createHash("sha256").update(id).digest("hex");
     rmSync(join(catalog.stateDir, "audit", "sessions", `${digest}.jsonl`), { force: true });
+  }
+  if (deletion.agent_type === "agy") {
+    removeAgyCompactionOutcomes(catalog.stateDir, deletion.native_session_id);
   }
   catalog.db.prepare("UPDATE agent_conversation_deletions SET local_cleaned=1 WHERE conversation_id=?")
     .run(deletion.conversation_id);

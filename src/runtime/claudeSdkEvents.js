@@ -1,4 +1,5 @@
 import { displaySafeToolInput } from "./displaySafeToolInput.js";
+import { claudeCompactionFromRecord } from "./claudeTranscriptMessages.js";
 
 function safeText(value, maxLength = 4096) {
   return String(value || "").slice(0, maxLength);
@@ -67,7 +68,11 @@ function gatewayResponseId(message) {
   return candidates.find((value) => typeof value === "string" && value.trim()) || null;
 }
 
-export function mapClaudeSdkMessage(message) {
+export function mapClaudeSdkMessage(message, { includeChildContent = true } = {}) {
+  // SDK forwarding includes the child's own assistant blocks and tool results.
+  // Delegation and completion notices from the parent still belong to its transcript.
+  if (!includeChildContent && message.parent_tool_use_id &&
+      (message.type === 'assistant' || message.type === 'user')) return [];
   const events = [];
 
   if (message.type === "system" && message.subtype === "init") {
@@ -252,12 +257,7 @@ export function mapClaudeSdkMessage(message) {
   }
 
   if (message.type === "system" && message.subtype === "compact_boundary") {
-    events.push(activity(message, "context_compacted", "Claude compacted the conversation context", "", {
-      trigger: message.compact_metadata?.trigger,
-      pre_tokens: message.compact_metadata?.pre_tokens,
-      post_tokens: message.compact_metadata?.post_tokens,
-      duration_ms: message.compact_metadata?.duration_ms,
-    }, "status"));
+    events.push(claudeCompactionFromRecord(message));
   }
 
   if (message.type === "system" && ["hook_started", "hook_progress", "hook_response"].includes(message.subtype)) {
@@ -399,6 +399,7 @@ export function mapClaudeSdkMessage(message) {
       type: "agent.text",
       provider: "claude",
       text: safeText(message.content, 16_384),
+      commandOutput: true,
       eventId: messageEventId(message, "assistant", 0),
       messageId: messageEventId(message, "assistant", 0),
     });

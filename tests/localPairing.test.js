@@ -235,10 +235,21 @@ try {
   });
   assert.equal(decryptResponse(recovered, appKeyPair).bearer_token, token);
 
+  const resumable = decodeLine(
+    manager.issue({ endpoint: "http://127.0.0.1:7437" }).pairing_line,
+  );
+  const resumeRequest = {
+    ticket: resumable.ticket,
+    appEphemeralPublicKey: appPublicKey,
+    requestNonce,
+    sourceAddress: "127.0.0.5",
+  };
+  const originalResponse = manager.redeem(resumeRequest);
   const expiring = decodeLine(
     manager.issue({ endpoint: "http://127.0.0.1:7437" }).pairing_line,
   );
   now += LOCAL_PAIRING_TTL_MS + 1;
+  assert.deepEqual(manager.redeem(resumeRequest), originalResponse);
   assert.throws(
     () => manager.redeem({
       ticket: expiring.ticket,

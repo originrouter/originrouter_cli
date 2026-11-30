@@ -315,6 +315,17 @@ assert.equal(
   assert.equal(frames[0].protocol, "e2ee-v2");
   assert.equal(frames[0].target_device_id, "app-device");
   assert.equal(JSON.stringify(frames[0]).includes("only watcher"), false);
+
+  const launchPeer = DeviceE2eeSession.initiate({ local: app, peer: cli.public_identity });
+  const launchSessionId = "new-managed-run";
+  await single.handleInbound(launchPeer.seal("agent.launch.request", {
+    requestId: "launch", sessionId: launchSessionId, watchSession: true,
+  }, { routing: { directory_head: deviceE2eeDirectoryHead(cachedDirectory), session_id: launchSessionId } }));
+  frames.length = 0;
+  assert.equal((await single.sendBroadcast("agent.stream.event", {
+    sessionId: launchSessionId, event: { type: "user.text", text: "first prompt" },
+  })).accepted, true);
+  assert.equal(launchPeer.open(frames[0]).payload.event.text, "first prompt");
 }
 
 await transport.send("collaboration.control.response", {
@@ -388,6 +399,9 @@ assert.equal(transport.rejectsPlaintext({
   message: "must reject",
 }), true);
 for (const type of [
+  "agent.command",
+  "agent.command.result",
+  "agent.control.delivery",
   "approval.policy.capabilities",
   "approval.policy.capabilities.result",
   "approval.policy.validate",

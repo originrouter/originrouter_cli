@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import test from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,7 +8,8 @@ import {
   claudeTranscriptPathForSession,
   readClaudeConversationHistory,
 } from "../src/runtime/claudeConversationHistory.js";
-import { mapClaudeJsonLine } from "../src/adapters/claude/jsonlScanner.js";
+import { ClaudeJsonlScanner, mapClaudeJsonLine } from "../src/adapters/claude/jsonlScanner.js";
+import { mapClaudeSdkMessage } from "../src/runtime/claudeSdkEvents.js";
 
 const dir = mkdtempSync(join(tmpdir(), "originrouter-history-"));
 const transcript = join(dir, "session.jsonl");
@@ -48,6 +50,54 @@ assert.equal(oldest.hasMore, false);
 const live = mapClaudeJsonLine(JSON.stringify(rows[0]));
 assert.equal(live[0].eventId, oldest.messages[0].messageId);
 assert.equal(live[0].createdAt, oldest.messages[0].createdAt);
+
+const compactTranscript = join(dir, "compaction.jsonl");
+const compact = {
+  type: "system", subtype: "compact_boundary", uuid: "compact-uuid",
+  timestamp: "2026-07-17T00:00:05Z",
+  compactMetadata: { trigger: "manual", preTokens: 10000, postTokens: 1000 },
+};
+writeFileSync(compactTranscript, JSON.stringify(compact) + "\n");
+const historyCompact = readClaudeConversationHistory(compactTranscript).messages[0];
+const sdkCompact = mapClaudeSdkMessage({ ...compact, compact_metadata: { trigger: "manual" } })[0];
+assert.equal(historyCompact.messageId, sdkCompact.eventId);
+assert.equal(mapClaudeJsonLine(JSON.stringify(compact))[0].eventId, sdkCompact.eventId);
+assert.equal(historyCompact.event.phase, "completed");
+assert.equal(historyCompact.event.commandName, "compact");
+
+test("native Claude command output is correlated by parent UUID in both live scans and history", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "claude-native-command-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "session.jsonl");
+  const scanner = new ClaudeJsonlScanner({ transcriptPath: path });
+  const user = (uuid, parentUuid, content) => ({ type: "user", uuid, parentUuid, message: { content } });
+  const command = (name, args = "") => `<command-name>/${name}</command-name>\n<command-message>${name}</command-message>\n<command-args>${args}</command-args>`;
+  const output = (text) => `<local-command-stdout>${text}</local-command-stdout>`;
+  writeFileSync(path, [
+    user("caveat", null, "<local-command-caveat>internal instruction</local-command-caveat>"),
+    user("orphan", null, output("orphan text")),
+    user("status", null, command("status", "detail")),
+  ].map(JSON.stringify).join("\n") + "\n");
+  const live = scanner.scan();
+  appendFileSync(path, [
+    user("output", "status", output("workspace status")),
+    user("more", "output", output("additional detail")),
+    user("compact", "more", command("compact")),
+    user("compact-out", "compact", output("\x1b[32mCompacted\x1b[0m (ctrl+o to see full summary)")),
+    compact,
+    user("failed-compact", "compact-out", command("compact")),
+    user("failed-compact-out", "failed-compact", output("Error: could not compact")),
+  ].map(JSON.stringify).join("\n") + "\n");
+  live.push(...scanner.scan());
+  assert.deepEqual(live.map(event => [event.type, event.commandName, event.commandOutput, event.text]), [
+    ["user.text", "status", undefined, "/status detail"],
+    ["agent.text", "status", true, "workspace status"],
+    ["agent.text", "status", true, "additional detail"],
+    ["agent.activity", "compact", undefined, undefined],
+    ["agent.text", "compact", true, "Error: could not compact"],
+  ]);
+  assert.deepEqual(readClaudeConversationHistory(path).messages.map(item => item.messageId), live.map(event => event.eventId));
+});
 
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
 process.env.CLAUDE_CONFIG_DIR = "/tmp/claude-history-test";

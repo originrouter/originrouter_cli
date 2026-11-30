@@ -48,6 +48,7 @@ export class LocalAgentBridgeClient {
     this.endpoint = null;
     this.commandCursor = 0;
     this.commandStreamId = null;
+    this.messageReceipts = new Map();
     this.pollingCommands = false;
     this.pollTimer = null;
     this.heartbeatTimer = null;
@@ -202,6 +203,9 @@ export class LocalAgentBridgeClient {
 
   async sendEvent(event) {
     if (this.closed) return false;
+    if (event?.type === "agent.message.result" && this.messageReceipts.has(event.messageId)) {
+      this.messageReceipts.set(event.messageId, event);
+    }
     if (["agent.autonomy.status", "agent.mode.status", "agent.detail.status", "agent.model.status", "agent.effort.status", "agent.commands", "agent.capabilities"].includes(event?.type)
         || (event?.type === 'agent.usage' && event.provider === 'agy')) {
       // The runtime outlives the daemon. Reconnect must rehydrate current
@@ -349,6 +353,18 @@ export class LocalAgentBridgeClient {
           // Advance before applying the command so a slow handler cannot cause
           // the same terminal input to be replayed by another poll.
           this.commandCursor = Math.max(this.commandCursor, sequence);
+        }
+        const messageId = command.type === "agent.message" ? command.messageId : null;
+        if (messageId) {
+          if (this.messageReceipts.has(messageId)) {
+            const receipt = this.messageReceipts.get(messageId);
+            if (receipt) await this.sendEvent(receipt);
+            continue;
+          }
+          this.messageReceipts.set(messageId, null);
+          if (this.messageReceipts.size > 256) {
+            this.messageReceipts.delete(this.messageReceipts.keys().next().value);
+          }
         }
         await this.onCommand?.(command);
       }

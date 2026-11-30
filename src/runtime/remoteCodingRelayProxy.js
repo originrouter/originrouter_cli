@@ -70,6 +70,7 @@ export class RemoteCodingRelayProxy {
       deviceId,
       authToken,
       fetchFn,
+      stateDir,
       // This proxy's fetch is injected, so the wrapper that adds proofs to
       // the CLI's own requests never sees it. The relay client asks for the
       // headers instead, and gets a proof when this device has registered a
@@ -305,6 +306,12 @@ export class RemoteCodingRelayProxy {
         // timeout via res.on('close')), publish a cancel so the
         // relay clears the per-request state and the worker aborts
         // its in-flight fetch.
+        //
+        // Modern Node fires `req` 'close' as soon as the request body
+        // completes, and listeners attached after that moment never fire
+        // at all — both are useless for detecting a client abort. The
+        // response side is the reliable one: 'close' with writableEnded
+        // false means the connection died before the answer was written.
         let cancelled = false;
         const cancelIfPending = () => {
           if (cancelled) return;
@@ -312,12 +319,6 @@ export class RemoteCodingRelayProxy {
           this._client.publishCancel(requestId).catch(() => {});
           dispose();
         };
-        req.on("aborted", cancelIfPending);
-        req.on("close", () => {
-          // If end was already sent, the waiter is already removed
-          // and dispose is a no-op.
-          if (!res.writableEnded) cancelIfPending();
-        });
         res.on("close", () => {
           if (!res.writableEnded) cancelIfPending();
         });

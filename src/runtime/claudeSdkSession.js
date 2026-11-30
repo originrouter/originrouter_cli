@@ -38,15 +38,7 @@ import {
   ensureDevice,
   ensureStateDir,
   readConfig,
-  readLocalApiConfig,
 } from "../persistence/state.js";
-import {
-  buildAgentRelayPlan,
-  normalizeAgentRelayMode,
-  relayModeDescription,
-} from "../relay/agentRelayPolicy.js";
-import { RelayClient } from "../relay/relayClient.js";
-import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
 import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
@@ -101,6 +93,7 @@ import { withClaudePermissionSafety } from "../adapters/claude/hookSettings.js";
 import { PendingInteractionRegistry } from "./pendingInteractionRegistry.js";
 import { isCollaborationSessionPayload } from "./agentSessionKind.js";
 import { protectOriginrouterCodingEnv } from "./originrouterCodingAuthProxy.js";
+import { prepareManagedLaunchProvider } from "../config/managedAgentProvider.js";
 import {
   displaySafeToolInput,
   toolInputContainsSecret,
@@ -129,6 +122,7 @@ import {
   COMMAND_KIND_SIDE_CLOSE,
   COMMAND_KIND_SIDE_MESSAGE,
   commandsForSession,
+  contextCompactionEvent,
   normalizeCommandPayload,
 } from "../agent/slashCommands.js";
 
@@ -227,9 +221,16 @@ export function resolveClaudeSdkModelSelection(options = {}, providerResult = {}
 // billing notice — where our broker's requests would never be generated.
 export function createClaudeRuntimeSettingsOverride(
   providerResult = {},
-  { temporaryRoot = tmpdir() } = {},
+  { temporaryRoot = tmpdir(), effort = null } = {},
 ) {
-  const settings = withClaudePermissionSafety(buildClaudeSettingsOverride(providerResult));
+  // A launch-time level is pinned through the same settings layer the
+  // runtime's own flag overrides live in, because the first query is exactly
+  // the one a post-hoc `applyFlagSettings` arrives too late for. The keys
+  // are the same ones applyEffort writes; the file merely speaks first.
+  const settings = {
+    ...withClaudePermissionSafety(buildClaudeSettingsOverride(providerResult)),
+    ...(effort ? claudeEffortSettings(effort) : {}),
+  };
   const directory = mkdtempSync(join(temporaryRoot, "originrouter-claude-settings-"));
   const path = join(directory, "settings.json");
   try {
@@ -271,7 +272,9 @@ function extractOriginRouterOptions(args) {
     else if (arg === "--originrouter-workspace") take("workspaceId");
     else if (arg === "--originrouter-title") take("title");
     else if (arg === "--provider") take("provider");
+    else if (arg === "--originrouter-launch-provider") take("launchProvider");
     else if (arg === "--model") take("model");
+    else if (arg === "--effort") take("effort");
     else if (arg === "--fallback-model") take("fallbackModel");
     else if (arg === "--permission-mode") take("permissionMode");
     else if (arg === "--prompt") take("initialMessage");
@@ -403,23 +406,19 @@ export async function runClaudeSdkSession(rawArgs) {
   const relayAccount = captureRelayAccountContext(stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOriginRouterOptions(rawArgs);
-  if (options.nativeConfig && options.provider) throw new Error("--provider cannot be combined with --native-config");
+  if (options.nativeConfig && (options.provider || options.launchProvider)) throw new Error("--provider cannot be combined with --native-config");
   const collaborationWorker = isCollaborationSessionPayload({
     ...options, sessionId: options.session,
   });
-  const relayConfig = readLocalApiConfig();
-  const configuredRelayUrl =
-    options.relay ||
-    process.env.ORIGINROUTER_RELAY ||
-    relayConfig.relayUrl;
-  const { relayUrl } = await resolveRelayEndpoint({ configuredRelayUrl });
-  const relayMode = normalizeAgentRelayMode(
-    options.relayMode || relayConfig.relayMode,
-    relayUrl,
-  );
   const device = ensureDevice(
     options.device || process.env.ORIGINROUTER_DEVICE || DEFAULT_DEVICE_ID,
   );
+  // One machine, one relay socket — the daemon's. This session never opens
+  // its own: two live sockets under one device identity can never both stay
+  // in sync on the pairwise E2EE counters, and the loser's reset answers
+  // destroy the healthy peer's sessions. Remote reachability comes from the
+  // local bridge below, or not at all.
+  const effectiveDeviceId = device.deviceId;
   // Random hex, not a timestamp — see `localAgentSession` for the reasoning.
   // The server's `UNIQUE (session_id)` has no `user_id` in it, so this id has
   // to be globally unique, and a millisecond clock only makes it unique within
@@ -427,20 +426,16 @@ export async function runClaudeSdkSession(rawArgs) {
   const sessionId = options.session || `claude-${randomUUID().replaceAll("-", "")}`;
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
-  let relayPlan = await buildAgentRelayPlan({
-    stateDir,
-    relayUrl,
-    fallbackDeviceId: device.deviceId,
-    mode: relayMode,
-  });
-  let relayClient = relayPlan.enabled ? new RelayClient(relayPlan) : null;
-  let effectiveDeviceId = relayPlan.deviceId || device.deviceId;
-  if (!relayPlan.enabled) {
-    process.stderr.write(
-      `[originrouter] ${relayModeDescription(relayPlan)}; local and LAN control remain available.\n`,
-    );
+  const storedConfig = readConfig();
+  const proxySnapshot = readLocalProxySnapshot();
+  const launchProvider = options.launchProvider
+    ? prepareManagedLaunchProvider(storedConfig, "claude", options.launchProvider, options.model, proxySnapshot)
+    : null;
+  const config = launchProvider?.config ?? storedConfig;
+  if (launchProvider) {
+    options.provider = options.launchProvider;
+    options.model = launchProvider.model;
   }
-  const config = readConfig();
   const detail = resolveAgentDetailProfile({
     config,
     launchOverride: options.detailProfile,
@@ -451,7 +446,9 @@ export async function runClaudeSdkSession(rawArgs) {
     // gateway can resolve this session's model override without the agent
     // ever learning which upstream model it is talking to.
     sessionId,
-    proxyStatus: staticProxyStatusFn(readLocalProxySnapshot()),
+    proxyStatus: staticProxyStatusFn(proxySnapshot),
+    proxyAlias: launchProvider?.proxyAlias,
+    proxyRoutesHash: launchProvider?.proxyRoutesHash,
   });
   let originrouterCodingProxy = null;
   let localAgentBridge = null;
@@ -484,16 +481,20 @@ export async function runClaudeSdkSession(rawArgs) {
   // remote device's relay proxy. The transports without one (inherited) talk
   // to their endpoint directly, so --model keeps its old meaning there.
   let effectiveOptions = options;
+  let launchModelRefusal = null;
   if (modelControlForTransport(providerResult.source) === "supported" && options.model) {
     const launchModel = applyLaunchSessionModel(config, stateDir, sessionId, {
       agent: "claude",
       model: options.model,
       provider: options.provider,
+      launchProvider: options.launchProvider,
       allowedProviders: directProvidersForTransport(providerResult),
     });
     if (launchModel.applied) {
       effectiveOptions = { ...options, model: undefined };
     } else {
+      if (launchProvider) throw new Error(`Unable to apply launch model: ${launchModel.reason}`);
+      launchModelRefusal = launchModel.reason;
       process.stderr.write(
         `[originrouter] --model ${options.model} ignored (${launchModel.reason}); `
         + "this session uses the device route.\n",
@@ -616,6 +617,8 @@ export async function runClaudeSdkSession(rawArgs) {
   // Null means nobody has chosen one yet: the run is on whatever the model
   // does by itself, and the device says so as soon as it can tell.
   let sessionEffort = null;
+  const requestedLaunchEffort = options.nativeConfig === true
+    ? null : normalizeAgentEffort(options.effort);
   // The side conversation's daemon-held state. Claude's side question is a
   // one-shot forked query, so what a "side conversation" means here is the
   // open panel plus the question/answer history the next question carries —
@@ -725,22 +728,22 @@ export async function runClaudeSdkSession(rawArgs) {
   };
 
   const send = (type, extra = {}) => {
-    if (collaborationWorker || relayViaDaemon || !relayClient)
-      return Promise.resolve({ accepted: false, localOnly: true });
-    return relayClient
-      .send(type, {
-        sessionId,
-        localStarted: true,
-        ...extra,
-      })
-      .catch(() => {});
+    // Kept as a stable call site for events that used to go out on this
+    // session's own relay socket. Everything the App needs now travels
+    // through the local bridge's forwarder, so this sends nothing.
+    return Promise.resolve({ accepted: false, localOnly: true });
   };
   const report = (type, extra = {}) => runtimeReporter.report(type, extra);
+  let mainTurnActive = false;
   const sendAgentEvent = async (event) => {
     if (event.type === "agent.task.started") {
+      mainTurnActive = true;
       supervisorTurnId = String(event.id || `supervisor-turn-${randomUUID()}`);
       outputSampler.reset(supervisorTurnId);
       event = { ...event, supervisorTurnId };
+    }
+    if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+      mainTurnActive = false;
     }
     const transientEvent = {
       ...event,
@@ -920,7 +923,8 @@ export async function runClaudeSdkSession(rawArgs) {
     // a model the cloud's catalogue says nothing about, and they wrote down
     // what it takes when they configured the provider. Then the catalogue —
     // the same coding list the App reads.
-    const declared = readerEffortLevels(config, modelId, providerResult.provider?.name);
+    const declared = readerEffortLevels(config, modelId,
+      sessionModel?.provider || providerResult.provider?.name);
     const catalogue = await effortCataloguePromise();
     const known = declared?.length
       ? declared
@@ -1042,8 +1046,13 @@ export async function runClaudeSdkSession(rawArgs) {
       provider: "claude",
       runtime: "claude-sdk",
       sessionId,
-      model: sessionModel?.model || null,
-      modelProvider: sessionModel?.provider || null,
+      model: sessionModel?.model ||
+        providerResult.routes?.main?.model ||
+        providerResult.provider?.model ||
+        (modelControlForTransport(providerResult.source) !== "supported" ? model : null) ||
+        null,
+      modelProvider: sessionModel?.provider || providerResult.routes?.main?.provider ||
+        providerResult.provider?.name || null,
       // "device" means the session follows the device route.
       source: sessionModel ? "session" : "device",
       // Changing a session's model needs a place to rewrite the request's
@@ -1064,8 +1073,9 @@ export async function runClaudeSdkSession(rawArgs) {
       if (result.accepted) await reconcileEffortWithModel();
       return result.accepted;
     }
-    const requested = String(payload?.model || "").trim();
-    const requestedProvider = String(payload?.provider || "").trim();
+    const resetProvider = launchProvider && !String(payload?.model || "").trim();
+    const requested = resetProvider ? launchProvider.model : String(payload?.model || "").trim();
+    const requestedProvider = resetProvider ? options.launchProvider : String(payload?.provider || "").trim();
     try {
       if (!requested) {
         // An empty model resets the session to the device's current default:
@@ -1107,10 +1117,10 @@ export async function runClaudeSdkSession(rawArgs) {
           model: requested,
           allowedProviders: directProvidersForTransport(providerResult),
         });
-      if (!target.ok) {
+      if (!target.ok || (launchProvider && providerResult.source !== "routes" && target.provider !== options.launchProvider)) {
         await reportSessionModel(payload?.requestId || null, {
           accepted: false,
-          reason: target.reason,
+          reason: target.reason || "provider_unsupported_for_session",
         });
         return false;
       }
@@ -1305,7 +1315,7 @@ export async function runClaudeSdkSession(rawArgs) {
       });
       try {
         for await (const message of sideQuery) {
-          for (const mapped of mapClaudeSdkMessage(message)) {
+          for (const mapped of mapClaudeSdkMessage(message, { includeChildContent: false })) {
             // The fork's own session id is an implementation detail: the App
             // knows this stream as the side of the session that spawned it.
             if (mapped.type === "agent.session_id") continue;
@@ -1367,15 +1377,20 @@ export async function runClaudeSdkSession(rawArgs) {
     "recap", "goal", "mcp", "add-dir", "autocompact", "reload-skills",
     "skill-doctor", "pause-memory",
   ]);
+  let compactRequest = null;
 
-  const injectCommandText = async (line, requestId) => {
+  const injectCommandText = async (line, command) => {
     await sendAgentEvent({
       type: "agent.task.started",
       provider: "claude",
-      id: requestId || `command:${Date.now()}`,
+      id: command.requestId || `command:${Date.now()}`,
     });
     messageQueue.push(toUserMessage(line));
-    await sendAgentEvent({ type: "user.text", provider: "claude", text: line });
+    if (command.name !== "compact") await sendAgentEvent({
+      type: "user.text", provider: "claude", text: line, commandName: command.name,
+      commandRequestId: command.requestId,
+      ...(command.requestId ? { eventId: `local-message-${command.requestId}` } : {}),
+    });
   };
 
   const claudeGitDiff = async () => {
@@ -1524,8 +1539,15 @@ export async function runClaudeSdkSession(rawArgs) {
       }
       default: {
         if (CLAUDE_POST_TEXT_COMMANDS.has(command.name)) {
+          if (command.name === "compact") {
+            if (mainTurnActive || (compactRequest && Date.now() - compactRequest.at < 300_000)) {
+              await sendAgentEvent(commandResult(command, { accepted: false, reason: "turn_in_progress" }));
+              return false;
+            }
+            compactRequest = { id: command.requestId, at: Date.now() };
+          }
           const line = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
-          await injectCommandText(line, command.requestId);
+          await injectCommandText(line, command);
           await sendAgentEvent(commandResult(command, { accepted: true }));
           return true;
         }
@@ -1657,39 +1679,6 @@ export async function runClaudeSdkSession(rawArgs) {
     }
     return false;
   };
-
-  const eventLoop = async () => {
-    while (!stopped) {
-      if (relayViaDaemon) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        continue;
-      }
-      if (!relayClient) {
-        relayPlan = await buildAgentRelayPlan({
-          stateDir,
-          relayUrl,
-          fallbackDeviceId: device.deviceId,
-          mode: relayMode,
-        });
-        if (!relayPlan.enabled) {
-          await new Promise((resolve) => setTimeout(resolve, 3000));
-          continue;
-        }
-        relayClient = new RelayClient(relayPlan);
-        effectiveDeviceId = relayPlan.deviceId || effectiveDeviceId;
-      }
-      try {
-        await relayClient.connectEvents((payload) => {
-          if (!relayViaDaemon) void handleRemoteEvent(payload);
-        });
-      } catch {
-        if (stopped) break;
-        relayClient = null;
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-      }
-    }
-  };
-  void eventLoop();
 
   const canUseTool = async (toolName, input, toolOptions = {}) => {
     const interactionId = toolOptions.toolUseID || `${toolName}-${Date.now()}`;
@@ -1888,7 +1877,27 @@ export async function runClaudeSdkSession(rawArgs) {
   }
 
   try {
-    runtimeSettingsOverride = createClaudeRuntimeSettingsOverride(providerResult);
+    // The level the launcher asked the run to open on, judged against the
+    // same cascade the App drew its rows from: the reader's own declaration
+    // first, then the catalogue, narrowed by what this runtime can apply.
+    // A level the model does not take is dropped rather than pinned — the
+    // run matters more than the level, and the session reports what it is
+    // really on the moment it is up, so the App never displays a level the
+    // run does not hold.
+    if (requestedLaunchEffort) {
+      const levels = await sessionEffortLevels();
+      if (levels.includes(requestedLaunchEffort)) {
+        sessionEffort = requestedLaunchEffort;
+      } else {
+        process.stderr.write(
+          `[originrouter] --effort ${requestedLaunchEffort} ignored; `
+          + "this model does not take that level.\n",
+        );
+      }
+    }
+    runtimeSettingsOverride = createClaudeRuntimeSettingsOverride(providerResult, {
+      effort: sessionEffort,
+    });
     const originrouterMcp = String(options.runId || "").startsWith("acr_")
       ? agentGatewayMcpConfig(sessionId, {stateDir})
       : null;
@@ -1921,13 +1930,6 @@ export async function runClaudeSdkSession(rawArgs) {
       sessionId,
       onConnectionChange: (connected) => {
         relayViaDaemon = connected;
-        // The daemon relays for this session now; the wrapper's own socket
-        // would only keep the device "online" while ignoring every frame.
-        // The event loop opens a fresh one if the daemon goes away.
-        if (connected && relayClient) {
-          relayClient.disconnect();
-          relayClient = null;
-        }
       },
       onCommand: async (payload) => {
         try {
@@ -1956,6 +1958,12 @@ export async function runClaudeSdkSession(rawArgs) {
           }
           const reason = String(error?.code || error?.message || "agent_command_failed")
             .slice(0, 512);
+          if (payload?.type === AGENT_COMMAND_TYPE) {
+            await sendAgentEvent(commandResult(normalizeCommandPayload(payload), {
+              accepted: false, reason,
+            }));
+            return false;
+          }
           await localAgentBridge?.sendEvent({
             type: "agent.task.failed",
             commandType: String(payload?.type || "unknown").slice(0, 64),
@@ -2019,7 +2027,6 @@ export async function runClaudeSdkSession(rawArgs) {
       await applyEffort(payload);
     }
     await syncCatalog("running");
-    await sendAgentEvent({ type: "agent.ready", provider: "claude" });
     await sendAgentEvent(buildCommandsEvent({
       sessionId,
       provider: "claude",
@@ -2033,11 +2040,14 @@ export async function runClaudeSdkSession(rawArgs) {
     // to hear that — including whether this transport can change it — before
     // it can offer a choice.
     await nativeControl.refresh();
-    await reportSessionModel();
+    await reportSessionModel(null, launchModelRefusal
+      ? { accepted: false, reason: launchModelRefusal } : {});
     // And the effort it runs on. A session nobody has put on a level yet is
     // on the model's own default, and saying so is what lets the App offer
     // the choice at all.
-    await reportSessionEffort();
+    await reportSessionEffort(null, requestedLaunchEffort && sessionEffort !== requestedLaunchEffort
+      ? { accepted: false, reason: "effort_level_unsupported" } : {});
+    await sendAgentEvent({ type: "agent.ready", provider: "claude" });
     process.stderr.write("[originrouter] Managed Claude session ready.\n");
     if (initialMessage) {
       // Dispatch the launch prompt only after the local bridge and session
@@ -2058,6 +2068,13 @@ export async function runClaudeSdkSession(rawArgs) {
       });
     }
     for await (const message of queryRef) {
+      if (message.type === "system" && message.subtype === "status" &&
+          message.status === "compacting" && compactRequest && !compactRequest.started) {
+        compactRequest.started = true;
+        await sendAgentEvent(contextCompactionEvent("claude", "started", {
+          commandName: "compact", commandRequestId: compactRequest.id,
+        }));
+      }
       const streamPart = claudeStreamPart(message);
       if (streamPart?.kind === "start") {
         streamTurnId = supervisorTurnId;
@@ -2070,12 +2087,26 @@ export async function runClaudeSdkSession(rawArgs) {
         const chunk = outputSampler.flush(streamTurnId);
         if (chunk) enqueueOutputSample(streamTurnId, chunk);
       }
-      for (const mapped of mapClaudeSdkMessage(message)) {
+      for (const mapped of mapClaudeSdkMessage(message, { includeChildContent: collaborationWorker })) {
         // The SDK result has its own message UUID, not the turn token used by
         // the supervisor. Carry the token captured at stream start so an old
         // or unidentifiable abort cannot authorize a continuation.
-        const event = streamTurnId && ["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(mapped.type)
+        let event = streamTurnId && ["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(mapped.type)
           ? {...mapped, supervisorTurnId:streamTurnId} : mapped;
+        if (mapped.activity === "context_compacted" && mapped.commandName === "compact" && compactRequest) {
+          if (Date.now() - compactRequest.at < 300_000) event = { ...event, commandRequestId: compactRequest.id };
+          compactRequest = null;
+        }
+        if (message.type === "result" && compactRequest &&
+            ["agent.task.completed", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+          const aborted = event.type === "agent.task.aborted" || String(message.terminal_reason || "").startsWith("aborted_");
+          await sendAgentEvent(contextCompactionEvent("claude", aborted ? "aborted" :
+            message.is_error ? "failed" : "unconfirmed", {
+            commandName: "compact", commandRequestId: compactRequest.id,
+            detail: event.error,
+          }));
+          compactRequest = null;
+        }
         if (event.type === "agent.session_id" && event.sessionId) {
           claudeSessionId = event.sessionId;
           model = model || event.model;
@@ -2134,6 +2165,5 @@ export async function runClaudeSdkSession(rawArgs) {
     await originrouterCodingProxy?.stop().catch(() => {});
     for (const [signal, handler] of signalHandlers)
       process.off(signal, handler);
-    if (relayClient) relayClient._aborted = true;
   }
 }

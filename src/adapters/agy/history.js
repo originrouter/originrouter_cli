@@ -1,7 +1,54 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
 import { displaySafeToolInput } from '../../runtime/displaySafeToolInput.js';
+import { contextCompactionEvent } from '../../agent/slashCommands.js';
+
+export function isAgyCompactInput(text) {
+  return /^\/compact(?:[ \t]+[^\r\n]+)?$/.test(String(text || '').trim());
+}
+
+const compactOperationId = (nativeId, step) => `${nativeId}:agy-compact-${step}`;
+
+function compactionStatePath(stateDir, nativeId) {
+  return join(stateDir, 'agy-compactions', createHash('sha256').update(nativeId).digest('hex') + '.json');
+}
+
+export function removeAgyCompactionOutcomes(stateDir, nativeId) {
+  if (stateDir && nativeId) rmSync(compactionStatePath(stateDir, nativeId), { force: true });
+}
+
+function readCompactionOutcomes(path) {
+  try {
+    if (statSync(path).size > 64 * 1024) return {};
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+
+// Persist wrapper-observed failures and cancellations against a verified
+// native input step. The provider's successful checkpoint remains canonical.
+export function saveAgyCompactionOutcome(stateDir, nativeId, step, phase) {
+  if (!stateDir || !nativeId || !Number.isInteger(step)) return;
+  const path = compactionStatePath(stateDir, nativeId);
+  const outcomes = readCompactionOutcomes(path);
+  outcomes[step] = phase;
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(Object.fromEntries(Object.entries(outcomes).slice(-512))), { mode: 0o600 });
+    renameSync(temporary, path);
+  } finally { rmSync(temporary, { force: true }); }
+}
+
+export function agyCompactionOutcome(nativeId, step, phase) {
+  return contextCompactionEvent('agy', phase, {
+    operationId: compactOperationId(nativeId, step),
+    commandName: 'compact',
+    eventId: `${nativeId}:agy-step-${step}:compact-outcome`,
+  });
+}
 
 export function agyTranscriptPath(sessionId, home = homedir()) {
   if (!/^[a-zA-Z0-9_-]{1,191}$/.test(String(sessionId || ''))) return null;
@@ -35,7 +82,7 @@ export function agyTranscriptRows(text) {
   return rows;
 }
 
-export function agyTranscriptItems(text, { includeToolStarts = true } = {}) {
+export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '' } = {}) {
   const rows = agyTranscriptRows(text);
   const sortedRows = [...rows.values()].sort((a, b) => a.step_index - b.step_index);
   // Pre-pair completed GENERIC result rows with their PLANNER_RESPONSE tool
@@ -58,16 +105,37 @@ export function agyTranscriptItems(text, { includeToolStarts = true } = {}) {
   }
   const items = [], tools = [];
   let sampledTokens = 0;
+  let compactStep = null;
   for (const row of sortedRows) {
     if (row.status && !['DONE', 'ERROR'].includes(row.status)) continue;
-    const base = { id: `agy-step-${row.step_index}`, sequence: row.step_index,
+    const base = { id: `agy-step-${row.step_index}`, sequence: row.step_index, nativeStep: row.step_index,
       createdAt: row.created_at, timestamp: row.created_at };
     const eventItem = (suffix, event) => items.push({ ...base, id: `${base.id}${suffix}`, role: 'event', event });
     if (row.type === 'USER_INPUT') {
       const content = String(row.content || '');
       const match = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-      items.push({ ...base, role: 'user', text: match ? match[1] : content });
+      const input = match ? match[1] : content;
+      compactStep = isAgyCompactInput(input) ? row.step_index : null;
+      if (compactStep !== null) {
+        eventItem('', contextCompactionEvent('agy', 'submitted', {
+          commandName: 'compact', operationId: compactOperationId(nativeSessionId, compactStep),
+        }));
+      } else {
+        items.push({ ...base, role: 'user', text: input });
+      }
+    } else if (row.type === 'CHECKPOINT' && row.status === 'DONE' && row.source === 'SYSTEM'
+        && String(row.content || '').startsWith('# Resuming from a compaction')) {
+      eventItem('', contextCompactionEvent('agy', 'completed', {
+        operationId: compactOperationId(nativeSessionId, compactStep ?? row.step_index),
+        ...(compactStep !== null ? { commandName: 'compact' } : {}),
+      }));
+      compactStep = null;
+    } else if (row.type === 'ERROR_MESSAGE' && compactStep !== null) {
+      eventItem('', contextCompactionEvent('agy', 'failed', {
+        operationId: compactOperationId(nativeSessionId, compactStep), commandName: 'compact',
+      }));
     } else if (row.type === 'PLANNER_RESPONSE') {
+      compactStep = null;
       if (typeof row.thinking === 'string' && row.thinking) eventItem(':thinking', { type: 'agent.thinking', provider: 'agy', text: row.thinking.slice(0, 64000) });
       if (row.content) items.push({ ...base, role: 'assistant', text: String(row.content), model: row.model });
       for (const [index, tool] of (Array.isArray(row.tool_calls) ? row.tool_calls : []).entries()) {
@@ -178,7 +246,7 @@ function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs) {
     return cachedAgyTranscript.items;
   }
   const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
-  const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8')).map((item, sequence) =>
+  const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8'), { nativeSessionId: nativeId }).map((item, sequence) =>
     compactAgyHistoryItem({
       ...item,
       sequence,
@@ -190,11 +258,16 @@ function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs) {
   return items;
 }
 
-export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50 } = {}) {
+export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50, stateDir } = {}) {
   if (!transcriptPath || !existsSync(transcriptPath)) return { messages: [], nextCursor: null, hasMore: false };
   const stat = statSync(transcriptPath);
   if (stat.size > 32 * 1024 * 1024) throw new Error('Antigravity transcript exceeds the local history size limit');
   const all = parsedAgyHistoryItemsFor(transcriptPath, stat.size, stat.mtimeMs);
+  const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
+  const outcomes = stateDir ? readCompactionOutcomes(compactionStatePath(stateDir, nativeId)) : {};
+  const resolved = Object.keys(outcomes).length
+    ? new Set(all.filter(item => item.event?.phase === 'completed').map(item => item.event.operationId))
+    : null;
   const end = beforeCursor != null && beforeCursor !== '' && Number.isFinite(Number(beforeCursor))
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
@@ -202,7 +275,13 @@ export function readAgyConversationHistory(transcriptPath, { beforeCursor = null
   const messages = [];
   let bytes = 0, start = end;
   for (let i = end - 1; i >= minimum; i--) {
-    const item = all[i];
+    let item = all[i];
+    const phase = outcomes[item.nativeStep];
+    if (item.event?.phase === 'submitted' &&
+        ['failed', 'aborted'].includes(phase) && !resolved?.has(item.event.operationId)) {
+      const event = agyCompactionOutcome(nativeId, item.nativeStep, phase);
+      item = { ...item, messageId: event.eventId, event };
+    }
     const size = Buffer.byteLength(JSON.stringify(item));
     if (messages.length && bytes + size > MAX_HISTORY_PAGE_BYTES) break;
     messages.unshift(item); bytes += size; start = i;

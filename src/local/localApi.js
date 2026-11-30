@@ -1,3 +1,4 @@
+import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { deleteLocalAgentConversation } from "../agent/agentConversationDeletion.js";
 // Stage 3: Daemon local HTTP API.
@@ -350,6 +351,11 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     managedAgentSupervisor: ctx.managedAgentSupervisor || null,
     deviceE2eeLocalGateway: ctx.deviceE2eeLocalGateway || null,
     localPairingManager: ctx.localPairingManager || null,
+    // The remote-coding bridge is the caller-side pipe into the daemon's
+    // relay connection. It must be copied explicitly: the daemon attaches it
+    // after construction, and dropping it here silently 503s both endpoints
+    // in production while every unit test that injects a full ctx passes.
+    remoteCodingBridge: ctx.remoteCodingBridge || null,
     externalAgentRegistry:
       ctx.externalAgentRegistry ||
       new ExternalAgentRegistry({ catalog: ctx.agentCatalog || null }),
@@ -420,9 +426,9 @@ async function dispatch(ctx, req, res) {
   }
 
   // Stage 6 auth gate. Runs AFTER the OPTIONS preflight (browsers don't send
-  // Authorization on preflight) and BEFORE the URL parse. Public reads (GET
-  // /local/status, /local/auth/challenge) pass; everything else requires a
-  // matching bearer token.
+  // Authorization on preflight) and BEFORE the URL parse. Discovery,
+  // the pairing redeem endpoint and encrypted bootstrap are public.
+  // /local/status requires a bearer token.
   const auth = requireAuth(req, ctx);
   if (!auth.ok) {
     return sendError(res, auth.status, auth.error, { reason: auth.reason, wwwAuth: true });
@@ -577,7 +583,12 @@ async function dispatch(ctx, req, res) {
       try {
         const envelope = await ctx.deviceE2eeLocalGateway.handleEnvelope(
           body.envelope,
-          { localPort: req.socket.localPort },
+          {
+            localPort: req.socket.localPort,
+            localAddress: WILDCARD_ADDRESSES.has(ctx.bindAddress)
+              ? (ctx.bindAddress === "::" ? "::1" : "127.0.0.1")
+              : req.socket.localAddress,
+          },
         );
         return sendOk(res, { envelope });
       } catch (error) {
@@ -585,6 +596,91 @@ async function dispatch(ctx, req, res) {
           reason: error.code || "local_e2ee_message_failed",
         });
       }
+    }
+    // Caller-side remote coding pipe. The daemon owns the device's one relay
+    // socket, so a wrapper on a remote-coding route opens its stream here
+    // instead of connecting to the relay itself. The body is the encrypted
+    // request envelope exactly as it will be published; the response is an
+    // NDJSON stream of the response frames, still encrypted — decryption is
+    // the caller's, because the per-request keys never leave its process.
+    if (req.method === "POST" && pathname === "/local/remote-coding/requests") {
+      if (!ctx.remoteCodingBridge) {
+        return sendError(res, 503, "remote coding bridge unavailable", {
+          reason: "bridge_unavailable",
+        });
+      }
+      const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
+      if (body.__error) return sendError(res, 400, body.__error);
+      const requestId = String(body.requestId || "");
+      const envelope = body.envelope;
+      if (
+        !requestId
+        || !envelope
+        || typeof envelope !== "object"
+        || envelope.type !== "remote.coding.request"
+        || String(envelope.requestId || "") !== requestId
+      ) {
+        return sendError(res, 400, "requestId and matching remote.coding.request envelope are required");
+      }
+      let handle;
+      try {
+        handle = await ctx.remoteCodingBridge.open({
+          requestId,
+          envelope,
+          onFrame: (frame) => {
+            if (res.writableEnded) return;
+            try {
+              res.write(`${JSON.stringify(frame)}\n`);
+              if (
+                frame.type === "remote.coding.response.end"
+                || frame.type === "remote.coding.response.error"
+              ) {
+                res.end();
+              }
+            } catch {}
+          },
+        });
+      } catch (error) {
+        return sendError(
+          res,
+          error.code === "duplicate_request" ? 409 : 502,
+          error.message,
+          { reason: error.code || "bridge_open_failed" },
+        );
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      });
+      // The stream is open before any frame arrives, so the consumer's
+      // fetch resolves immediately rather than blocking on the worker's
+      // first byte.
+      res.write("");
+      // The client going away is the only reason to drop the waiter. Modern
+      // Node fires `req` 'close' as soon as the request body completes — not
+      // on disconnect — so the request side cannot be watched at all here.
+      // The response side is reliable: 'close' with the stream still open
+      // means the caller is gone. A 'close' after the terminal res.end() is
+      // harmless because the bridge already removed the waiter.
+      const drop = () => handle.close();
+      res.on("close", drop);
+      res.on("error", drop);
+      return undefined;
+    }
+    if (req.method === "POST" && pathname === "/local/remote-coding/cancel") {
+      if (!ctx.remoteCodingBridge) {
+        return sendError(res, 503, "remote coding bridge unavailable", {
+          reason: "bridge_unavailable",
+        });
+      }
+      const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
+      if (body.__error) return sendError(res, 400, body.__error);
+      const requestId = String(body.requestId || "");
+      if (!requestId) return sendError(res, 400, "requestId is required");
+      const deviceId = typeof ctx.deviceId === "function" ? ctx.deviceId() : ctx.deviceId;
+      await ctx.remoteCodingBridge.cancel({ requestId, deviceId });
+      return sendOk(res, { cancelled: true });
     }
     if (req.method === "GET" && pathname === "/proxy/logs") {
       return handleProxyLogs(ctx, res, url);
@@ -1337,7 +1433,11 @@ async function dispatch(ctx, req, res) {
           search: url.searchParams.get("search") || "",
           deviceId: url.searchParams.get("device_id") || "",
           limit: url.searchParams.get("limit"),
-        }),
+        }).map((workspace) => ({
+          ...workspace,
+          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+        })),
+        launchCapabilities: await ctx.managedAgentSupervisor?.launchCapabilities?.(),
       });
     }
     if (req.method === "GET" && pathname === "/agent/catalog/workspaces/browse") {
@@ -1472,6 +1572,12 @@ async function dispatch(ctx, req, res) {
         }
       }
       return sendError(res, 405, `method ${req.method} not allowed`);
+    }
+    if (req.method === "POST" && pathname === "/agent/local/subagents") {
+      try {
+        const payload = await readJsonBody(req);
+        return sendOk(res, await nativeSubagentOperation(ctx.externalAgentRegistry, payload));
+      } catch (error) { return sendError(res, 400, error.message || "Subagent unavailable"); }
     }
     if (req.method === "GET" && pathname === "/agent/local/events") {
       return sendOk(res, ctx.externalAgentRegistry.eventsAfter(
@@ -1627,6 +1733,10 @@ async function dispatch(ctx, req, res) {
           return sendOk(res, { accepted: true });
         }
         if (action === "events") {
+          if (["agent.subagent.input.result", "agent.subagent.inspect.result"].includes(body.event?.type)) {
+            ctx.externalAgentRegistry.appendEvent(sessionId, body.event);
+            return sendOk(res, { accepted: true });
+          }
           if (body.event?.type === "user.text" && body.event.origin === "supervisor"
             && /^local-message-supervisor_[0-9a-f-]{36}$/i.test(String(body.event.eventId || ""))
             && typeof body.event.text === "string" && body.event.text.length <= 8192) {
@@ -1706,7 +1816,7 @@ async function dispatch(ctx, req, res) {
           return sendOk(res, {
             session_id: sessionId,
             accepted: true,
-            request_id: command.commandId,
+            request_id: requestId || command.commandId,
           });
         }
         if (action === "interrupt") {

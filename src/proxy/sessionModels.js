@@ -189,6 +189,9 @@ export function readSessionModels(stateDir) {
         agent: typeof entry.agent === "string" ? entry.agent : "",
         provider,
         model,
+        ...(typeof entry.launchProvider === "string" && entry.launchProvider.trim()
+          ? { launchProvider: entry.launchProvider.trim() }
+          : {}),
         updated_at: typeof entry.updated_at === "string" ? entry.updated_at : null,
       };
     }
@@ -305,17 +308,19 @@ export function validateSessionModelTarget(config, { provider, model, allowedPro
   return { ok: true, provider: providerName, model: modelId };
 }
 
-export function setSessionModel(stateDir, sessionId, { agent, provider, model } = {}) {
+export function setSessionModel(stateDir, sessionId, { agent, provider, model, launchProvider } = {}) {
   const id = String(sessionId || "").trim();
   if (!id) throw new Error("session id is required");
   const providerName = String(provider || "").trim();
   const modelId = String(model || "").trim();
   if (!providerName || !modelId) throw new Error("provider and model are required");
   const document = readSessionModels(stateDir);
+  const pinnedProvider = launchProvider || document.sessions[id]?.launchProvider;
   document.sessions[id] = {
     agent: String(agent || "").trim(),
     provider: providerName,
     model: modelId,
+    ...(pinnedProvider ? { launchProvider: pinnedProvider } : {}),
     updated_at: new Date().toISOString(),
   };
   return writeSessionModels(stateDir, document);
@@ -459,7 +464,7 @@ function deviceRouteProviderFor(config, agent) {
  * a concrete id handed straight through would name a model the proxy cannot
  * resolve.
  */
-export function applyLaunchSessionModel(config, stateDir, sessionId, { agent, model, provider, allowedProviders = [] } = {}) {
+export function applyLaunchSessionModel(config, stateDir, sessionId, { agent, model, provider, launchProvider, allowedProviders = [] } = {}) {
   if (!String(model || "").trim()) return { applied: false, reason: "model_absent" };
   const target = resolveLaunchModelTarget(config, { agent, model, provider, allowedProviders });
   if (!target.ok) return { applied: false, reason: target.reason };
@@ -467,6 +472,7 @@ export function applyLaunchSessionModel(config, stateDir, sessionId, { agent, mo
     agent,
     provider: target.provider,
     model: target.model,
+    launchProvider,
   });
   return { applied: true, provider: target.provider, model: target.model };
 }

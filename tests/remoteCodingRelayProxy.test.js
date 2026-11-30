@@ -145,14 +145,20 @@ function scriptedResponses(body, script) {
   assert.equal(willRouteRemoteCoding(base("proxy", undefined), "claude"), false);
 }
 
-// ---- Group B + C: caller-side HTTP↔WS bridge against a fake relay ----
+// ---- Group B + C: caller-side bridge against a fake daemon --------------
 
-// One fake relay process for all bridge cases. The relay keeps a
-// single "current script" that the next request will execute.
-const fakeRelay = await new Promise((resolve) => {
-  const callerWsClients = new Set();
+// The caller client no longer speaks to the relay: one machine, one relay
+// socket, the daemon's. What it speaks to is the daemon's local API, so the
+// fake here plays the daemon — a bearer-gated loopback service that streams
+// response frames back as NDJSON — plus the relay's e2ee directory, which is
+// still a one-shot read the caller makes itself.
+const fakeDaemonHome = mkdtempSync(join(tmpdir(), "originrouter-fake-daemon-home-"));
+const FAKE_API_TOKEN = "a".repeat(64);
+
+const fakeDaemon = await new Promise((resolve) => {
   let pendingScript = [];
-  const postedEnvelopes = [];   // 9.2.1: every envelope the proxy POSTs is captured here.
+  const postedEnvelopes = [];   // every request envelope the proxy publishes.
+  const cancelBodies = [];
   const server = http.createServer((req, res) => {
     if (req.method === "GET" && req.url?.endsWith("/e2ee")) {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -166,64 +172,69 @@ const fakeRelay = await new Promise((resolve) => {
       }));
       return;
     }
-    if (req.method === "POST" && req.url === "/relay/v1/messages") {
+    if (req.headers.authorization !== `Bearer ${FAKE_API_TOKEN}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/local/remote-coding/requests") {
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
-        const wrapper = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-        const body = wrapper.payload || wrapper;
-        postedEnvelopes.push(body);
-        if (body.type === "remote.coding.request") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ code: 0, data: { accepted: true } }));
-          for (const evt of scriptedResponses(body, pendingScript)) {
-            for (const c of callerWsClients) c.send(JSON.stringify(evt));
-          }
-          pendingScript = [];
-          return;
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const envelope = body.envelope || {};
+        postedEnvelopes.push(envelope);
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.write(""); // flush headers — the consumer's fetch resolves now
+        const frames = scriptedResponses(envelope, pendingScript);
+        for (const evt of frames) {
+          res.write(`${JSON.stringify(evt)}\n`);
         }
+        // Mirror the real daemon: the stream ends with a terminal frame and
+        // stays open for one that has not finished.
+        if (frames.some((evt) => ["remote.coding.response.end", "remote.coding.response.error"].includes(evt.type))) {
+          res.end();
+        }
+        pendingScript = [];
+      });
+      return;
+    }
+    if (req.method === "POST" && req.url === "/local/remote-coding/cancel") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        cancelBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ code: 0, data: { accepted: true } }));
+        res.end(JSON.stringify({ ok: true }));
       });
       return;
     }
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false }));
   });
-  const wss = new WebSocketServer({ noServer: true });
-  server.on("upgrade", (req, socket, head) => {
-    if (!req.url?.startsWith("/relay/v1/devices/")) {
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const parts = req.url.split("/");
-      const deviceId = decodeURIComponent(parts[4] || "");
-      ws.send(JSON.stringify({ type: "device.connected", device_id: deviceId }));
-      if (deviceId.startsWith("caller-")) callerWsClients.add(ws);
-      ws.on("message", (raw) => {
-        const body = JSON.parse(String(raw));
-        postedEnvelopes.push(body);
-        if (body.type === "remote.coding.request") {
-          for (const evt of scriptedResponses(body, pendingScript)) {
-            ws.send(JSON.stringify(evt));
-          }
-          pendingScript = [];
-        }
-      });
-      ws.on("close", () => { callerWsClients.delete(ws); });
-    });
-  });
   server.unref();
   server.listen(RELAY_PORT, "127.0.0.1", () => {
     resolve({
       server,
-      wss,
+      port: RELAY_PORT,
       setNextScript: (events) => { pendingScript = events; },
       getPostedEnvelopes: () => postedEnvelopes.slice(),
+      getCancelBodies: () => cancelBodies.slice(),
     });
   });
 });
+
+// The caller finds its daemon through the state directory: a daemon.state.json
+// naming the API base URL, and the bearer token beside it.
+{
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  mkdirSync(fakeDaemonHome, { recursive: true });
+  writeFileSync(
+    join(fakeDaemonHome, "daemon.state.json"),
+    JSON.stringify({ localApiBaseUrl: `http://127.0.0.1:${fakeDaemon.port}` }),
+  );
+  writeFileSync(join(fakeDaemonHome, "local-api.token"), FAKE_API_TOKEN);
+}
 
 // Helper: post to the proxy and capture (status, body).
 function postToProxy(port, data) {
@@ -257,12 +268,10 @@ function postToProxy(port, data) {
 async function makeProxy() {
   const proxy = new RemoteCodingRelayProxy({
     relayUrl: `http://127.0.0.1:${RELAY_PORT}`,
-    stateDir: e2eeStateDir,
+    stateDir: fakeDaemonHome,
     deviceId: "caller-test",
   });
   await proxy.start();
-  // Wait for the SSE handshake to land at the relay.
-  await new Promise((r) => setTimeout(r, 80));
   return proxy;
 }
 
@@ -270,7 +279,7 @@ const proxies = [];
 
 // Group B1: target_offline → 502
 {
-  fakeRelay.setNextScript([{ type: "remote.coding.response.error", code: "target_offline", message: "offline" }]);
+  fakeDaemon.setNextScript([{ type: "remote.coding.response.error", code: "target_offline", message: "offline" }]);
   const proxy = await makeProxy();
   proxies.push(proxy);
   const r = await postToProxy(proxy.status().port, {});
@@ -280,7 +289,7 @@ const proxies = [];
 
 // Group B2: upstream_error → 502
 {
-  fakeRelay.setNextScript([{ type: "remote.coding.response.error", code: "upstream_error", status: 500, message: "boom" }]);
+  fakeDaemon.setNextScript([{ type: "remote.coding.response.error", code: "upstream_error", status: 500, message: "boom" }]);
   const proxy = await makeProxy();
   proxies.push(proxy);
   const r = await postToProxy(proxy.status().port, {});
@@ -290,7 +299,7 @@ const proxies = [];
 
 // Group B3: timeout → 504
 {
-  fakeRelay.setNextScript([{ type: "remote.coding.response.error", code: "timeout", message: "timed out" }]);
+  fakeDaemon.setNextScript([{ type: "remote.coding.response.error", code: "timeout", message: "timed out" }]);
   const proxy = await makeProxy();
   proxies.push(proxy);
   const r = await postToProxy(proxy.status().port, {});
@@ -302,13 +311,13 @@ const proxies = [];
 {
   // Script: send start + one chunk, then stay silent. The test client
   // will read the first chunk and destroy the request.
-  fakeRelay.setNextScript([
+  fakeDaemon.setNextScript([
     { type: "remote.coding.response.start", status: 200, headers: { "content-type": "application/json" } },
     { type: "remote.coding.response.chunk", chunk: Buffer.from('{"partial":').toString("base64") },
   ]);
   const proxy = await makeProxy();
   proxies.push(proxy);
-  fakeRelay.getPostedEnvelopes().length = 0; // reset
+  
 
   const result = await new Promise((resolve, reject) => {
     const req = http.request(
@@ -337,16 +346,14 @@ const proxies = [];
 
   // Give the proxy a beat to publish the cancel.
   await new Promise((r) => setTimeout(r, 80));
-  const envelopes = fakeRelay.getPostedEnvelopes();
-  const cancel = envelopes.find((e) => e.type === "remote.coding.request.cancel");
-  assert.ok(cancel, `expected cancel; got: ${JSON.stringify(envelopes.map((e) => e.type))}`);
-  assert.equal(cancel.deviceId, "caller-test");
-  assert.ok(typeof cancel.requestId === "string" && cancel.requestId.length > 0);
+  const cancelBodies = fakeDaemon.getCancelBodies();
+  assert.ok(cancelBodies.length > 0, "expected a cancel posted to the daemon");
+  assert.ok(typeof cancelBodies[0].requestId === "string" && cancelBodies[0].requestId.length > 0);
 }
 
 // Group C: full happy path — multi-chunk response, status 200, body round-trip.
 {
-  fakeRelay.setNextScript([
+  fakeDaemon.setNextScript([
     { type: "remote.coding.response.start", status: 200, headers: { "content-type": "application/json" } },
     { type: "remote.coding.response.chunk", chunk: Buffer.from('{"answer":').toString("base64") },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("42}").toString("base64") },
@@ -364,9 +371,8 @@ const proxies = [];
 for (const p of proxies) {
   try { await p.stop(); } catch {}
 }
-fakeRelay.server.close();
-fakeRelay.wss.close();
-fakeRelay.server.unref();
+fakeDaemon.server.close();
+fakeDaemon.server.unref();
 await new Promise((r) => setTimeout(r, 30));
 
 // ---- Group E: concurrent in-flight -----------------------------------
@@ -376,8 +382,9 @@ await new Promise((r) => setTimeout(r, 30));
 
 const RELAY2_PORT = 27787 + Math.floor(Math.random() * 1000);
 
-const fakeRelay2 = await new Promise((resolve) => {
-  const callerWsClients = new Set();
+const fakeDaemonHome2 = mkdtempSync(join(tmpdir(), "originrouter-fake-daemon2-home-"));
+
+const fakeDaemon2 = await new Promise((resolve) => {
   // Queue of pending scripts (FIFO). Each incoming request drains
   // the head of the queue. The next script in the queue is consumed
   // by the next request. Each script's events are tagged with the
@@ -396,70 +403,60 @@ const fakeRelay2 = await new Promise((resolve) => {
       }));
       return;
     }
-    if (req.method === "POST" && req.url === "/relay/v1/messages") {
+    if (req.headers.authorization !== `Bearer ${FAKE_API_TOKEN}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/local/remote-coding/requests") {
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
-        const wrapper = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-        const body = wrapper.payload || wrapper;
-        if (body.type === "remote.coding.request") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ code: 0, data: { accepted: true } }));
-          const script = scriptQueue.shift() || [];
-          for (const evt of scriptedResponses(body, script)) {
-            for (const c of callerWsClients) c.send(JSON.stringify(evt));
-          }
-          return;
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const envelope = body.envelope || {};
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.write("");
+        const script = scriptQueue.shift() || [];
+        const frames = scriptedResponses(envelope, script);
+        for (const evt of frames) {
+          res.write(`${JSON.stringify(evt)}\n`);
         }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ code: 0, data: { accepted: true } }));
+        if (frames.some((evt) => ["remote.coding.response.end", "remote.coding.response.error"].includes(evt.type))) {
+          res.end();
+        }
       });
       return;
     }
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false }));
   });
-  const wss = new WebSocketServer({ noServer: true });
-  server.on("upgrade", (req, socket, head) => {
-    if (!req.url?.startsWith("/relay/v1/devices/")) {
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const parts = req.url.split("/");
-      const deviceId = decodeURIComponent(parts[4] || "");
-      ws.send(JSON.stringify({ type: "device.connected", device_id: deviceId }));
-      if (deviceId.startsWith("caller-")) callerWsClients.add(ws);
-      ws.on("message", (raw) => {
-        const body = JSON.parse(String(raw));
-        if (body.type === "remote.coding.request") {
-          const script = scriptQueue.shift() || [];
-          for (const evt of scriptedResponses(body, script)) {
-            ws.send(JSON.stringify(evt));
-          }
-        }
-      });
-      ws.on("close", () => { callerWsClients.delete(ws); });
-    });
-  });
   server.unref();
   server.listen(RELAY2_PORT, "127.0.0.1", () => {
     resolve({
       server,
-      wss,
+      port: RELAY2_PORT,
       enqueueScript: (script) => { scriptQueue.push(script); },
     });
   });
 });
 
+{
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  mkdirSync(fakeDaemonHome2, { recursive: true });
+  writeFileSync(
+    join(fakeDaemonHome2, "daemon.state.json"),
+    JSON.stringify({ localApiBaseUrl: `http://127.0.0.1:${fakeDaemon2.port}` }),
+  );
+  writeFileSync(join(fakeDaemonHome2, "local-api.token"), FAKE_API_TOKEN);
+}
+
 async function makeProxy2(deviceId) {
   const proxy = new RemoteCodingRelayProxy({
     relayUrl: `http://127.0.0.1:${RELAY2_PORT}`,
-    stateDir: e2eeStateDir,
+    stateDir: fakeDaemonHome2,
     deviceId,
   });
   await proxy.start();
-  await new Promise((r) => setTimeout(r, 80));
   return proxy;
 }
 
@@ -469,14 +466,14 @@ try {
   // Two scripts, each tagged for its own requestId via the test
   // header. The chunks themselves use a marker (A vs B) so we can
   // assert no cross-talk.
-  fakeRelay2.enqueueScript([
+  fakeDaemon2.enqueueScript([
     { type: "remote.coding.response.start", status: 200, headers: { "content-type": "text/plain" } },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("A1").toString("base64") },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("A2").toString("base64") },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("A3").toString("base64") },
     { type: "remote.coding.response.end" },
   ]);
-  fakeRelay2.enqueueScript([
+  fakeDaemon2.enqueueScript([
     { type: "remote.coding.response.start", status: 200, headers: { "content-type": "text/plain" } },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("B1").toString("base64") },
     { type: "remote.coding.response.chunk", chunk: Buffer.from("B2").toString("base64") },
@@ -527,9 +524,8 @@ try {
   for (const p of proxies2) {
     try { await p.stop(); } catch {}
   }
-  fakeRelay2.server.close();
-  fakeRelay2.wss.close();
-  fakeRelay2.server.unref();
+  fakeDaemon2.server.close();
+  fakeDaemon2.server.unref();
   await new Promise((r) => setTimeout(r, 30));
 }
 

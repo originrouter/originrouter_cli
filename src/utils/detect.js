@@ -36,8 +36,8 @@ export function runCapture(command, args = [], { timeoutMs = 5000 } = {}) {
   });
 }
 
-export async function detectCliAvailability(command) {
-  const result = await runCapture(command, ["--version"]);
+export async function detectCliAvailability(command, options) {
+  const result = await runCapture(command, ["--version"], options);
   return {
     command,
     available: result.ok,

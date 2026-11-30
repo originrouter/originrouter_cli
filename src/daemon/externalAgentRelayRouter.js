@@ -1,5 +1,7 @@
+import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 /** The code the App recognises for "this device does not have the session yet". */
 export const SESSION_NOT_REGISTERED = "session_not_registered";
+const TRANSCRIPT_PENDING = "transcript_pending";
 // The daemon knows the run but its process is gone. Distinct from
 // `session_not_registered`, which means the daemon never heard of it and may
 // still learn of it; a detached run is terminal for commands.
@@ -49,8 +51,48 @@ export class ExternalAgentRelayRouter {
 
   async handle(payload) {
     if (!payload || typeof payload !== "object") return false;
+    const reply = (type, result) => {
+      const replySessionId = payload.__originrouterE2eeSessionId;
+      if (!replySessionId) return this.relayClient.send(type, result);
+      return this.relayClient.send(type, {
+        ...result,
+        targetDeviceId: payload.__originrouterSourceDeviceId,
+      }, { replySessionId });
+    };
 
-    if (payload.type === "agent.interactions.snapshot.request") {
+    if (payload.type === "agent.subagents.request") {
+      const { requestId } = payload;
+      if (!requestId) return false;
+      let result;
+      try { result = await nativeSubagentOperation(this.registry, payload); }
+      catch (error) { result = { error: error.message || "Subagent unavailable" }; }
+      await this.relayClient.send("agent.subagents.result", { requestId, targetDeviceId: payload.__originrouterSourceDeviceId, ...result },
+        { replySessionId: payload.__originrouterE2eeSessionId });
+      return true;
+    }
+
+    if (payload.type === "agent.control.subscribe" && payload.syncVersion === 1) {
+      const { sessionId, requestId } = payload;
+      if (typeof sessionId !== "string" || !sessionId || !requestId ||
+          !Array.isArray(payload.sessionIds) || payload.sessionIds.length !== 1 ||
+          payload.sessionIds[0] !== sessionId) return true;
+      if (this.isCollaborationSession?.(sessionId) === true) return true;
+      if (!this.registry.has(sessionId)) {
+        await reply("agent.interactions.delivery", {
+          sessionId, requestId, accepted: false, retryable: true, code: SESSION_NOT_REGISTERED,
+        });
+        return true;
+      }
+      const snapshot = this.registry.sessionSync(sessionId, {
+        streamId: payload.streamId,
+        afterSequence: payload.afterSequence,
+      });
+      await reply("agent.interactions.snapshot", withoutUndefined({ sessionId, requestId, ...snapshot }));
+      return true;
+    }
+
+    if (payload.type === "agent.control.subscribe" || payload.type === "agent.interactions.snapshot.request") {
+      if (payload.keepalive === true) return true;
       const requested = Array.isArray(payload.sessionIds)
         ? payload.sessionIds
         : [];
@@ -70,16 +112,35 @@ export class ExternalAgentRelayRouter {
       // One snapshot is self-contained: a failure to build or send it must
       // not cancel the others, so each is settled rather than awaited.
       await Promise.allSettled(sessionIds.map(async (sessionId) => {
-        await this.relayClient.send("agent.interactions.snapshot", {
+        await reply("agent.interactions.snapshot", {
           sessionId,
           requestId: payload.requestId,
           ...withoutUndefined(this.registry.controlSnapshot(sessionId)),
         });
       }));
-      return sessionIds.length > 0;
+      return payload.type === "agent.control.subscribe" || sessionIds.length > 0;
     }
 
     const sessionId = String(payload.sessionId || "").slice(0, 64);
+    const replyControlDelivery = (result) => {
+      const refusal = { sessionId, accepted: false, ...result };
+      if (payload.type === "agent.message" && payload.messageId) {
+        return reply("agent.message.result", {
+          ...refusal, messageId: payload.messageId, eventId: `message-refusal:${payload.messageId}`,
+        });
+      }
+      if (payload.type === "agent.interaction.resolve" && payload.interactionId && payload.responseId) {
+        return reply("agent.interaction.result", {
+          ...refusal,
+          interactionId: payload.interactionId,
+          responseId: payload.responseId,
+          eventId: `approval-refusal:${payload.responseId}`,
+          status: "failed",
+          deliveryRejected: true,
+        });
+      }
+      return reply("agent.control.delivery", withoutUndefined({ ...refusal, requestId: payload.requestId }));
+    };
     if (sessionId && payload.type === "agent.history.request"
         && !this.registry.has(sessionId)) {
       // Nothing else in the dispatch chain reads a transcript, so a request
@@ -88,10 +149,21 @@ export class ExternalAgentRelayRouter {
       // usual cause is a wrapper that announced the session to the account a
       // moment before it registered here — so the answer is "not yet", and
       // the App asks again rather than showing a failure.
-      await this.relayClient.send("agent.history.delivery", {
+      await reply("agent.history.delivery", {
         sessionId,
         requestId: payload.requestId,
         accepted: false,
+        retryable: true,
+        code: SESSION_NOT_REGISTERED,
+        reason: "The session is not registered on this device yet.",
+      });
+      return true;
+    }
+    const expectsControlReply = payload.type === "agent.command"
+      || (payload.type === "agent.message" && payload.messageId)
+      || (payload.type === "agent.interaction.resolve" && payload.interactionId && payload.responseId);
+    if (sessionId && expectsControlReply && !this.registry.has(sessionId)) {
+      await replyControlDelivery({
         retryable: true,
         code: SESSION_NOT_REGISTERED,
         reason: "The session is not registered on this device yet.",
@@ -111,19 +183,33 @@ export class ExternalAgentRelayRouter {
           beforeCursor: payload.beforeCursor,
           limit: payload.limit,
         });
-      } catch {
-        const session = this.registry
-          .list?.()
-          .find((item) => item.session_id === sessionId);
-        history = {
-          messages: [],
-          nextCursor: null,
-          hasMore: false,
-          conversationId: session?.conversation_id,
-          nativeSessionId: session?.native_session_id,
-        };
+      } catch (error) {
+        await reply("agent.history.delivery", {
+          sessionId,
+          requestId: payload.requestId,
+          accepted: false,
+          retryable: false,
+          code: error?.code === "TRANSCRIPT_TOO_LARGE" ? "transcript_too_large" : "transcript_read_failed",
+          reason: "The device could not read this conversation's history.",
+        });
+        return true;
       }
-      await this.relayClient.send("agent.history.page", {
+      if (history.transcriptPending === true) {
+        // Same shape as the not-registered answer above: the transcript is
+        // not written yet, not absent. The App's retry ladder re-asks, and
+        // the page it eventually gets carries the turn it came too early
+        // for — where an empty success would have been read as final.
+        await reply("agent.history.delivery", {
+          sessionId,
+          requestId: payload.requestId,
+          accepted: false,
+          retryable: true,
+          code: TRANSCRIPT_PENDING,
+          reason: "The session transcript is not written yet.",
+        });
+        return true;
+      }
+      await reply("agent.history.page", {
         sessionId,
         requestId: payload.requestId,
         ...withoutUndefined(history),
@@ -146,14 +232,11 @@ export class ExternalAgentRelayRouter {
     // sent mid-restart is not dropped.
     const facts = this.registry.sessionFacts?.(sessionId);
     if (facts && facts.attached === false && facts.status !== "running") {
-      await this.relayClient.send("agent.control.delivery", withoutUndefined({
-        sessionId,
-        requestId: payload.requestId,
-        accepted: false,
+      await replyControlDelivery({
         retryable: false,
         code: SESSION_DETACHED,
         reason: "The session is not running on this device.",
-      }));
+      });
       return true;
     }
     try {
@@ -163,14 +246,11 @@ export class ExternalAgentRelayRouter {
       // The row went stale between the check and the write. The App still
       // gets a terminal answer rather than the silent drop an uncaught
       // throw would have produced.
-      await this.relayClient.send("agent.control.delivery", withoutUndefined({
-        sessionId,
-        requestId: payload.requestId,
-        accepted: false,
+      await replyControlDelivery({
         retryable: false,
         code: SESSION_DETACHED,
         reason: "The session is not running on this device.",
-      }));
+      });
     }
     return true;
   }
@@ -261,19 +341,38 @@ export class ExternalAgentRelayRouter {
       : typeof this.relayClient.sendBroadcast === "function"
       ? (type, payload) => this.relayClient.sendBroadcast(type, payload, { routeKey: sessionId })
       : (type, payload) => this.relayClient.send(type, payload);
+    const noteUndelivered = (type, result) => {
+      // A stream event the relay could not place is permanent loss for every
+      // viewer that was meant to see it — there is no replay of the live
+      // tail. The loss itself used to be invisible: `no_subscribers` is a
+      // value, not an error, so nothing anywhere said the event went
+      // nowhere. The snapshot resync is the repair; this line is the
+      // evidence of why it was needed.
+      if (!result || result.accepted !== false) return;
+      console.warn(
+        `[external-agent-relay] event undelivered: type=${type} session=${sessionId} reason=${result.reason || "unknown"}`,
+      );
+    };
     if (DIRECT_APP_EVENT_TYPES.has(event.type)) {
-      await send(
+      noteUndelivered(
         event.type,
-        withoutUndefined({ ...event, sessionId, ...route }),
+        await send(
+          event.type,
+          withoutUndefined({ ...event, sessionId, ...route }),
+        ),
       );
       return true;
     }
     const { sessionId: _eventSessionId, ...eventWithoutSessionId } = event;
-    await send("agent.stream.event", {
-      sessionId,
-      ...route,
-      event: withoutUndefined(eventWithoutSessionId),
-    });
+    noteUndelivered(
+      "agent.stream.event",
+      await send("agent.stream.event", {
+        sessionId,
+        ...route,
+        ...(event.syncStreamId ? { syncStreamId: event.syncStreamId } : {}),
+        event: withoutUndefined(eventWithoutSessionId),
+      }),
+    );
     return true;
   }
 }

@@ -394,6 +394,7 @@ export function mapClaudeHookEvent(payload = {}) {
     detail: safeText(payload.error || payload.reason, 4096),
     metadata: {
       hook_event: eventName,
+      ...(eventName === "PreCompact" ? { trigger: safeText(payload.trigger, 32) } : {}),
       source: safeText(payload.source, 64),
       notification_type: safeText(payload.notification_type, 64),
       task_id: safeText(payload.task_id, 128),

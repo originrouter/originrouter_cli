@@ -33,6 +33,7 @@ const FLAG_HTTPS = 1 << 2;
 const MAX_TICKETS = 256;
 const FAILURE_WINDOW_MS = 60_000;
 const MAX_SOURCE_FAILURES = 5;
+const PAIRING_REPLY_GRACE_MS = 30_000;
 const MAX_GLOBAL_FAILURES = 30;
 
 export class LocalPairingError extends Error {
@@ -254,7 +255,7 @@ export class LocalPairingManager {
   redeem({ ticket, appEphemeralPublicKey, requestNonce, sourceAddress }) {
     this._prune();
     const source = normalizeSource(sourceAddress);
-    this._assertRateAllowed(source);
+    let recordFailure = false;
     try {
       // One encoding, because there is one credential. A ticket is the
       // base64url value the signed pairing line carries, verbatim.
@@ -268,7 +269,15 @@ export class LocalPairingManager {
       }
       const hash = ticketHash(ticket);
       const entry = this.tickets.get(hash);
+      if (entry?.app_public_key === appEphemeralPublicKey &&
+          entry.request_nonce === requestNonce && entry.response &&
+          entry.expires_at_ms + PAIRING_REPLY_GRACE_MS > this.clock() &&
+          entry.access_key_binding === this._accessKeyBinding()) {
+        return entry.response;
+      }
+      this._assertRateAllowed(source);
       if (!entry) {
+        recordFailure = true;
         throw new LocalPairingError(
           "pair_invalid_or_expired",
           "pairing request is invalid or expired",
@@ -276,7 +285,6 @@ export class LocalPairingManager {
         );
       }
       if (entry.expires_at_ms <= this.clock()) {
-        this.tickets.delete(hash);
         throw new LocalPairingError(
           "pair_expired",
           "pairing request expired",
@@ -284,11 +292,7 @@ export class LocalPairingManager {
         );
       }
       if (entry.app_public_key != null) {
-        if (entry.app_public_key === appEphemeralPublicKey
-            && entry.request_nonce === requestNonce
-            && entry.response) {
-          return entry.response;
-        }
+        recordFailure = true;
         throw new LocalPairingError(
           "pair_already_redeemed",
           "pairing request was already redeemed",
@@ -317,6 +321,7 @@ export class LocalPairingManager {
       // the first successful validation in this single-threaded process.
       entry.app_public_key = appEphemeralPublicKey;
       entry.request_nonce = requestNonce;
+      entry.access_key_binding = this._accessKeyBinding();
       try {
         entry.response = this._encryptedResponse({
           entry,
@@ -336,9 +341,13 @@ export class LocalPairingManager {
       }
       return entry.response;
     } catch (error) {
-      this._recordFailure(source);
+      if (recordFailure) this._recordFailure(source);
       throw error;
     }
+  }
+
+  _accessKeyBinding() {
+    return createHash("sha256").update(String(this.accessTokenProvider?.() || "").trim()).digest("base64url");
   }
 
   _encryptedResponse({

@@ -1,4 +1,5 @@
 import { displaySafeToolInput } from "../../runtime/displaySafeToolInput.js";
+import { contextCompactionEvent } from "../../agent/slashCommands.js";
 
 function safeText(value, maxLength = 4096) {
   return String(value || "").slice(0, maxLength);
@@ -79,17 +80,13 @@ function mapCodexThreadItem(method, item = {}) {
     }];
   }
   if (item.type === "contextCompaction") {
-    return [activity("context_compacted", completed
-      ? "Codex compacted the conversation context"
-      : "Codex is compacting the conversation context", "", {}, {
-      visibility: "status",
-      lifecycleId,
-      eventId: lifecycleId
-        ? `codex_item_${lifecycleId}_${lifecyclePhase}`
-        : undefined,
+    return [contextCompactionEvent("codex", lifecyclePhase, {
+      operationId: lifecycleId ? `codex_compact_${lifecycleId}` : undefined,
+      eventId: lifecycleId ? `codex_item_${lifecycleId}_${lifecyclePhase}` : undefined,
     })];
   }
   if (item.type === "enteredReviewMode" || item.type === "exitedReviewMode") {
+    if (!completed) return [];
     return [{
       type: item.type === "enteredReviewMode" ? "review.started" : "review.completed",
       provider: "codex",
@@ -189,7 +186,9 @@ export function mapCodexNotification(method, params = {}) {
   if (highFrequency.has(method)) return [];
 
   if (method === "item/started" || method === "item/completed") {
-    return mapCodexThreadItem(method, params.item || {});
+    return mapCodexThreadItem(method, params.item || {}).map(event =>
+      params.item?.type === "contextCompaction" && params.turnId
+        ? { ...event, nativeTurnId: params.turnId } : event);
   }
   if (method === "turn/plan/updated") {
     const plan = (Array.isArray(params.plan) ? params.plan : []).slice(0, 100).map((step) => ({
@@ -206,13 +205,12 @@ export function mapCodexNotification(method, params = {}) {
     }];
   }
   if (method === "thread/compacted") {
-    return [activity(
-      "context_compacted",
-      "Codex compacted the conversation context",
-      "",
-      {},
-      { visibility: "status" },
-    )];
+    const turnId = safeText(params.turnId, 195);
+    const operationId = turnId ? `codex_compact_turn_${turnId}` : undefined;
+    return [contextCompactionEvent("codex", "completed", {
+      operationId, eventId: operationId, nativeTurnId: turnId || undefined,
+      compactionFallback: true,
+    })];
   }
   if (method === "thread/status/changed") {
     const state = params.status?.type || params.status || "unknown";

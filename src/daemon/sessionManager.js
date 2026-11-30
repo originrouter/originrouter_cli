@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 
 import {
   createRuntimeEventReporter,
@@ -25,14 +27,11 @@ import { DEFAULT_PROXY_PORT, DEFAULT_REMOTE_SHARE_PROXY_PORT } from "../constant
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { handleRemoteCodingRequest } from "./remoteCodingServer.js";
 import { protectOriginrouterCodingEnv } from "../runtime/originrouterCodingAuthProxy.js";
-import {
-  assessRegisteredWorkspaceForUnattended,
-  requireRemoteWorkspacePathPreflight,
-} from "../runtime/unattendedWorkspaceReadiness.js";
+import { assessRegisteredWorkspaceForUnattended } from "../runtime/unattendedWorkspaceReadiness.js";
 import { setAgentDetailDefault } from "../runtime/agentDetailProfile.js";
 import { buildAuditEvidenceBundle } from "../inquiry/auditEvidenceAdapter.js";
 import { AiAuditQueryPlanner } from "../runtime/aiAuditQueryPlanner.js";
-import { browseAgentWorkspaces } from "./workspaceBrowser.js";
+import { browseAgentWorkspaces, expandWorkspaceBrowsePath, requireRegisteredOrSafeWorkspacePath } from "./workspaceBrowser.js";
 import { isForeignRelayFrame } from "../collaboration/collaborationRuntimeUtils.js";
 import {
   approvalPolicyCapabilities,
@@ -910,6 +909,17 @@ export class SessionManager {
     }
   }
 
+  async replyToWorkspaceRequest(request, type, result) {
+    const payload = { requestId: String(request.requestId || "").slice(0, 96), ...result };
+    const delivery = this.relayClient.replyToWorkspaceRequest
+      ? await this.relayClient.replyToWorkspaceRequest(request, type, payload)
+      : await this.relayClient.send(type, payload);
+    const receipt = delivery?.data || delivery;
+    if (receipt?.accepted === false) {
+      console.error(`[agent-workspace] ${type} delivery failed: ${receipt.reason || "relay_rejected"}`);
+    }
+  }
+
   handleEvent(payload) {
     if (payload.type === "remote_environments.request") {
       const requestId = String(payload.requestId || "").slice(0, 96);
@@ -1047,7 +1057,7 @@ export class SessionManager {
       isForeignRelayFrame(payload, this.deviceId);
       const requestId = String(payload.requestId || "").slice(0, 96);
       if (!requestId || !this.agentCatalog) return false;
-      Promise.resolve().then(() => {
+      Promise.resolve().then(async () => {
         const workspaces = this.agentCatalog.listWorkspaces({
           search: payload.search || "",
           deviceId: this.deviceId,
@@ -1070,17 +1080,17 @@ export class SessionManager {
             unattended_execution: readiness,
           };
         });
-        return { workspaces };
-      }).then((result) => this.relayClient.send("agent.workspace.list.result", {
-        requestId,
-        ...result,
-      })).catch((error) => this.relayClient.send("agent.workspace.list.result", {
-        requestId,
+        return {
+          workspaces,
+          launchCapabilities: await this.managedAgentSupervisor?.launchCapabilities?.(),
+        };
+      }).catch((error) => ({
         error: error.message || "workspace list failed",
         reason: error.code || "workspace_list_failed",
-      })).catch((error) => {
-        console.error(`[agent-workspace] ${error.message}`);
-      });
+      })).then((result) => this.replyToWorkspaceRequest(payload, "agent.workspace.list.result", result))
+        .catch((error) => {
+          console.error(`[agent-workspace] ${error.message}`);
+        });
       return true;
     }
     if (payload.type === "agent.workspace.browse") {
@@ -1097,27 +1107,21 @@ export class SessionManager {
       const requestId = String(payload.requestId || "").slice(0, 96);
       if (!requestId || !this.agentCatalog) return false;
       Promise.resolve().then(() => {
-        // This request was delivered from another device. Do not even stat or
-        // read a known interactive location here: macOS TCC and mount
-        // credential prompts would be invisible to the remote controller.
-        requireRemoteWorkspacePathPreflight(payload.path);
         return browseAgentWorkspaces({
           path: payload.path,
           query: payload.query,
           limit: payload.limit,
           catalog: this.agentCatalog,
           deviceId: this.deviceId,
+          remote: true,
         });
-      }).then((page) => this.relayClient.send("agent.workspace.page", {
-        requestId,
-        ...page,
-      })).catch((error) => this.relayClient.send("agent.workspace.page", {
-        requestId,
+      }).catch((error) => ({
         error: error.message || "workspace browse failed",
         reason: error.code || "workspace_browse_failed",
-      })).catch((error) => {
-        console.error(`[agent-workspace] ${error.message}`);
-      });
+      })).then((result) => this.replyToWorkspaceRequest(payload, "agent.workspace.page", result))
+        .catch((error) => {
+          console.error(`[agent-workspace] ${error.message}`);
+        });
       return true;
     }
     if (payload.type === "agent.workspace.trust") {
@@ -1126,24 +1130,37 @@ export class SessionManager {
       isForeignRelayFrame(payload, this.deviceId);
       const requestId = String(payload.requestId || "").slice(0, 96);
       if (!requestId || !this.agentCatalog) return false;
-      Promise.resolve().then(() => {
-        requireRemoteWorkspacePathPreflight(payload.path);
-        return this.agentCatalog.trustWorkspace(payload.path, {
-          deviceId: this.deviceId,
-        });
-      }).then((workspace) => this.relayClient.send("agent.workspace.trust.result", {
-        requestId,
-        workspace: {
+      Promise.resolve().then(async () => {
+        const requested = String(payload.path || "").trim();
+        if (!requested) {
+          const error = new Error("workspace path is required");
+          error.code = "WORKSPACE_NOT_FOUND";
+          throw error;
+        }
+        const context = { catalog: this.agentCatalog, deviceId: this.deviceId };
+        const path = resolve(expandWorkspaceBrowsePath(requested));
+        let registered = requireRegisteredOrSafeWorkspacePath(path, context);
+        let canonical;
+        try {
+          canonical = await realpath(path);
+        } catch (error) {
+          if (error.code === "ENOENT") error.code = "WORKSPACE_NOT_FOUND";
+          throw error;
+        }
+        if (canonical !== path) registered = requireRegisteredOrSafeWorkspacePath(canonical, context);
+        const workspace = registered?.trusted ? registered
+          : this.agentCatalog.trustWorkspace(canonical, { deviceId: this.deviceId });
+        return { workspace: {
           ...workspace,
           unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
-        },
-      })).catch((error) => this.relayClient.send("agent.workspace.trust.result", {
-        requestId,
+        } };
+      }).catch((error) => ({
         error: error.message || "workspace trust failed",
         reason: error.code || "workspace_trust_failed",
-      })).catch((error) => {
-        console.error(`[agent-workspace] ${error.message}`);
-      });
+      })).then((result) => this.replyToWorkspaceRequest(payload, "agent.workspace.trust.result", result))
+        .catch((error) => {
+          console.error(`[agent-workspace] ${error.message}`);
+        });
       return true;
     }
     if (payload.type === "agent.launch.request") {
@@ -1153,12 +1170,14 @@ export class SessionManager {
       const sessionId = String(payload.sessionId || payload.session_id || "").slice(0, 64);
       const replyLaunchResult = (body) => {
         if (!requestId) return Promise.resolve();
+        const replySessionId = payload.__originrouterE2eeSessionId;
         return this.relayClient.send("agent.launch.result", {
           requestId,
           ...(launchId ? { launchId } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...body,
-        }).catch((sendError) => {
+          ...(replySessionId ? { targetDeviceId: payload.__originrouterSourceDeviceId } : {}),
+        }, replySessionId ? { replySessionId } : undefined).catch((sendError) => {
           console.error(`[agent-launch] reply failed: ${sendError.message}`);
         });
       };

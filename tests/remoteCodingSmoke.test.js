@@ -191,6 +191,84 @@ function closeWorker(server) {
   });
 }
 
+// Caller-side daemon shim. The architecture's one machine now opens exactly
+// one relay socket — the daemon's — so the smoke models it: this shim is a
+// WebSocket client of the fake relay plus the two local-API endpoints the
+// caller client consumes. Frames pass through untouched in both directions;
+// the plaintext lives at the ends, exactly as in production.
+function startCallerDaemonShim(deviceId) {
+  return new Promise((resolve) => {
+    const waiters = new Map(); // requestId -> http response
+    const ws = new WebSocket(`ws://127.0.0.1:${RELAY_PORT}/relay/v1/devices/${encodeURIComponent(deviceId)}/ws`);
+    ws.on("message", (raw) => {
+      let evt;
+      try { evt = JSON.parse(String(raw)); } catch { return; }
+      if (typeof evt?.type !== "string" || !evt.type.startsWith("remote.coding.response.")) return;
+      const res = waiters.get(evt.requestId);
+      if (!res) return;
+      try { res.write(`${JSON.stringify(evt)}\n`); } catch { return; }
+      if (evt.type === "remote.coding.response.end" || evt.type === "remote.coding.response.error") {
+        waiters.delete(evt.requestId);
+        try { res.end(); } catch {}
+      }
+    });
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${CALLER_API_TOKEN}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && req.url === "/local/remote-coding/requests") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          const envelope = body.envelope || {};
+          const requestId = String(body.requestId || envelope.requestId || "");
+          waiters.set(requestId, res);
+          res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+          res.write("");
+          // Node fires req close when the body completes, not on
+          // disconnect — only the response side can witness a dead caller.
+          const drop = () => waiters.delete(requestId);
+          res.on("close", drop);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(envelope));
+          }
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/local/remote-coding/cancel") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: "remote.coding.request.cancel",
+              requestId: body.requestId,
+              deviceId,
+            }));
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.unref();
+    ws.once("open", () => {
+      server.listen(0, "127.0.0.1", () => {
+        resolve({ server, ws, port: server.address().port });
+      });
+    });
+  });
+}
+
+const CALLER_API_TOKEN = "b".repeat(64);
+
 function startFakeWorker(deviceId, script) {
   // script({ req, res, aborted }) is called per request to the mock
   // LiteLLM proxy. We also run a tiny "worker daemon" inside this
@@ -389,6 +467,16 @@ let relay;
 try {
   relay = await startRelay();
   console.log(`[smoke] relay up on :${RELAY_PORT}`);
+  const callerDaemon = await startCallerDaemonShim("caller-smoke");
+  {
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(
+      join(bridgeStateDir, "daemon.state.json"),
+      JSON.stringify({ localApiBaseUrl: `http://127.0.0.1:${callerDaemon.port}` }),
+    );
+    writeFileSync(join(bridgeStateDir, "local-api.token"), CALLER_API_TOKEN);
+    console.log(`[smoke] caller daemon shim up on :${callerDaemon.port}`);
+  }
 
   // -----------------------------------------------------------------
   // §B — happy path: real relay + fake worker + bridge round-trips

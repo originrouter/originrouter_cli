@@ -325,6 +325,7 @@ export class ExternalAgentRegistry {
         events: [],
         eventIds: new Set(),
         eventSequence: 0,
+        syncStreamId: randomUUID(),
         commands: [],
         commandSequence: 0,
         commandStreamId: `local_commands_${randomUUID()}`,
@@ -446,6 +447,7 @@ export class ExternalAgentRegistry {
         ? "collaboration" : "interactive",
       agent: safeText(payload?.agent, 32) || "unknown",
       runtime: safeText(payload?.runtime, 64) || existing?.runtime || "",
+      supportsSubagentInput: payload?.supportsSubagentInput === true,
       supportsRuntimeRecovery: payload?.supportsRuntimeRecovery === true,
       supportsDeviceTools: payload?.supportsDeviceTools === true,
       // A session registers before it has a title of its own, so the
@@ -496,6 +498,7 @@ export class ExternalAgentRegistry {
             .filter(Boolean),
         ),
       eventSequence: conversationChanged ? 0 : existing?.eventSequence || 0,
+      syncStreamId: (!conversationChanged && existing?.syncStreamId) || randomUUID(),
       commands: existing?.commands || [],
       // The command *menu* the session advertises (slash commands it can
       // answer for `agent.command`). Kept apart from `commands`, which is the
@@ -684,6 +687,7 @@ export class ExternalAgentRegistry {
       session.events = [];
       session.eventIds = new Set();
       session.eventSequence = 0;
+      session.syncStreamId = randomUUID();
       session.pendingInteractions = new Set();
       session.pendingInteractionRequests = new Map();
       session.pendingInteractionKinds = new Map();
@@ -809,6 +813,10 @@ export class ExternalAgentRegistry {
 
   appendEvent(sessionId, event) {
     const session = this.require(sessionId);
+    if (['agent.subagent.input.result', 'agent.subagent.inspect.result'].includes(event?.type)) {
+      this.notify('subagent-result', sessionId, event);
+      return session.eventSequence;
+    }
     // Events are deliberately not proof of life: the wrapper replays its
     // outbox on reconnect, so an arriving event can be stale content from a
     // dead run, and watchers that distrust events from detached sessions
@@ -833,6 +841,7 @@ export class ExternalAgentRegistry {
       eventId: safeText(event?.eventId, 96) || `local_event_${randomUUID()}`,
       sessionId,
       localSequence: session.eventSequence,
+      syncStreamId: session.syncStreamId,
       localCursor: this.eventCursor,
       createdAt: event?.createdAt || Math.floor(this.now() / 1000),
     };
@@ -1033,6 +1042,12 @@ export class ExternalAgentRegistry {
 
   enqueueCommand(sessionId, command) {
     const session = this.requireActive(sessionId);
+    if (command.type === "agent.message" && command.messageId) {
+      const previous = session.commands.find((item) =>
+        item.type === "agent.message" && item.messageId === command.messageId,
+      );
+      if (previous) return previous;
+    }
     session.commandSequence += 1;
     const item = {
       ...command,
@@ -1085,9 +1100,26 @@ export class ExternalAgentRegistry {
     const session = this.require(sessionId);
     const reader = historyReaders.get(session.agent);
     const history = reader
-      ? reader(session.transcriptPath, options) : { messages: [], nextCursor: null, hasMore: false };
+      ? reader(session.transcriptPath, { ...options, stateDir: this.catalog?.stateDir })
+      : { messages: [], nextCursor: null, hasMore: false };
+    // An empty first page is two different facts the App must not confuse:
+    // "the transcript exists and holds nothing" (a live session the user has
+    // not spoken to yet) and "the transcript is not written yet" (a session
+    // that started a second ago, whose first turn is mid-flight). Reading the
+    // second as the first made the App treat the empty page as a final
+    // answer and never ask again — while the whole turn it asked too early
+    // for was being written. A live session with an empty page answers
+    // "pending" instead, and only a first page: paging back through a
+    // conversation that exists is never pending.
+    const initialRead = !options?.beforeCursor;
+    const status = this.publicStatus(session);
+    const live = LIVE_STATUSES.has(status) && session.attached !== false;
+    const transcriptPending = initialRead
+      && live
+      && (history.messages || []).length === 0;
     return {
       ...(this.runtimeTaskStore?.annotateHistory(sessionId, history) || history),
+      ...(transcriptPending ? { transcriptPending: true } : {}),
       conversationId: session.conversationId,
       nativeSessionId: session.nativeSessionId,
       detailProfile: session.detailProfile,
@@ -1095,7 +1127,35 @@ export class ExternalAgentRegistry {
     };
   }
 
-  controlSnapshot(sessionId) {
+  sessionSync(sessionId, { streamId, afterSequence } = {}) {
+    const session = this.require(sessionId);
+    const cursor = Number.isSafeInteger(afterSequence) && afterSequence >= 0 ? afterSequence : 0;
+    const latest = session.eventSequence;
+    const first = session.events[0]?.localSequence ?? latest + 1;
+    const reset = Boolean(streamId && streamId !== session.syncStreamId) || cursor > latest;
+    const from = reset ? first - 1 : Math.max(cursor, first - 1);
+    const events = [];
+    let bytes = 0;
+    for (const event of session.events) {
+      if (event.localSequence <= from) continue;
+      const size = Buffer.byteLength(JSON.stringify(event));
+      if (events.length && (events.length >= 64 || bytes + size > 384 * 1024)) break;
+      events.push(event);
+      bytes += size;
+    }
+    const through = events.at(-1)?.localSequence ?? latest;
+    return {
+      ...this.controlSnapshot(sessionId, { includeEvents: false }),
+      syncVersion: 1,
+      syncStreamId: session.syncStreamId,
+      syncLatestSequence: latest,
+      syncThroughSequence: through,
+      syncHistoryRequired: reset || cursor < first - 1,
+      events,
+    };
+  }
+
+  controlSnapshot(sessionId, { includeEvents = true } = {}) {
     const session = this.require(sessionId);
     // Pending requests must outlive the bounded telemetry/event tail. An
     // App returning from Settings may subscribe after hundreds of events.
@@ -1103,7 +1163,7 @@ export class ExternalAgentRegistry {
     const projected = this.project(session);
     return {
       interactions,
-      events: session.events.slice(-100),
+      ...(includeEvents ? { events: session.events.slice(-100) } : {}),
       session: projected,
       // Must stay identical to `session.turn_state`. Publishing the raw latch
       // here made the snapshot contradict the session projection, and the App

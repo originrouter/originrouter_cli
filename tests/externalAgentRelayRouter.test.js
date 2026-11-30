@@ -6,6 +6,7 @@ import test from "node:test";
 import { canonicalJson } from "../src/crypto/deviceE2eeIdentity.js";
 import { PROTECTED_DEVICE_MESSAGE_TYPES } from "../src/security/deviceE2eeRelayTransport.js";
 import { ExternalAgentRelayRouter } from "../src/daemon/externalAgentRelayRouter.js";
+import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
 
 function fixture() {
   const sent = [];
@@ -30,6 +31,57 @@ function fixture() {
     commands,
   };
 }
+
+test("a new session can subscribe early, and both Apps recover independently", async () => {
+  const registry = new ExternalAgentRegistry();
+  const sent = [];
+  const relayClient = {
+    send: async (type, payload, options) => { sent.push({ type, payload, options }); },
+  };
+  const router = new ExternalAgentRelayRouter({ registry, relayClient });
+  const request = (device, id, extras = {}) => Object.defineProperties({
+    type: "agent.control.subscribe", syncVersion: 1, sessionId: "new", sessionIds: ["new"],
+    requestId: id, ...extras,
+  }, {
+    __originrouterSourceDeviceId: { value: device },
+    __originrouterE2eeSessionId: { value: `${device}-pair` },
+  });
+  await router.handle(request("phone", "early"));
+  assert.equal(sent[0].type, "agent.interactions.delivery");
+  assert.equal(sent[0].payload.code, "session_not_registered");
+  assert.equal(sent[0].options.replySessionId, "phone-pair");
+
+  registry.register({ sessionId: "new", agent: "claude" });
+  registry.register({ sessionId: "unrelated", agent: "codex" });
+  registry.appendEvent("unrelated", { type: "agent.text", text: "unrelated" });
+  for (let index = 0; index < 70; index++) {
+    registry.appendEvent("new", { type: "agent.text", text: `response ${index}` });
+  }
+  await Promise.all([
+    router.handle(request("phone", "first")),
+    router.handle(request("desktop", "history", { type: "agent.history.request" })),
+  ]);
+  const first = sent.find(({ payload }) => payload.requestId === "first");
+  const history = sent.find(({ payload }) => payload.requestId === "history");
+  assert.equal(first.options.replySessionId, "phone-pair");
+  assert.equal(history.options.replySessionId, "desktop-pair");
+  assert.equal(first.payload.syncThroughSequence, 64);
+  assert.equal(first.payload.syncLatestSequence, 70);
+  assert.equal(first.payload.events[0].localSequence, 1);
+  const streamId = first.payload.syncStreamId;
+  await router.handle(request("phone", "next", { streamId, afterSequence: 64 }));
+  assert.deepEqual(sent.at(-1).payload.events.map((event) => event.localSequence), [65, 66, 67, 68, 69, 70]);
+
+  for (let index = 0; index < 500; index++) {
+    registry.appendEvent("new", { type: "agent.text", text: `later ${index}` });
+  }
+  await router.handle(request("phone", "expired", { streamId, afterSequence: 10 }));
+  assert.equal(sent.at(-1).payload.syncHistoryRequired, true);
+  assert.equal(sent.at(-1).payload.events[0].localSequence, 71);
+  await router.handle(request("desktop", "restarted", { streamId: "old-stream", afterSequence: 70 }));
+  assert.equal(sent.at(-1).payload.syncHistoryRequired, true);
+  assert.equal(sent.at(-1).options.replySessionId, "desktop-pair");
+});
 
 test("daemon returns an empty history page for a registered manual session", async () => {
   const { router, sent } = fixture();
@@ -121,20 +173,13 @@ test("daemon preserves text and tool history while removing undefined fields", a
   });
 });
 
-test("daemon returns an empty tagged page when a transcript cannot be read", async () => {
+test("daemon reports a transcript read failure to the requesting App", async () => {
   const sent = [];
   const registry = {
     has: () => true,
     history: () => {
       throw new Error("transcript disappeared");
     },
-    list: () => [
-      {
-        session_id: "session-1",
-        conversation_id: "claude:native-session-2",
-        native_session_id: "native-session-2",
-      },
-    ],
     enqueueCommand: () => {},
   };
   const router = new ExternalAgentRelayRouter({
@@ -154,15 +199,14 @@ test("daemon returns an empty tagged page when a transcript cannot be read", asy
   );
   assert.deepEqual(sent, [
     {
-      type: "agent.history.page",
+      type: "agent.history.delivery",
       payload: {
         sessionId: "session-1",
         requestId: "history-failed",
-        messages: [],
-        nextCursor: null,
-        hasMore: false,
-        conversationId: "claude:native-session-2",
-        nativeSessionId: "native-session-2",
+        accepted: false,
+        retryable: false,
+        code: "transcript_read_failed",
+        reason: "The device could not read this conversation's history.",
       },
     },
   ]);
@@ -178,7 +222,8 @@ test("daemon routes App messages to the exact registered session", async () => {
   };
   assert.equal(await router.handle(message), true);
   assert.deepEqual(commands, [{ sessionId: "session-1", command: message }]);
-  assert.equal(await router.handle({ ...message, sessionId: "other" }), false);
+  assert.equal(await router.handle({ ...message, sessionId: "other" }), true);
+  assert.equal(commands.length, 1);
 });
 
 test("daemon forwards full transient text and session acknowledgements", async () => {
@@ -606,6 +651,43 @@ test("an unregistered session's other frames still fall through to the session m
   assert.deepEqual(commands, []);
 });
 
+test("message and approval refusals keep their IDs and go to the originating App", async () => {
+  const registry = new ExternalAgentRegistry();
+  registry.register({ sessionId: "ended", agent: "claude" });
+  registry.unregister("ended");
+  const sent = [];
+  const router = new ExternalAgentRelayRouter({
+    registry, relayClient: { send: async (type, payload, route) => sent.push({ type, payload, route }) },
+  });
+  for (const sessionId of ["ended", "missing"]) {
+    for (const payload of [
+      { type: "agent.message", sessionId, messageId: "message-1" },
+      { type: "agent.interaction.resolve", sessionId, interactionId: "approval-1", responseId: "response-1" },
+    ]) {
+      await router.handle(Object.defineProperties(payload, {
+        __originrouterSourceDeviceId: { value: "phone" },
+        __originrouterE2eeSessionId: { value: "phone-pair" },
+      }));
+    }
+  }
+  for (const [index, result] of sent.entries()) {
+    assert.equal(result.payload.accepted, false);
+    assert.equal(result.payload.code, index < 2 ? "session_detached" : "session_not_registered");
+    assert.equal(result.payload.targetDeviceId, "phone");
+    assert.equal(result.route.replySessionId, "phone-pair");
+    if (index % 2 === 0) {
+      assert.equal(result.type, "agent.message.result");
+      assert.equal(result.payload.messageId, "message-1");
+    } else {
+      assert.equal(result.type, "agent.interaction.result");
+      assert.equal(result.payload.responseId, "response-1");
+      assert.equal(result.payload.interactionId, "approval-1");
+      assert.equal(result.payload.deliveryRejected, true);
+    }
+  }
+  assert.equal(sent.length, 4);
+});
+
 test("a command for a run whose process is gone gets a terminal answer", async () => {
   // The registry keeps knowing a session after its process ends so its
   // transcript stays answerable. A command queued onto that row has no
@@ -744,7 +826,7 @@ test("every *.delivery reply the daemon emits is on the protected route", async 
   for (const name of src) {
     if (!String(name).endsWith(".js")) continue;
     const text = await fs.readFile(path.join("src", String(name)), "utf8");
-    for (const match of text.matchAll(/\.send(?:Acknowledged)?\("([^"]+\.delivery)"/g)) {
+    for (const match of text.matchAll(/(?:\.send(?:Acknowledged)?|\breply)\("([^"]+\.delivery)"/g)) {
       sentTypes.add(match[1]);
     }
   }

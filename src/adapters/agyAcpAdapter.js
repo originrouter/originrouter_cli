@@ -31,7 +31,12 @@ export class AgyAcpAdapter extends AgyAdapter {
     }
   }
   describe() { return { adapter: 'agy-acp', runtime: 'agy-acp', structuredSources: ['agy-acp', 'agy-transcript'] }; }
-  async beforeStart({ sessionId, stateDir }) { assertAgyAccountConfig([], { home: this.accountConfigHome }); this.sessionId = sessionId; this.stateDir = stateDir; }
+  async beforeStart({ sessionId, stateDir, historyStateDir }) {
+    assertAgyAccountConfig([], { home: this.accountConfigHome });
+    this.sessionId = sessionId;
+    this.stateDir = stateDir;
+    this.historyStateDir = historyStateDir ?? stateDir;
+  }
   buildLaunch() { return { command: 'agy', args: ['acp'], env: {} }; }
   configure(result) {
     if (Array.isArray(result.configOptions)) this.configOptions = result.configOptions;
@@ -88,26 +93,41 @@ export class AgyAcpAdapter extends AgyAdapter {
     const turnId = this.turnId, request = {};
     this.activePrompts.add(request);
     this.busy = true;
-    this.pendingEvents.push({ type: 'user.text', provider: 'agy', text: message || '[Attached context]',
+    const commandName = payload.isCommand ? /^\/([^\s]+)/.exec(message)?.[1] : null;
+    if (commandName === 'compact') {
+      let step = -1;
+      try { step = this.readConversationHistory({ limit: 1 }).messages.at(-1)?.nativeStep ?? -1; }
+      catch { /* This command can still run without a readable transcript. */ }
+      this.acpCompaction = { request, requestId: payload.requestId, step, startedAt: Date.now(), seen: new Set() };
+    } else this.pendingEvents.push({ type: 'user.text', provider: 'agy', text: message || '[Attached context]',
       ...(payload.origin === 'supervisor' ? { origin: 'supervisor' } : {}),
+      ...(commandName ? { commandName, commandRequestId: payload.requestId } : {}),
       eventId: `local-message-${payload.messageId || randomUUID()}`,
       ...(payload.content?.length ? { attachments: payload.content.map(block => ({ type: block.type, name: block.resource?.uri || block.mimeType })) } : {}) });
     if (starting) this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy', supervisorTurnId: turnId });
     // ACP explicitly defines a concurrent prompt as steering the current
     // turn. It is not a second turn and its early response cannot end it.
     void this.client.request('session/prompt', { sessionId: this.nativeSessionId, prompt }, { timeoutMs: 0 })
-      .then(result => {
-        if (result.stopReason === 'cancelled') this.canceled = true;
-        this.finishPrompt(request, turnId, result.stopReason);
-      }).catch(error => {
-        this.turnError = error.message;
-        this.finishPrompt(request, turnId);
-      });
+      .then(result => this.finishPrompt(request, turnId, result.stopReason),
+        error => this.finishPrompt(request, turnId, undefined, error.message));
     return true;
   }
-  finishPrompt(request, turnId, stopReason) {
+  finishPrompt(request, turnId, stopReason, error) {
     this.activePrompts.delete(request);
-    if (this.activePrompts.size || turnId !== this.turnId) return;
+    if (turnId !== this.turnId) return;
+    if (error) this.turnError = error;
+    const promptCanceled = this.interrupting || stopReason === 'cancelled';
+    if (stopReason === 'cancelled') this.canceled = true;
+    if (this.acpCompaction?.request === request && (promptCanceled || error)) {
+      this.pendingEvents.push(...this.scanStructuredEvents());
+      const compact = this.acpCompaction;
+      if (compact) {
+        compact.phase = promptCanceled ? 'aborted' : 'failed';
+        compact.finishedAt = Math.floor(Date.now() / 1000);
+        this.publishCompactionOutcome(compact, this.pendingEvents);
+      }
+    }
+    if (this.activePrompts.size) return;
     this.busy = false;
     const canceled = this.interrupting || this.canceled; this.interrupting = false;
     for (const [id, tool] of this.toolCalls) if (!tool.ended) {
@@ -273,7 +293,34 @@ export class AgyAcpAdapter extends AgyAdapter {
       stop() { adapter.onInterrupt(); adapter.client.close(); },
     };
   }
-  scanStructuredEvents() { return this.pendingEvents.splice(0); }
+  scanStructuredEvents() {
+    const events = this.pendingEvents.splice(0);
+    const compact = this.acpCompaction;
+    if (!compact) return events;
+    if (Date.now() - compact.startedAt >= 300_000) {
+      this.acpCompaction = null;
+      return events;
+    }
+    try {
+      const history = this.readConversationHistory({ limit: 50 }).messages;
+      for (const item of history) {
+        if (item.nativeStep <= compact.step || compact.seen.has(item.messageId) ||
+            item.event?.commandName !== 'compact' || Date.parse(item.createdAt) < compact.startedAt - 1000) continue;
+        compact.seen.add(item.messageId);
+        if (compact.phase && item.nativeStep === compact.nativeStep) continue;
+        const submitted = item.event.phase === 'submitted';
+        if (submitted) compact.nativeStep = item.nativeStep;
+        events.push({ ...item.event, createdAt: item.createdAt,
+          nativeStep: item.nativeStep, commandRequestId: compact.requestId });
+        if (submitted && compact.phase) this.publishCompactionOutcome(compact, events);
+        if (['completed', 'failed', 'aborted'].includes(item.event.phase)) {
+          this.acpCompaction = null;
+          break;
+        }
+      }
+    } catch { /* A partial or unavailable transcript can be retried on the next scan. */ }
+    return events;
+  }
   async onRegistered() { if (this.initialMessage) { const message = this.initialMessage; this.initialMessage = null; await this.submitRemoteMessage(null, message); } }
   cleanup() { this.ready = false; this.screen?.dispose(); this.cancelInteractions('session_ended'); this.client.close(); }
 }

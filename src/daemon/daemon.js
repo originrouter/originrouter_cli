@@ -41,6 +41,7 @@ import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { parseOptions } from "../utils/options.js";
 import { SessionManager } from "./sessionManager.js";
 import { createRelayDispatch } from "./relayDispatch.js";
+import { createSupersedeBackoff } from "./supersedeBackoff.js";
 import { agentDetailDefaultFromConfig } from "../runtime/agentDetailProfile.js";
 import { remoteShareModelEntries } from "../config/providerModels.js";
 import { normalizeProviderForRead } from "../config/providers.js";
@@ -70,6 +71,7 @@ import { buildCollaborationCapabilities } from "../collaboration/collaborationCa
 import { AiApprovalReviewer } from "../runtime/aiApprovalReviewer.js";
 import { ExternalAgentRelayRouter } from "./externalAgentRelayRouter.js";
 import { ensureRemoteCodingIdentity } from "../crypto/remoteCodingE2ee.js";
+import { RemoteCodingBridge } from "./remoteCodingBridge.js";
 import {
   ensureDeviceE2eeIdentity,
   readDeviceE2eeIdentity,
@@ -110,7 +112,25 @@ import {
   tryBuildRelayClientOptions,
 } from "./daemonPrimitives.js";
 
+// The daemon's log lines used to carry no clock at all, which made a
+// cross-process failure — a relay flap here, an App deadline there —
+// impossible to line up after the fact. Every line the process writes gets
+// the wall time it was written at, once, here, rather than in each message.
+let consoleTimestampsInstalled = false;
+function installConsoleTimestamps() {
+  if (consoleTimestampsInstalled) return;
+  consoleTimestampsInstalled = true;
+  for (const method of ["error", "warn", "info", "log"]) {
+    const original = console[method].bind(console);
+    console[method] = (...args) => {
+      original(`[${new Date().toISOString()}]`, ...args);
+    };
+  }
+}
+
 export async function startDaemon(args) {
+  installConsoleTimestamps();
+
   const { options } = parseOptions(args);
   const stateDir = ensureStateDir();
   // Every control-plane and relay request this process makes goes out
@@ -514,10 +534,14 @@ export async function startDaemon(args) {
   // later one dead code and the earlier one silently swallow everything it was
   // not meant to see, which is how remote workspace browsing used to time out
   // on the phone with no error anywhere.
+  const remoteCodingBridge = new RemoteCodingBridge({
+    sendFrame: (type, payload) => relayClient.send(type, payload),
+  });
   const dispatchRoutedRelayEvent = createRelayDispatch({
     collaborationRuntime,
     externalAgentRelayRouter,
     sessionManager,
+    remoteCodingBridge,
   });
   operationReviewer.onTelemetry = (fact, context) => sessionManager.enqueueAiTelemetryFact(fact, context);
 
@@ -616,6 +640,7 @@ export async function startDaemon(args) {
   const localApiCtx = {
     stateDir,
     sessionManager,
+    remoteCodingBridge,
     auditStore,
     agentBudgetStore,
     runtimeTaskStore,
@@ -794,6 +819,7 @@ export async function startDaemon(args) {
   let agentActivitySyncTimer = null;
   let agentDeletionSyncTimer = null;
   let deviceE2eeRefreshTimer = null;
+  let remoteCodingSweepTimer = null;
   let authContextTimer = null;
   let compatibilityUpdateTimer = null;
   let deviceNameTimer = null;
@@ -812,6 +838,7 @@ export async function startDaemon(args) {
     if (titleTimer) clearInterval(titleTimer);
     if (agentActivitySyncTimer) clearInterval(agentActivitySyncTimer);
     if (deviceE2eeRefreshTimer) clearInterval(deviceE2eeRefreshTimer);
+    if (remoteCodingSweepTimer) clearInterval(remoteCodingSweepTimer);
     if (authContextTimer) clearInterval(authContextTimer);
     if (compatibilityUpdateTimer) clearInterval(compatibilityUpdateTimer);
     if (deviceNameTimer) clearInterval(deviceNameTimer);
@@ -1116,6 +1143,10 @@ export async function startDaemon(args) {
     });
   }, 15 * 60_000);
   deviceE2eeRefreshTimer.unref?.();
+  remoteCodingSweepTimer = setInterval(() => {
+    remoteCodingBridge.sweepExpired();
+  }, 60_000);
+  remoteCodingSweepTimer.unref?.();
   const updateCompatibilityPatches = async () => {
     if (relayMode === "local" || process.env.ORIGINROUTER_COMPATIBILITY_UPDATES === "off") return;
     try {
@@ -1230,6 +1261,10 @@ export async function startDaemon(args) {
     return;
   }
 
+  // The supersede dampening — see supersedeBackoff.js for why the series
+  // never resets.
+  const supersedeBackoff = createSupersedeBackoff();
+
   for (;;) {
     try {
       const liveAccountScope = readCodingAuth(stateDir)?.accountScope || null;
@@ -1333,13 +1368,6 @@ export async function startDaemon(args) {
               );
               return;
             }
-            if (routed.type === "agent.control.subscribe") {
-              if (routed.keepalive === true) return;
-              routed = {
-                ...routed,
-                type: "agent.interactions.snapshot.request",
-              };
-            }
             await dispatchRoutedRelayEvent(routed);
           })().catch((error) => {
             console.error(`[device-relay] ${error.code || error.message}`);
@@ -1384,7 +1412,17 @@ export async function startDaemon(args) {
                 console.error(`[collaboration-budget] ${error.message}`);
               });
           },
-          onClose: () => {
+          onClose: (code, reason) => {
+            if (relayConnected && !shuttingDown) {
+              const detail = reason === "device_session_superseded" ? ` ${reason}` : "";
+              console.error(`[daemon] Relay WebSocket closed: ${code}${detail}`);
+            }
+            if (reason === "device_connection_superseded") {
+              supersedeBackoff.record();
+              console.error(
+                `[daemon] another client claimed this device's relay socket; next reconnect in ~${Math.round(supersedeBackoff.waitMs() / 1000)}s`,
+              );
+            }
             relayConnected = false;
             deviceE2eeRelay.clearSessions();
           },
@@ -1411,6 +1449,10 @@ export async function startDaemon(args) {
         version: VERSION,
         status: "reconnecting",
       });
+      const supersededWait = supersedeBackoff.waitMs();
+      if (supersededWait > 0) {
+        await new Promise((resolve) => setTimeout(resolve, supersededWait));
+      }
     } catch (error) {
       relayConnected = false;
       console.error(`[daemon] ${error.message}`);
@@ -1456,7 +1498,7 @@ export async function startDaemon(args) {
         status: "reconnecting",
         error: error.message,
       });
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1500, supersedeBackoff.waitMs())));
     }
   }
 }

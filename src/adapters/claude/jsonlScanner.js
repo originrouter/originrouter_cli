@@ -2,7 +2,7 @@ import { completeJsonlChunk } from "../../utils/jsonl.js";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { claudeConversationMessagesFromRaw } from "../../runtime/claudeTranscriptMessages.js";
+import { claudeCompactionFromRecord, claudeConversationMessagesFromRaw } from "../../runtime/claudeTranscriptMessages.js";
 
 // Kept for backwards compatibility with tests / callers that still import
 // `getClaudeProjectPath`. No longer used by ClaudeJsonlScanner itself.
@@ -21,7 +21,7 @@ export function isInterruptMarker(text) {
   );
 }
 
-export function mapClaudeJsonLine(line) {
+export function mapClaudeJsonLine(line, options) {
   let raw;
   try {
     raw = JSON.parse(line);
@@ -29,13 +29,25 @@ export function mapClaudeJsonLine(line) {
     return [];
   }
 
+  return mapClaudeRaw(raw, options);
+}
+
+function mapClaudeRaw(raw, options) {
   const events = [];
   if (raw.sessionId || raw.session_id) {
     events.push({ type: "agent.session_id", sessionId: raw.sessionId || raw.session_id });
   }
+  const compact = claudeCompactionFromRecord(raw);
+  if (compact) events.push(compact);
+  if (raw.type === "system" && raw.subtype === "local_command_output") {
+    for (const message of claudeConversationMessagesFromRaw(raw, options)) {
+      events.push({ type: "agent.text", text: message.text, commandOutput: true,
+        eventId: message.messageId, createdAt: message.createdAt });
+    }
+  }
 
   if (raw.type === "assistant") {
-    for (const message of claudeConversationMessagesFromRaw(raw)) {
+    for (const message of claudeConversationMessagesFromRaw(raw, options)) {
       events.push({
         type: "agent.text",
         text: message.text,
@@ -61,12 +73,14 @@ export function mapClaudeJsonLine(line) {
 
   if (raw.type === "user") {
     const content = raw.message?.content;
-    for (const message of claudeConversationMessagesFromRaw(raw)) {
+    for (const message of claudeConversationMessagesFromRaw(raw, options)) {
       events.push({
-        type: "user.text",
+        type: message.commandOutput ? "agent.text" : "user.text",
         text: message.text,
         eventId: message.messageId,
         createdAt: message.createdAt,
+        ...(message.commandName ? { commandName: message.commandName } : {}),
+        ...(message.commandOutput ? { commandOutput: true } : {}),
       });
       // An interrupted turn is a **turn that ended**, and the file records
       // that as a user message carrying the marker. Read as a message it is
@@ -80,7 +94,7 @@ export function mapClaudeJsonLine(line) {
       // still published as a message, so the conversation keeps the record of
       // what happened (the App drops that line from the flow — it is a
       // control signal, not something anyone said).
-      if (isInterruptMarker(message.text)) {
+      if (!message.commandOutput && isInterruptMarker(message.text)) {
         events.push({
           type: "agent.task.aborted",
           eventId: `claude_${String(raw.uuid || message.messageId).slice(0, 80)}_aborted`,
@@ -112,7 +126,7 @@ export function mapClaudeJsonLine(line) {
 // events, with timestamp filtering. Lines older than `startedAtMs` are
 // dropped entirely — this prevents `resume` and pre-existing transcripts
 // from replaying old tool calls as if they happened now.
-export function mapClaudeJsonLineSince(line, startedAtMs) {
+export function mapClaudeJsonLineSince(line, startedAtMs, options) {
   let raw;
   try {
     raw = JSON.parse(line);
@@ -123,11 +137,12 @@ export function mapClaudeJsonLineSince(line, startedAtMs) {
   if (startedAtMs != null && typeof raw.timestamp === "string") {
     const ts = Date.parse(raw.timestamp);
     if (Number.isFinite(ts) && ts < startedAtMs) {
+      if (raw.type === "user" && options?.commands) claudeConversationMessagesFromRaw(raw, options);
       return [];
     }
   }
 
-  return mapClaudeJsonLine(line);
+  return mapClaudeRaw(raw, options);
 }
 
 // Single-file scanner tied to the transcript_path that the SessionStart hook
@@ -141,6 +156,8 @@ export class ClaudeJsonlScanner {
     this.startedAt = typeof startedAt === "number" ? startedAt : null;
     this.fileOffset = 0;
     this.emittedSessionIds = new Set();
+    this.commands = new Map();
+    this.lineIndex = 0;
   }
 
   setTranscriptPath(transcriptPath, startedAt) {
@@ -150,6 +167,8 @@ export class ClaudeJsonlScanner {
     // The timestamp filter then drops anything from before wrapper start.
     this.fileOffset = 0;
     this.emittedSessionIds.clear();
+    this.commands.clear();
+    this.lineIndex = 0;
   }
 
   scan() {
@@ -162,9 +181,14 @@ export class ClaudeJsonlScanner {
     this.fileOffset += newContent.length;
 
     const events = [];
-    for (const line of newContent.split("\n")) {
+    const lines = newContent.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    for (const line of lines) {
+      this.lineIndex++;
       if (!line.trim()) continue;
-      for (const event of mapClaudeJsonLineSince(line, this.startedAt)) {
+      for (const event of mapClaudeJsonLineSince(line, this.startedAt, {
+        commands: this.commands, lineIndex: this.lineIndex,
+      })) {
         if (event.type === "agent.session_id") {
           if (this.emittedSessionIds.has(event.sessionId)) continue;
           this.emittedSessionIds.add(event.sessionId);

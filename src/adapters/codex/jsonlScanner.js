@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { displaySafeToolInput } from "../../runtime/displaySafeToolInput.js";
-import { mapCodexAssistantText } from "./eventMapper.js";
+import { mapCodexAssistantText, mapCodexNotification } from "./eventMapper.js";
 
 function sessionsRoot() {
   return process.env.CODEX_HOME
@@ -49,10 +49,27 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
       cwd: payload.cwd,
     }];
   }
+  if (raw.type === "compacted") {
+    return [{
+      ...base,
+      type: "agent.activity",
+      activity: "context_compacted",
+      phase: "completed",
+      rolloutFallback: true,
+      compactionFallback: true,
+      nativeTurnId: payload.turn_id,
+      eventId: eventId(raw, lineIndex, "rollout-compaction"),
+    }];
+  }
   if (raw.type === "event_msg") {
     // Current rollouts store visible messages as completed items. Reading generic
     // response_item messages would also publish injected environment instructions.
     const item = payload.type === "item_completed" ? payload.item : null;
+    if (item?.id && ["ContextCompaction", "EnteredReviewMode", "ExitedReviewMode"].includes(item.type)) {
+      const type = item.type[0].toLowerCase() + item.type.slice(1);
+      return mapCodexNotification("item/completed", { item: { ...item, type }, turnId: payload.turn_id })
+        .map(event => ({ ...event, createdAt }));
+    }
     const itemText = () => (Array.isArray(item?.content) ? item.content : [])
       .filter(part => part?.type === "text" || part?.type === "Text").map(part => part.text).join("\n");
     if (payload.type === "user_message" || item?.type === "UserMessage") {
@@ -102,6 +119,9 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
         ...base,
         type: "agent.activity",
         activity: "context_compacted",
+        phase: "completed",
+        compactionFallback: true,
+        nativeTurnId: payload.turn_id,
         summary: "Codex compacted the conversation context",
         metadata: {},
         eventId: eventId(raw, lineIndex, "context-compacted"),
@@ -327,6 +347,54 @@ function compactCodexHistoryEvent(event) {
 
 let cachedCodexTranscript = null;
 
+// A rollout can store both the context replacement and a completed native
+// item. Prefer the item identity so the live app-server copy dedupes with it.
+function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd = false) {
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    for (let event of mapCodexJsonLine(line, state.lineIndex++).filter(accept)) {
+      if (event.activity === "context_compacted") {
+        const turnId = event.nativeTurnId || state.turnId;
+        if (turnId && state.turnId && turnId !== state.turnId) {
+          if (state.pendingCompaction) yield state.pendingCompaction;
+          state.pendingCompaction = null;
+          state.emittedCompaction = null;
+          state.compactionItemSeen = false;
+        }
+        state.turnId = turnId;
+        if (event.compactionFallback) {
+          if (turnId) {
+            const operationId = `codex_compact_turn_${turnId}`;
+            event = { ...event, nativeTurnId: turnId, operationId, eventId: operationId };
+          }
+        }
+        if (event.rolloutFallback) {
+          if (!state.compactionItemSeen && !state.emittedCompaction) state.pendingCompaction ||= event;
+          continue;
+        }
+        if (event.compactionFallback && (state.compactionItemSeen || state.emittedCompaction)) continue;
+        if (!event.compactionFallback && state.emittedCompaction) {
+          event = { ...event, replacesOperationId: state.emittedCompaction.operationId || state.emittedCompaction.eventId };
+        }
+        state.pendingCompaction = null;
+        state.compactionItemSeen = !event.compactionFallback;
+        if (event.compactionFallback) state.emittedCompaction = event;
+      } else if (event.type === "user.text" || event.type === "agent.task.started") {
+        if (state.pendingCompaction) yield state.pendingCompaction;
+        state.pendingCompaction = null;
+        state.emittedCompaction = null;
+        state.compactionItemSeen = false;
+        if (event.type === "agent.task.started") state.turnId = event.id;
+      } else if (flushAtTurnEnd && event.type.startsWith("agent.task.") && state.pendingCompaction) {
+        yield state.pendingCompaction;
+        state.emittedCompaction = state.pendingCompaction;
+        state.pendingCompaction = null;
+      }
+      yield event;
+    }
+  }
+}
+
 function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
   if (cachedCodexTranscript
       && cachedCodexTranscript.transcriptPath === transcriptPath
@@ -336,35 +404,38 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
   }
   const lines = readFileSync(transcriptPath, "utf8").split("\n");
   const all = [];
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    for (const event of mapCodexJsonLine(lines[lineIndex], lineIndex)) {
-      if ((event.type === "user.text" || event.type === "agent.text") && String(event.text || "").trim()) {
-        all.push({
-          messageId: event.eventId,
-          role: event.type === "user.text" ? "user" : "assistant",
-          text: sliceWellFormed(String(event.text).trim(), MAX_HISTORY_TEXT_CHARS),
-          createdAt: event.createdAt,
-          sequence: all.length,
-        });
-        continue;
-      }
-      if ([
-        "agent.thinking",
-        "agent.tool_call.start",
-        "agent.tool_call.end",
-        "agent.task.started",
-        "agent.task.complete",
-        "agent.task.aborted",
-        "agent.activity",
-      ].includes(event.type)) {
-        all.push({
-          messageId: event.eventId,
-          role: "event",
-          event: compactCodexHistoryEvent(event),
-          createdAt: event.createdAt,
-          sequence: all.length,
-        });
-      }
+  const state = { lineIndex: 0 };
+  const events = [...codexRolloutEvents(lines, state)];
+  if (state.pendingCompaction) events.push(state.pendingCompaction);
+  for (const event of events) {
+    if ((event.type === "user.text" || event.type === "agent.text") && String(event.text || "").trim()) {
+      all.push({
+        messageId: event.eventId,
+        role: event.type === "user.text" ? "user" : "assistant",
+        text: sliceWellFormed(String(event.text).trim(), MAX_HISTORY_TEXT_CHARS),
+        createdAt: event.createdAt,
+        sequence: all.length,
+      });
+      continue;
+    }
+    if ([
+      "agent.thinking",
+      "agent.tool_call.start",
+      "agent.tool_call.end",
+      "agent.task.started",
+      "agent.task.complete",
+      "agent.task.aborted",
+      "agent.activity",
+      "review.started",
+      "review.completed",
+    ].includes(event.type)) {
+      all.push({
+        messageId: event.eventId,
+        role: "event",
+        event: compactCodexHistoryEvent(event),
+        createdAt: event.createdAt,
+        sequence: all.length,
+      });
     }
   }
   cachedCodexTranscript = { transcriptPath, size, mtimeMs, items: all };
@@ -402,12 +473,13 @@ export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } 
 }
 
 export class CodexJsonlScanner {
-  constructor({ cwd, startedAt }) {
+  constructor({ cwd, startedAt, now = () => Date.now() }) {
     this.cwd = cwd;
     this.startedAt = startedAt;
     this.transcriptPath = null;
     this.fileOffset = 0;
-    this.lineIndex = 0;
+    this.rollout = { lineIndex: 0 };
+    this.now = now;
   }
 
   scan() {
@@ -416,20 +488,21 @@ export class CodexJsonlScanner {
     }
     if (!this.transcriptPath || !existsSync(this.transcriptPath)) return [];
     const text = readFileSync(this.transcriptPath, "utf8");
-    if (text.length <= this.fileOffset) return [];
-    const chunk = completeJsonlChunk(text, this.fileOffset);
+    const chunk = text.length > this.fileOffset ? completeJsonlChunk(text, this.fileOffset) : "";
     this.fileOffset += chunk.length;
-    const events = [];
-    for (const line of chunk.split("\n")) {
-      if (!line.trim()) continue;
-      const mapped = mapCodexJsonLine(line, this.lineIndex).filter((event) => {
+    const previousFallback = this.rollout.pendingCompaction;
+    const events = [...codexRolloutEvents(chunk.split("\n"), this.rollout, (event) => {
         // Metadata identifies the live thread even when a resumed transcript is old.
         if (event.type === "agent.session.start") return true;
         const timestamp = Date.parse(event.createdAt || "");
         return !Number.isFinite(timestamp) || timestamp >= this.startedAt - 1000;
-      });
-      events.push(...mapped);
-      this.lineIndex += 1;
+    }, true)];
+    const pending = this.rollout.pendingCompaction;
+    if (pending && pending !== previousFallback) this.fallbackReadyAt = this.now() + 1000;
+    if (pending && this.now() >= this.fallbackReadyAt) {
+      this.rollout.pendingCompaction = null;
+      this.rollout.emittedCompaction = pending;
+      events.push(pending);
     }
     return events.filter((event) => event.text == null || event.text.length > 0);
   }

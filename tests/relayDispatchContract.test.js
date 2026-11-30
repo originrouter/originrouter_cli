@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { WebSocketServer } from "ws";
 
 import { CollaborationStore } from "../src/collaboration/collaborationStore.js";
 import { PlanImplementVerifyCoordinator } from "../src/collaboration/planImplementVerifyCoordinator.js";
@@ -10,6 +12,11 @@ import { CollaborationRuntime } from "../src/collaboration/collaborationRuntime.
 import { isForeignRelayFrame } from "../src/collaboration/collaborationRuntimeUtils.js";
 import { SessionManager } from "../src/daemon/sessionManager.js";
 import { createRelayDispatch } from "../src/daemon/relayDispatch.js";
+import { DeviceE2eeSession } from "../src/crypto/deviceE2eeEnvelope.js";
+import { ensureDeviceE2eeIdentity } from "../src/crypto/deviceE2eeIdentity.js";
+import { RelayClient } from "../src/relay/relayClient.js";
+import { deviceE2eeDirectoryHead, storeDeviceE2eeDirectoryCache } from "../src/security/deviceE2eeDirectoryCache.js";
+import { DeviceE2eeRelayTransport } from "../src/security/deviceE2eeRelayTransport.js";
 
 const DEVICE_ID = "device-a";
 // A real directory outside any protected folder: the workspace preflight
@@ -30,7 +37,7 @@ const workspace = mkdtempSync(join(tmpdir(), "originrouter-relay-workspace-"));
  * nothing. A test that calls `runtime.handleRelayEvent` directly cannot see
  * any of that, so these tests drive the chain.
  */
-function fixture({ control = null } = {}) {
+function fixture({ control = null, relay = null, directory = null } = {}) {
   const sent = [];
   const trusted = new Map();
   const catalog = {
@@ -43,13 +50,13 @@ function fixture({ control = null } = {}) {
     },
     getRegisteredWorkspaceWithoutFilesystem: () => null,
   };
-  const relayClient = {
+  const relayClient = relay || {
     send: async (type, payload) => {
       sent.push({ type, payload });
       return { accepted: true };
     },
   };
-  const stateDir = mkdtempSync(join(tmpdir(), "originrouter-relay-dispatch-"));
+  const stateDir = directory || mkdtempSync(join(tmpdir(), "originrouter-relay-dispatch-"));
   const store = new CollaborationStore({ stateDir });
   const runtime = new CollaborationRuntime({
     store,
@@ -107,6 +114,79 @@ test("a browse request in the App's shape is answered", async () => {
   assert.ok(page, "the App's browse request must be answered by exactly one owner");
   assert.equal(page.payload.requestId, "browse-1");
   assert.equal(page.payload.error, undefined);
+});
+
+test("an authenticated workspace browse survives the relay socket closing before its reply", { timeout: 10_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "originrouter-workspace-reconnect-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "workspace");
+  mkdirSync(join(path, "project"), { recursive: true });
+  const app = ensureDeviceE2eeIdentity(join(root, "app"), { deviceId: "app-device" });
+  const cli = ensureDeviceE2eeIdentity(join(root, "cli"), { deviceId: DEVICE_ID });
+  const stateDir = join(root, "daemon");
+  const credential = { sessionId: "fixture-session", accessTokens: { control: { token: "fixture-only" } } };
+  const directory = storeDeviceE2eeDirectoryCache(stateDir, {
+    policy: { epoch: 1, new_device_approval_required: false },
+    identities: [app, cli].map(({ public_identity }) => ({ ...public_identity, trust_status: "trusted" })),
+  }, { namespace: credential.sessionId });
+  const server = new WebSocketServer({ port: 0 });
+  t.after(() => {
+    for (const socket of server.clients) socket.terminate();
+    server.close();
+  });
+  await once(server, "listening");
+  const relay = new RelayClient({ relayUrl: `http://127.0.0.1:${server.address().port}`, deviceId: DEVICE_ID });
+  t.after(() => relay.disconnect());
+  const transport = new DeviceE2eeRelayTransport({
+    relayClient: relay, localIdentity: cli, stateDir, credentialProvider: async () => credential,
+  });
+  const { dispatch } = fixture({ relay: transport, directory: stateDir });
+  const appSession = DeviceE2eeSession.initiate({ local: app, peer: cli.public_identity });
+  const requestId = "workspace-browse-during-restart";
+  const request = appSession.seal("agent.workspace.browse", { requestId, path }, {
+    routing: { request_id: requestId, directory_head: deviceE2eeDirectoryHead(directory) },
+  });
+
+  const received = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const firstConnection = once(server, "connection");
+  const firstLoop = relay.connectEvents((frame) => {
+    transport.handleInbound(frame).then(received.resolve, received.reject);
+  }, {
+    onClose: (code) => {
+      transport.clearSessions();
+      closed.resolve(code);
+    },
+  });
+  const [firstSocket] = await firstConnection;
+  firstSocket.send(JSON.stringify(request));
+  const routed = await received.promise;
+  assert.equal(transport.routes.get(requestId), appSession.sessionId);
+
+  firstSocket.close(1012, "service restart");
+  assert.equal(await closed.promise, 1012);
+  assert.equal(transport.routes.has(requestId), false);
+  await dispatch(routed);
+  await firstLoop;
+
+  const response = Promise.withResolvers();
+  server.once("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data));
+    if (frame.type !== "agent.workspace.page") return;
+    socket.send(JSON.stringify({ type: "ack", accepted: true,
+      session_id: frame.session_id, direction: frame.direction, sequence: frame.sequence }));
+    response.resolve(frame);
+  }));
+  const secondLoop = relay.connectEvents(() => {});
+  const frame = await response.promise;
+  assert.equal(frame.target_device_id, app.public_identity.device_id);
+  assert.notEqual(frame.session_id, appSession.sessionId);
+  const { firstPayload } = DeviceE2eeSession.accept({ local: app, peer: cli.public_identity, firstEnvelope: frame });
+  assert.equal(firstPayload.payload.requestId, requestId);
+  assert.deepEqual(firstPayload.payload.entries.map((entry) => entry.name), ["project"]);
+  await settle({ until: () => relay._e2eeAcks.size === 0 });
+  relay.disconnect();
+  await secondLoop;
 });
 
 test("a browse request naming another device is still answered, and logged", async () => {
@@ -218,6 +298,13 @@ test("a history request for an unregistered session is answered through the chai
   assert.equal(routerSent[0].type, "agent.history.delivery");
   assert.equal(routerSent[0].payload.code, "session_not_registered");
   assert.equal(routerSent[0].payload.requestId, "h1");
+
+  await dispatch({ type: "agent.command", sessionId: "claude-new", requestId: "compact-1",
+    command: { kind: "slash", name: "compact" } });
+  await settle({ until: () => routerSent.length === 2 });
+  assert.equal(routerSent[1].type, "agent.control.delivery");
+  assert.equal(routerSent[1].payload.requestId, "compact-1");
+  assert.equal(routerSent[1].payload.code, "session_not_registered");
 });
 
 test("a runtime-task request is answered through the chain", async () => {
@@ -319,6 +406,10 @@ test("agent.workspace.list returns registered workspaces with unattended readine
   assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has("agent.launch.result"), true);
 
   const { dispatch, sent, sessionManager, runtime } = fixture();
+  const capabilities = { runtimes: ["codex"], permissionProfiles: ["manual"] };
+  sessionManager.managedAgentSupervisor = {
+    launchCapabilities: async () => capabilities,
+  };
   sessionManager.agentCatalog.listWorkspaces = () => [
     {
       workspace_id: "ws-1",
@@ -341,6 +432,7 @@ test("agent.workspace.list returns registered workspaces with unattended readine
   assert.equal(reply.payload.workspaces.length, 1);
   assert.equal(reply.payload.workspaces[0].workspace_id, "ws-1");
   assert.equal(reply.payload.workspaces[0].unattended_execution.remote_eligible, true);
+  assert.deepEqual(reply.payload.launchCapabilities, capabilities);
   runtime.close();
 });
 

@@ -1,4 +1,5 @@
 import { getAllRoutes } from "../config/routes.js";
+import { managedLaunchProviderAgents } from "../config/managedAgentProvider.js";
 import { normalizeProviderForRead } from "../config/providers.js";
 import { routeModelControl } from "../proxy/sessionModels.js";
 import { buildAgentRelayPlan } from "../relay/agentRelayPolicy.js";
@@ -175,6 +176,7 @@ export function localControlProviderSnapshot(config) {
       models: normalized.models || [],
       target: normalized.target || "",
       deviceId: normalized.deviceId || "",
+      launchAgents: managedLaunchProviderAgents(normalized),
     };
   });
 }

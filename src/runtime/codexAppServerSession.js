@@ -1,3 +1,4 @@
+import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
 import { NativeModelControl } from './nativeModelControl.js';
 import { CodexTurnState } from '../adapters/codex/turnState.js';
 import { RuntimeOutputSampler, codexStreamDelta } from "./runtimeOutputSampler.js";
@@ -50,6 +51,7 @@ import {
   readLocalApiConfig,
 } from "../persistence/state.js";
 import { RemoteCodingProxyManager } from "../proxy/remoteCodingProxyManager.js";
+import { prepareManagedLaunchProvider } from "../config/managedAgentProvider.js";
 import {
   applyLaunchSessionModel,
   clearSessionModel,
@@ -68,12 +70,6 @@ import {
   snapshotRemoteCodingStatus,
   staticProxyStatusFn,
 } from "../proxy/snapshot.js";
-import {
-  buildAgentRelayPlan,
-  normalizeAgentRelayMode,
-  relayModeDescription,
-} from "../relay/agentRelayPolicy.js";
-import { RelayClient } from "../relay/relayClient.js";
 import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
@@ -136,6 +132,7 @@ import {
   COMMAND_KIND_SIDE_CLOSE,
   COMMAND_KIND_SIDE_MESSAGE,
   commandsForSession,
+  contextCompactionEvent,
   CODEX_SIDE_DEVELOPER_INSTRUCTIONS,
   normalizeCommandPayload,
 } from "../agent/slashCommands.js";
@@ -160,7 +157,7 @@ export async function runCodexAppServerSession(rawArgs) {
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOptions(rawArgs);
   checkNativeAgentResume(relayAccount.stateDir, "codex", options.resume);
-  if (options.nativeConfig && options.provider) throw new Error("--provider cannot be combined with --native-config");
+  if (options.nativeConfig && (options.provider || options.launchProvider)) throw new Error("--provider cannot be combined with --native-config");
   const collaborationWorker = isCollaborationSessionPayload({
     ...options, sessionId: options.session,
   });
@@ -175,11 +172,12 @@ export async function runCodexAppServerSession(rawArgs) {
     options.relay ||
     process.env.ORIGINROUTER_RELAY ||
     relayConfig.relayUrl;
+  // relayUrl still resolves here, but only for the remote-coding caller
+  // path below: it is the address the e2ee directory is read from. The
+  // session itself never opens a relay socket — one machine, one socket,
+  // the daemon's — because two live sockets under one device identity can
+  // never both stay in sync on the pairwise E2EE counters.
   const { relayUrl } = await resolveRelayEndpoint({ configuredRelayUrl });
-  const relayMode = normalizeAgentRelayMode(
-    options.relayMode || relayConfig.relayMode,
-    relayUrl,
-  );
   const device = ensureDevice(
     options.device || process.env.ORIGINROUTER_DEVICE || DEFAULT_DEVICE_ID,
   );
@@ -191,20 +189,17 @@ export async function runCodexAppServerSession(rawArgs) {
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
   const startedAt = Date.now();
-  let relayPlan = await buildAgentRelayPlan({
-    stateDir,
-    relayUrl,
-    fallbackDeviceId: device.deviceId,
-    mode: relayMode,
-  });
-  let relayClient = relayPlan.enabled ? new RelayClient(relayPlan) : null;
-  let effectiveDeviceId = relayPlan.deviceId || device.deviceId;
-  if (!relayPlan.enabled) {
-    process.stderr.write(
-      `[originrouter] ${relayModeDescription(relayPlan)}; local and LAN control remain available.\n`,
-    );
+  const effectiveDeviceId = device.deviceId;
+  const storedConfig = readConfig();
+  const proxySnapshot = readLocalProxySnapshot();
+  const launchProvider = options.launchProvider
+    ? prepareManagedLaunchProvider(storedConfig, "codex", options.launchProvider, options.model, proxySnapshot)
+    : null;
+  const config = launchProvider?.config ?? storedConfig;
+  if (launchProvider) {
+    options.provider = options.launchProvider;
+    options.model = launchProvider.model;
   }
-  const config = readConfig();
   const detail = resolveAgentDetailProfile({
     config,
     launchOverride: options.detailProfile,
@@ -232,8 +227,13 @@ export async function runCodexAppServerSession(rawArgs) {
     // Same contract as the Claude runtime: the credential names the session so
     // the compatibility gateway can apply this session's model override.
     sessionId,
-    proxyStatus: staticProxyStatusFn(readLocalProxySnapshot()),
+    proxyStatus: staticProxyStatusFn(proxySnapshot),
+    proxyAlias: launchProvider?.proxyAlias,
+    proxyRoutesHash: launchProvider?.proxyRoutesHash,
     remoteCodingStatus,
+  }).catch(async error => {
+    await remoteCodingProxyManager?.stop().catch(() => {});
+    throw error;
   });
   // Which levels a model supports. The catalogue is where that is said, and
   // it is asked for before the proxy starts, because the proxy is what tells
@@ -270,9 +270,15 @@ export async function runCodexAppServerSession(rawArgs) {
       agent: "codex",
       model: options.model,
       provider: options.provider,
+      launchProvider: options.launchProvider,
       allowedProviders: directProvidersForTransport(providerResult),
     });
     if (!launchModel.applied) {
+      if (launchProvider) {
+        await remoteCodingProxyManager?.stop().catch(() => {});
+        await originrouterCodingProxy?.stop().catch(() => {});
+        throw new Error(`Unable to apply launch model: ${launchModel.reason}`);
+      }
       process.stderr.write(
         `[originrouter] --model ${options.model} ignored (${launchModel.reason}); `
         + "this session uses the device route.\n",
@@ -348,6 +354,7 @@ export async function runCodexAppServerSession(rawArgs) {
   let transcriptPath = null;
   let currentTurnId = null;
   const nativeTurnState = new CodexTurnState();
+  let compactRequest = null;
   let currentMode = "default";
   const nativeControl = new NativeModelControl({
     enabled: options.nativeConfig, provider: 'codex', runtime: 'codex-app-server', current: () => model,
@@ -384,7 +391,15 @@ export async function runCodexAppServerSession(rawArgs) {
   // The reasoning effort this session runs on, as the App last named it.
   // Null means nobody has chosen one yet: the thread is on the model's own
   // default, and the device says so as soon as it can tell.
+  //
+  // A launch-time level is seeded into this variable, before the thread
+  // exists: every `turn/start` and every `updateThreadSettings` carries the
+  // session's effort through the collaboration mode, so pinning the
+  // variable at birth is pinning the first turn — there is no earlier
+  // moment to miss.
   let sessionEffort = null;
+  const requestedLaunchEffort = options.nativeConfig === true
+    ? null : normalizeAgentEffort(options.effort);
   // A level the reader picked before the thread was up. Applied when it is.
   let pendingEffortPayload = null;
   // The model whose levels this session is judged by.
@@ -412,10 +427,28 @@ export async function runCodexAppServerSession(rawArgs) {
   const sessionEffortLevels = () => {
     if (options.nativeConfig === true) return nativeControl.efforts();
     const modelId = sessionEffortModelId();
-    const declared = readerEffortLevels(config, modelId, providerResult.provider?.name);
+    const declared = readerEffortLevels(config, modelId,
+      sessionModel?.provider || providerResult.provider?.name);
     if (declared?.length) return declared;
     return effortLevelsForModel(modelId, effortCatalogue);
   };
+  // The level the launcher asked the run to open on, judged against the same
+  // cascade the App drew its rows from. A level the model does not take is
+  // dropped rather than pinned: the run matters more than the level, and the
+  // session reports what it is really on the moment it is up, so the App
+  // never displays a level the run does not hold. Seeding the variable here
+  // is what pins the first turn — `sessionModel` is already born, and the
+  // thread is not yet.
+  if (requestedLaunchEffort) {
+    if (sessionEffortLevels().includes(requestedLaunchEffort)) {
+      sessionEffort = requestedLaunchEffort;
+    } else {
+      process.stderr.write(
+        `[originrouter] --effort ${requestedLaunchEffort} ignored; `
+        + "this model does not take that level.\n",
+      );
+    }
+  }
   const invalidScopes = invalidAutonomyScopes(options.autonomyAllowedScopes);
   if (invalidScopes.length) {
     throw new Error(`Unknown unattended scope(s): ${invalidScopes.join(", ")}`);
@@ -510,15 +543,10 @@ export async function runCodexAppServerSession(rawArgs) {
   };
 
   const send = (type, extra = {}) => {
-    if (collaborationWorker || relayViaDaemon || !relayClient)
-      return Promise.resolve({ accepted: false, localOnly: true });
-    return relayClient
-      .send(type, {
-        sessionId,
-        localStarted: true,
-        ...extra,
-      })
-      .catch(() => {});
+    // Kept as a stable call site for events that used to go out on this
+    // session's own relay socket. Everything the App needs now travels
+    // through the local bridge's forwarder, so this sends nothing.
+    return Promise.resolve({ accepted: false, localOnly: true });
   };
   const report = (type, extra = {}) => runtimeReporter.report(type, extra);
   const refreshTranscriptPath = async () => {
@@ -751,8 +779,13 @@ export async function runCodexAppServerSession(rawArgs) {
       provider: "codex",
       runtime: "codex-app-server",
       sessionId,
-      model: sessionModel?.model || null,
-      modelProvider: sessionModel?.provider || null,
+      model: sessionModel?.model ||
+        providerResult.routes?.main?.model ||
+        providerResult.provider?.model ||
+        (modelControlForTransport(providerResult.source) !== "supported" ? model : null) ||
+        null,
+      modelProvider: sessionModel?.provider || providerResult.routes?.main?.provider ||
+        providerResult.provider?.name || null,
       source: sessionModel ? "session" : "device",
       // Three transports have a place to rewrite the request's model — route
       // mode's compatibility gateway, the cloud's per-session auth proxy, the
@@ -770,8 +803,9 @@ export async function runCodexAppServerSession(rawArgs) {
       if (result.accepted) await reconcileEffortWithModel();
       return result.accepted;
     }
-    const requested = String(payload?.model || "").trim();
-    const requestedProvider = String(payload?.provider || "").trim();
+    const resetProvider = launchProvider && !String(payload?.model || "").trim();
+    const requested = resetProvider ? launchProvider.model : String(payload?.model || "").trim();
+    const requestedProvider = resetProvider ? options.launchProvider : String(payload?.provider || "").trim();
     try {
       if (!requested) {
         // Clearing resets the session to the device's current default: the
@@ -813,10 +847,10 @@ export async function runCodexAppServerSession(rawArgs) {
           model: requested,
           allowedProviders: directProvidersForTransport(providerResult),
         });
-      if (!target.ok) {
+      if (!target.ok || (launchProvider && providerResult.source !== "routes" && target.provider !== options.launchProvider)) {
         await reportSessionModel(payload?.requestId || null, {
           accepted: false,
-          reason: target.reason,
+          reason: target.reason || "provider_unsupported_for_session",
         });
         return false;
       }
@@ -974,6 +1008,8 @@ export async function runCodexAppServerSession(rawArgs) {
       handleSideEvent(rawEvent);
       return;
     }
+    const eventThread = rawEvent.thread_id || rawEvent.params?.threadId;
+    if (threadId && eventThread && eventThread !== threadId && rawEvent.type !== "token_count") return;
     // Codex names the thread itself, a turn or two in, and announces it.
     // This is the conversation's real title, and it is the one the App shows.
     if (rawEvent.type === "codex.notification" && rawEvent.method === "thread/name/updated") {
@@ -1004,8 +1040,28 @@ export async function runCodexAppServerSession(rawArgs) {
       enqueueOutputSample(endingTurn, outputSampler.flush(endingTurn));
       outputSampler.reset();
       currentTurnId = null;
+      if (compactRequest?.nativeTurnId && compactRequest.nativeTurnId === rawEvent.turn_id &&
+          (rawEvent.type === "turn_aborted" || rawEvent.error || rawEvent.status === "failed")) {
+        const phase = rawEvent.type === "turn_aborted" ? "aborted" : "failed";
+        void agentEventQueue.enqueue(contextCompactionEvent("codex", phase, {
+          commandName: "compact", commandRequestId: compactRequest.id,
+          operationId: compactRequest.operationId,
+          detail: typeof rawEvent.error?.message === "string" ? rawEvent.error.message.slice(0, 512) : undefined,
+        }));
+        compactRequest = null;
+      }
     }
-    for (const event of mapCodexAppServerEvent(rawEvent)) {
+    for (let event of mapCodexAppServerEvent(rawEvent)) {
+      if (compactRequest && event.operationId && ['context_compacting', 'context_compacted'].includes(event.activity)) {
+        if (Date.now() - compactRequest.at < 300_000 &&
+            (!compactRequest.operationId || compactRequest.operationId === event.operationId ||
+              (event.compactionFallback && event.nativeTurnId && event.nativeTurnId === compactRequest.nativeTurnId))) {
+          compactRequest.operationId = event.operationId;
+          compactRequest.nativeTurnId = event.nativeTurnId;
+          event = { ...event, commandName: "compact", commandRequestId: compactRequest.id };
+          if (event.phase === "completed") compactRequest = null;
+        }
+      }
       void agentEventQueue.enqueue(applyConfiguredPricing(event, {
         // A session override moves the session onto another provider, so the
         // price table has to follow it — otherwise the session is billed at
@@ -1196,18 +1252,27 @@ export async function runCodexAppServerSession(rawArgs) {
         }
       }
       case "compact": {
-        if (currentTurnId) {
+        if (currentTurnId || (compactRequest && Date.now() - compactRequest.at < 300_000)) {
           await agentEventQueue.enqueue(commandResult(command, {
             accepted: false, reason: "turn_in_progress",
           }));
           return false;
         }
-        await client.compactThread(threadId);
+        compactRequest = { id: command.requestId, at: Date.now() };
+        try {
+          await client.compactThread(threadId);
+        } catch (error) {
+          compactRequest = null;
+          await agentEventQueue.enqueue(commandResult(command, {
+            accepted: false, reason: error?.message || "compact_failed",
+          }));
+          return false;
+        }
         await agentEventQueue.enqueue(commandResult(command, { accepted: true }));
         return true;
       }
       case "init": {
-        const accepted = await sendMessage(CODEX_INIT_PROMPT, null, "command");
+        const accepted = await sendMessage(CODEX_INIT_PROMPT, command.requestId, "command", command);
         await agentEventQueue.enqueue(commandResult(command, { accepted }));
         return accepted;
       }
@@ -1215,6 +1280,11 @@ export async function runCodexAppServerSession(rawArgs) {
         const target = command.args
           ? { type: "custom", instructions: command.args }
           : { type: "uncommittedChanges" };
+        await sendAgentEvent({
+          type: "user.text", provider: "codex",
+          text: `/review${command.args ? ` ${command.args}` : ""}`,
+          commandName: "review", commandRequestId: command.requestId,
+        });
         const result = await client.request("review/start", {
           threadId,
           target,
@@ -1359,7 +1429,7 @@ export async function runCodexAppServerSession(rawArgs) {
     }
   };
 
-  const sendMessage = async (message, messageId = null, origin = null) => {
+  const sendMessage = async (message, messageId = null, origin = null, command = null) => {
     const text = String(message || "").trim();
     if (!text || !threadId) return false;
     if (!currentTurnId) {
@@ -1374,6 +1444,11 @@ export async function runCodexAppServerSession(rawArgs) {
       provider: "codex",
       text,
       ...(origin === "supervisor" ? { origin: "supervisor" } : {}),
+      ...(command ? {
+        commandName: command.name,
+        commandLine: `/${command.name}`,
+        commandRequestId: command.requestId,
+      } : {}),
       eventId: messageId ? `local-message-${messageId}` : undefined,
     });
     if (currentTurnId) {
@@ -1625,37 +1700,6 @@ export async function runCodexAppServerSession(rawArgs) {
     return false;
   };
 
-  const eventLoop = async () => {
-    while (!stopped) {
-      if (relayViaDaemon) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        continue;
-      }
-      if (!relayClient) {
-        relayPlan = await buildAgentRelayPlan({
-          stateDir,
-          relayUrl,
-          fallbackDeviceId: device.deviceId,
-          mode: relayMode,
-        });
-        if (!relayPlan.enabled) {
-          await new Promise((resolve) => setTimeout(resolve, 3000));
-          continue;
-        }
-        relayClient = new RelayClient(relayPlan);
-        effectiveDeviceId = relayPlan.deviceId || effectiveDeviceId;
-      }
-      try {
-        await relayClient.connectEvents((payload) => {
-          if (!relayViaDaemon) void handleRemoteEvent(payload);
-        });
-      } catch {
-        if (stopped) break;
-        relayClient = null;
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-      }
-    }
-  };
 
   try {
     await client.connect({
@@ -1717,15 +1761,11 @@ export async function runCodexAppServerSession(rawArgs) {
       sessionId,
       onConnectionChange: (connected) => {
         relayViaDaemon = connected;
-        // The daemon relays for this session now; the wrapper's own socket
-        // would only keep the device "online" while ignoring every frame.
-        // The event loop opens a fresh one if the daemon goes away.
-        if (connected && relayClient) {
-          relayClient.disconnect();
-          relayClient = null;
-        }
       },
       onCommand: async (payload) => {
+        if (["agent.subagent.input", "agent.subagent.inspect"].includes(payload?.type)) {
+          return handleCodexSubagentInput(client.request.bind(client), () => threadId, payload, localAgentBridge);
+        }
         try {
           const applied = await handleRemoteEvent(payload);
           if (payload?.type === "agent.supervisor.interrupt") {
@@ -1752,6 +1792,12 @@ export async function runCodexAppServerSession(rawArgs) {
           }
           const reason = String(error?.code || error?.message || "agent_command_failed")
             .slice(0, 512);
+          if (payload?.type === AGENT_COMMAND_TYPE) {
+            await agentEventQueue.enqueue(commandResult(normalizeCommandPayload(payload), {
+              accepted: false, reason,
+            }));
+            return false;
+          }
           await localAgentBridge?.sendEvent({
             type: "agent.task.failed",
             commandType: String(payload?.type || "unknown").slice(0, 64),
@@ -1787,6 +1833,7 @@ export async function runCodexAppServerSession(rawArgs) {
       startedAt: new Date().toISOString(),
       nativeSessionId: threadId,
       runtime: "codex-app-server",
+      supportsSubagentInput: true,
       supportsRuntimeRecovery: true,
       supportsDeviceTools: true,
       provider: providerResult.provider?.name,
@@ -1823,7 +1870,6 @@ export async function runCodexAppServerSession(rawArgs) {
       startedAt: new Date().toISOString(),
       status: "running",
     });
-    await sendAgentEvent({ type: "agent.ready", provider: "codex" });
     // The session's command list is its own, built when the session came up.
     // Late joiners get the same list again in the interactions snapshot.
     await sendAgentEvent(buildCommandsEvent({
@@ -1839,18 +1885,20 @@ export async function runCodexAppServerSession(rawArgs) {
     // to hear that — including whether this transport can change it — before
     // it can offer a choice.
     await nativeControl.refresh();
-    await reportSessionModel();
+    await reportSessionModel(null, launchModel?.applied === false
+      ? { accepted: false, reason: launchModel.reason } : {});
     // And the effort it runs on. A session nobody has put on a level yet is
     // on the model's own default, and saying so is what lets the App offer
     // the choice at all.
-    await reportSessionEffort();
+    await reportSessionEffort(null, requestedLaunchEffort && sessionEffort !== requestedLaunchEffort
+      ? { accepted: false, reason: "effort_level_unsupported" } : {});
     if (pendingEffortPayload) {
       const payload = pendingEffortPayload;
       pendingEffortPayload = null;
       await applyEffort(payload);
     }
+    await sendAgentEvent({ type: "agent.ready", provider: "codex" });
     process.stderr.write("[originrouter] Managed Codex session ready.\n");
-    void eventLoop();
     if (options.initialMessage) {
       await sendMessage(options.initialMessage, `launch:${sessionId}`);
     }
@@ -1884,6 +1932,5 @@ export async function runCodexAppServerSession(rawArgs) {
     await originrouterCodingProxy?.stop().catch(() => {});
     for (const [signal, handler] of signalHandlers)
       process.off(signal, handler);
-    if (relayClient) relayClient._aborted = true;
   }
 }

@@ -248,7 +248,9 @@ function extractOptions(args) {
     else if (arg === "--originrouter-workspace") take("workspaceId");
     else if (arg === "--originrouter-title") take("title");
     else if (arg === "--provider") take("provider");
+    else if (arg === "--originrouter-launch-provider") take("launchProvider");
     else if (arg === "--model" || arg === "-m") take("model");
+    else if (arg === "--effort") take("effort");
     else if (arg === "--prompt") take("initialMessage");
     else if (arg === "--resume") take("resume");
     else if (arg.startsWith("--resume=")) {

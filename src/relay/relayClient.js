@@ -1,4 +1,5 @@
 import WebSocket from "ws";
+import { setTimeout as delay } from "node:timers/promises";
 
 // OriginRouter unified server relay client.
 //
@@ -178,7 +179,17 @@ export class RelayClient {
     }, { authToken: () => this._resolveAuthToken(), proofProvider: this.proofProvider });
   }
 
-  async sendEnvelope(envelope) {
+  async waitForEventSocket(timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (!this._aborted && this._ws?.readyState !== WebSocket.OPEN) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await delay(Math.min(100, remaining));
+    }
+    return !this._aborted;
+  }
+
+  async sendEnvelope(envelope, { webSocketOnly = false } = {}) {
     if (!envelope || envelope.protocol !== "e2ee-v2") {
       throw new Error("invalid E2EE relay envelope");
     }
@@ -228,6 +239,7 @@ export class RelayClient {
         }
       });
     }
+    if (webSocketOnly) return { accepted: false, reason: "relay_disconnected" };
     return postJson(
       `${this.relayUrl}/relay/v1/messages`,
       {
@@ -290,7 +302,7 @@ export class RelayClient {
         headers.Authorization = `Bearer ${token}`;
       }
     }
-    await new Promise((resolve, reject) => {
+    const connectedSocket = await new Promise((resolve, reject) => {
       const ws = new WebSocket(url, { headers });
       let heartbeatTimer = null;
       let lastActivityAt = this.now();
@@ -334,7 +346,7 @@ export class RelayClient {
         }, this.heartbeatIntervalMs);
         heartbeatTimer.unref?.();
         try { onOpen?.(); } catch {}
-        resolve();
+        resolve(ws);
       });
       ws.once("error", reject);
       ws.on("pong", markActivity);
@@ -346,14 +358,13 @@ export class RelayClient {
           if (!this._handleE2eeAck(payload)) onEvent(payload);
         } catch {}
       });
-      ws.once("close", () => {
+      ws.once("close", (code, reason) => {
         stopHeartbeat();
         if (this._ws === ws) this._ws = null;
         this._failPendingE2eeAcks();
-        try { onClose?.(); } catch {}
+        try { onClose?.(code, reason.toString()); } catch {}
       });
     });
-    const connectedSocket = this._ws;
     while (!this._aborted && this._ws === connectedSocket) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }

@@ -190,6 +190,39 @@ test("local agent command polling never applies one command twice", async () => 
   }
 });
 
+test("a retried message replays its receipt across a daemon restart", async () => {
+  const originalFetch = globalThis.fetch;
+  let streamId = "before";
+  let executions = 0;
+  const receipts = [];
+  const messageId = "app-message";
+  const client = new LocalAgentBridgeClient({
+    stateDir: "/tmp/originrouter-message-retry-test", sessionId: "message-retry",
+    endpointProvider: () => ({ baseUrl: "http://127.0.0.1:7437", token: "test" }),
+    onCommand: async () => {
+      executions++;
+      await client.sendEvent({ type: "agent.message.result", messageId, accepted: true });
+    },
+  });
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith("/events")) receipts.push(JSON.parse(options.body).event);
+    const commands = url.includes("/commands?after=0") ? [
+      { type: "agent.message", messageId, commandSequence: 1 },
+    ] : [];
+    return new Response(JSON.stringify({ streamId, commands, cursor: 1 }), { status: 200 });
+  };
+  try {
+    await client.pollCommands();
+    streamId = "after";
+    await client.pollCommands();
+    assert.equal(executions, 1);
+    assert.deepEqual(receipts.map((event) => event.messageId), [messageId, messageId]);
+  } finally {
+    await client.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("conversation metadata survives a daemon outage for reconnect", async () => {
   const client = new LocalAgentBridgeClient({
     stateDir: "/tmp/originrouter-local-bridge-conversation-test",

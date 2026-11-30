@@ -87,14 +87,14 @@ export function buildCodexModelProviderConfigArgs(modelProvider) {
   ]);
 }
 
-export async function isCodexAppServerAvailable() {
-  const version = await runCapture("codex", ["--version"]);
+export async function isCodexAppServerAvailable(options) {
+  const version = await runCapture("codex", ["--version"], options);
   if (!version.ok) return false;
 
   const semver = parseCodexSemver(version.output);
   if (!meetsCodexAppServerGate(semver)) return false;
 
-  const help = await runCapture("codex", ["app-server", "--help"]);
+  const help = await runCapture("codex", ["app-server", "--help"], options);
   return help.ok || /app-server/i.test(help.output);
 }
 
@@ -738,7 +738,8 @@ export class CodexAppServerClient {
         return;
       }
       if (isLifecycleWrapper) this.markProtocol("legacy");
-      this.eventHandler?.(params.msg);
+      const thread = params.msg.thread_id || params.threadId || params.conversationId;
+      this.eventHandler?.(thread ? { ...params.msg, thread_id: thread } : params.msg);
       return;
     }
 

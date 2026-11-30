@@ -1542,6 +1542,10 @@ try {
     const catalogWorkspaces = await getJson("/agent/catalog/workspaces");
     assert.equal(catalogWorkspaces.status, 200);
     assert.equal(catalogWorkspaces.body.workspaces.length, 1);
+    assert.equal(
+      catalogWorkspaces.body.workspaces[0].unattended_execution.remote_eligible,
+      true,
+    );
 
     const sessions = await getJson("/agent/local/sessions");
     assert.equal(sessions.body.sessions.length, 1);
@@ -1661,10 +1665,25 @@ try {
     const stopCommand = await getJson("/agent/local/sessions/external-claude-1/commands?after=5");
     assert.equal(stopCommand.body.commands[0].type, "session.stop");
 
+    const compact = await postJson("/agent/local/sessions/external-claude-1/command", {
+      requestId: "compact-from-app",
+      command: { kind: "slash", name: "compact" },
+    });
+    assert.equal(compact.body.request_id, "compact-from-app");
+    const queuedCompact = await getJson("/agent/local/sessions/external-claude-1/commands?after=6");
+    assert.equal(queuedCompact.body.commands[0].requestId, "compact-from-app");
+    assert.equal(queuedCompact.body.commands[0].command.name, "compact");
+
     const transient = [];
     const stopListening = liveCtx.externalAgentRegistry.subscribe((entry) => {
       if (entry.type === "observation") transient.push(entry);
     });
+    const childrenRequest = { sessionId: "external-claude-1", operation: "read" };
+    assert.equal((await postJson("/agent/local/subagents", childrenRequest, { noAuth: true })).status, 401);
+    const children = await postJson("/agent/local/subagents", childrenRequest);
+    assert.equal(children.status, 200);
+    assert.ok(Array.isArray(children.body.agents));
+    assert.equal((await postJson("/agent/local/subagents", { ...childrenRequest, childId: "foreign" })).status, 400);
     const beforeObservation = liveCtx.externalAgentRegistry.eventsAfter(0).events.length;
     const observed = await postJson("/agent/local/sessions/external-claude-1/observation", {
       turnId: "turn-1", text: "private streamed sample", sequence: 42,

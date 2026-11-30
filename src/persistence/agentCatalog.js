@@ -234,6 +234,12 @@ export class AgentCatalog {
         VALUES (NEW.conversation_id, 'last_message_preview', OLD.last_message_preview, NEW.last_message_preview);
       END;
     `);
+    this.db.transaction(() => {
+      const columns = this.db.prepare("PRAGMA table_info(agent_conversation_deletions)").all();
+      if (!columns.some((column) => column.name === "next_cloud_attempt")) {
+        this.db.exec("ALTER TABLE agent_conversation_deletions ADD COLUMN next_cloud_attempt INTEGER NOT NULL DEFAULT 0");
+      }
+    }).immediate();
     const conversationColumns = new Set(
       this.db.prepare("PRAGMA table_info(agent_conversations)").all()
         .map((column) => column.name),

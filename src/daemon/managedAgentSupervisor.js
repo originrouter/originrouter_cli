@@ -2,8 +2,16 @@ import { permissionStateForResume, resolvePersistedPermissionConfiguration } fro
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureStateDir } from "../persistence/state.js";
+import { ensureStateDir, readConfig } from "../persistence/state.js";
+import { prepareManagedLaunchProvider } from "../config/managedAgentProvider.js";
+import { buildAgentProviderEnv } from "../config/claudeConfig.js";
+import { routeProviderForRead } from "../config/routes.js";
+import { readLocalProxySnapshot } from "../proxy/snapshot.js";
+import { getSessionModel } from "../proxy/sessionModels.js";
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
+import { isCodexAppServerAvailable } from "../adapters/codex/appServerClient.js";
+import { detectClaudeAgentSdkAvailability, detectCliAvailability } from "../utils/detect.js";
+import { normalizeAgentEffort } from "../runtime/agentEffort.js";
 import { agyManagedCommand } from '../adapters/agy/nativeLaunch.js';
 import {
   deployApprovalPolicyBundle,
@@ -55,17 +63,56 @@ export class ManagedAgentSupervisor {
     this.nodePath = nodePath;
     this.binPath = binPath;
     this.launches = new Map();
+    this.pendingLaunches = new Map();
+    this.capabilityRead = null;
+    this.capabilityReadExpiresAt = 0;
+  }
+
+  launchCapabilities() {
+    if (this.capabilityRead && Date.now() < this.capabilityReadExpiresAt) {
+      return this.capabilityRead;
+    }
+    this.capabilityReadExpiresAt = Date.now() + 15_000;
+    const checks = [
+      ["claude", detectClaudeAgentSdkAvailability().then((result) => result.available)],
+      ["codex", isCodexAppServerAvailable({ timeoutMs: 1500 })],
+      ["agy", detectCliAvailability("agy", { timeoutMs: 1500 }).then((result) => result.available)],
+    ];
+    this.capabilityRead = Promise.all(
+      checks.map(async ([agent, available]) => (await available.catch(() => false)) ? agent : null),
+    ).then((runtimes) => ({
+      runtimes: runtimes.filter(Boolean),
+      permissionProfiles: [...PERMISSION_PROFILES],
+    }));
+    return this.capabilityRead;
   }
 
   async start(payload = {}) {
     const launchId = safeText(payload.launchId || payload.launch_id, 96);
     const sessionId = safeText(payload.sessionId || payload.session_id, 64);
+    const agent = safeText(payload.agentType || payload.agent_type, 32).toLowerCase();
+    const pending = this.pendingLaunches.get(launchId);
+    if (pending) {
+      if (pending.sessionId !== sessionId || pending.agent !== agent) {
+        throw launchError("LAUNCH_ID_CONFLICT", "This launch id is already associated with a different Agent request.");
+      }
+      return { ...await pending.result, duplicate: true };
+    }
+    const result = this.startOnce(payload, { launchId, sessionId, agent });
+    this.pendingLaunches.set(launchId, { sessionId, agent, result });
+    try {
+      return await result;
+    } finally {
+      this.pendingLaunches.delete(launchId);
+    }
+  }
+
+  async startOnce(payload, { launchId, sessionId, agent }) {
     let conversationId = safeText(
       payload.conversationId || payload.conversation_id || sessionId,
       96,
     );
     const runId = safeText(payload.runId || payload.run_id || sessionId, 96);
-    const agent = safeText(payload.agentType || payload.agent_type, 32).toLowerCase();
     const workspaceReference = safeText(
       payload.workspaceId || payload.workspace_id || payload.cwd,
       4096,
@@ -199,7 +246,13 @@ export class ManagedAgentSupervisor {
           "This launch id is already associated with a different Agent request.",
         );
       }
-      return { ...persisted, duplicate: true };
+      const launchProvider = getSessionModel(ensureStateDir(), sessionId)?.launchProvider;
+      return {
+        ...persisted,
+        ...(persisted.accepted ? { launchStage: "process_started" } : {}),
+        ...(launchProvider ? { launchProvider } : {}),
+        duplicate: true,
+      };
     }
     let workspace = this.catalog?.getWorkspace(workspaceReference, {
       deviceId: this.deviceId,
@@ -319,10 +372,46 @@ export class ManagedAgentSupervisor {
     if (payload.telemetryOwner === true || payload.telemetryOwner === false) {
       args.push("--originrouter-telemetry-owner", payload.telemetryOwner ? "1" : "0");
     }
-    const provider = safeText(payload.provider, 191);
-    const model = safeText(payload.model, 191);
+    const requestedLaunchProvider = safeText(payload.launchProvider || payload.launch_provider, 191);
+    if (requestedLaunchProvider && (nativeConfig || nativeSessionId)) {
+      throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", "The selected provider is incompatible with this launch.");
+    }
+    const previousSessionId = resumeConversation?.runs?.[0]?.originrouter_session_id;
+    const previousModel = previousSessionId && !nativeConfig
+      ? getSessionModel(ensureStateDir(), previousSessionId)
+      : null;
+    const pinnedModel = previousModel?.launchProvider ? previousModel : null;
+    const launchProvider = pinnedModel?.provider || requestedLaunchProvider;
+    const provider = pinnedModel?.provider || safeText(payload.provider, 191);
+    const model = pinnedModel?.model || safeText(payload.model, 191);
+    if (launchProvider) {
+      if (provider && provider !== launchProvider) {
+        throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", "The selected provider is incompatible with this launch.");
+      }
+      const config = readConfig();
+      const planned = prepareManagedLaunchProvider(config, agent, launchProvider, model, readLocalProxySnapshot());
+      if (routeProviderForRead(config.providers[launchProvider])?.type === "originrouter") {
+        try {
+          await buildAgentProviderEnv(agent, planned.config);
+        } catch (error) {
+          throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", error.message);
+        }
+      }
+      args.push("--originrouter-launch-provider", launchProvider);
+    }
     if (provider) args.push("--provider", provider);
     if (model) args.push("--model", model);
+    // The reasoning level the run opens on. It is forwarded raw rather than
+    // judged here: which levels a model takes is the session's question, not
+    // the supervisor's, and the session answers it against the same cascade
+    // the App drew its rows from. A word that is not a level at all is
+    // dropped at this boundary, and a native session is never told one —
+    // its catalogue belongs to the running official process, so there is
+    // nothing a launch can pin.
+    const effort = normalizeAgentEffort(payload.effort || payload.effort_level);
+    if (effort && !nativeConfig && command !== 'agy') {
+      args.push("--effort", effort);
+    }
     if (initialMessage) args.push(command === 'agy' ? '--prompt-interactive' : '--prompt', initialMessage);
     const title = safeText(payload.title, 256) || resumeConversation?.title || `${agent} session`;
     if (title) args.push("--originrouter-title", title);
@@ -370,7 +459,9 @@ export class ManagedAgentSupervisor {
       workspaceId: workspace.workspace_id,
       workspacePath: workspace.canonical_path,
       pid: Number(child.pid) || null,
+      ...(launchProvider ? { launchProvider } : {}),
       accepted: true,
+      launchStage: "process_started",
       duplicate: false,
     };
     this.launches.set(launchId, result);

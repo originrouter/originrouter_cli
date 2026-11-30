@@ -246,7 +246,21 @@ export async function handleSetupCommand(args = []) {
     const installAgents = missing.length > 0
       ? (nonInteractive || await ask(rl, `Install selected missing runtimes (${missing.map((agent) => AGENT_INSTALLERS[agent].label).join(" and ")})?`, true))
       : false;
-    const installService = nonInteractive || await ask(rl, "Install and start the OriginRouter background service?", true);
+    // The background service is not an optional feature: it is the machine's
+    // only relay connection, the local API every CLI command talks through,
+    // and the pipe remote-coding callers publish into. An installation
+    // without it cannot do anything at all — local sessions included — so a
+    // refusal is a refusal of setup itself, not of one component.
+    const installService = nonInteractive || await ask(
+      rl,
+      "Install and start the OriginRouter background service? It is required — there is no usable installation without it.",
+      true,
+    );
+    if (!installService) {
+      console.log("The OriginRouter background service is required; setup cannot continue without it.");
+      process.exitCode = 2;
+      return;
+    }
     const installProxy = !skipProxy;
 
     const plan = [];

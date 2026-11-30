@@ -6,6 +6,7 @@
 // snapshot — NOT a Promise. Daemon paths resolve the snapshot once at
 // session-startup time and pass the resolved object as `proxyStatus`.
 
+import { readFileSync } from "node:fs";
 import { readProxyState } from "../persistence/state.js";
 
 export const NOOP_PROXY_SNAPSHOT = Object.freeze({
@@ -24,6 +25,16 @@ export const NOOP_PROXY_SNAPSHOT = Object.freeze({
 // launchers. `snapshot` should be frozen so the launcher can't mutate it.
 export function staticProxyStatusFn(snapshot = NOOP_PROXY_SNAPSHOT) {
   return () => snapshot;
+}
+
+function modelAliasesForProxy(state) {
+  if (state.mode !== "route" || !state.routeMapPath) return [];
+  try {
+    const map = JSON.parse(readFileSync(state.routeMapPath, "utf8"));
+    return Object.keys(map.aliases || {});
+  } catch (_) {
+    return [];
+  }
 }
 
 function isPidPresent(pid) {
@@ -58,6 +69,7 @@ export function readLocalProxySnapshot() {
       mode: state.mode || "provider",
       routesHash: state.routesHash || null,
       aliases: state.aliases || [],
+      modelAliases: modelAliasesForProxy(state),
       startedAt: state.startedAt,
       configPath: state.configPath,
       logPath: state.logPath,

@@ -573,7 +573,7 @@ export async function buildAgentProviderEnv(agent, config, options = {}) {
     // change also breaks the Claude hash match — correct because any route
     // change requires a proxy restart, and the proxy renders both agents'
     // aliases from the same YAML.
-    const currentHash = hashRoutes(getAllRoutes(config));
+    const currentHash = options.proxyRoutesHash ?? hashRoutes(getAllRoutes(config));
     const proxyHash = probe && typeof probe.routesHash === "string" ? probe.routesHash : null;
     const hashMatches = probe
       && probe.state === "running"
@@ -588,7 +588,9 @@ export async function buildAgentProviderEnv(agent, config, options = {}) {
       const env = {
         ANTHROPIC_BASE_URL: `http://${probe.host || "127.0.0.1"}:${probe.port}`,
         ANTHROPIC_API_KEY: routeCredential(options, NOOP_ANTHROPIC_API_KEY),
-        ...buildClaudeModelEnv(claudeAliasModels()),
+        ...buildClaudeModelEnv(options.proxyAlias
+          ? Object.fromEntries(Object.keys(claudeAliasModels()).map(slot => [slot, options.proxyAlias]))
+          : claudeAliasModels()),
       };
       return {
         env,
@@ -693,7 +695,7 @@ export async function buildAgentProviderEnv(agent, config, options = {}) {
         source: "originrouter-coding",
       };
     }
-    const currentHash = hashRoutes(getAllRoutes(config));
+    const currentHash = options.proxyRoutesHash ?? hashRoutes(getAllRoutes(config));
     const proxyHash = probe && typeof probe.routesHash === "string" ? probe.routesHash : null;
     const hashMatches = probe
       && probe.state === "running"
@@ -712,7 +714,7 @@ export async function buildAgentProviderEnv(agent, config, options = {}) {
       const env = {
         OPENAI_BASE_URL: `http://${probe.host || "127.0.0.1"}:${probe.port}/v1`,
         OPENAI_API_KEY: routeCredential(options, NOOP_OPENAI_API_KEY),
-        OPENAI_MODEL: codexProxyAlias,
+        OPENAI_MODEL: options.proxyAlias || codexProxyAlias,
       };
       return {
         env,

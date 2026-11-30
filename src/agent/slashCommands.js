@@ -19,6 +19,17 @@ export const AGENT_SIDE_OPENED_EVENT = "agent.side.opened";
 export const AGENT_SIDE_CLOSED_EVENT = "agent.side.closed";
 export const AGENT_SIDE_EVENT = "agent.side.event";
 
+export function contextCompactionEvent(provider, phase, fields = {}) {
+  return {
+    type: "agent.activity",
+    provider,
+    activity: phase === "completed" ? "context_compacted" : "context_compacting",
+    visibility: "timeline",
+    phase,
+    ...fields,
+  };
+}
+
 // Command kinds the App can send inside `agent.command.command.kind`.
 export const COMMAND_KIND_SLASH = "slash";
 export const COMMAND_KIND_SIDE_MESSAGE = "side_message";

@@ -115,6 +115,10 @@ export class PendingInteractionRegistry {
 
     const tombstone = this.tombstones.get(interactionId);
     if (tombstone) {
+      if (tombstone.responseId && tombstone.responseId !== responseId) {
+        void this.onResult({ interactionId, responseId, status: "conflict", reason: "interaction_already_claimed" });
+        return { accepted: false, status: "conflict", firstDelivery: false, reason: "interaction_already_claimed" };
+      }
       void this.onResult({
         interactionId,
         responseId,

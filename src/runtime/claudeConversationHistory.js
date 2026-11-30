@@ -65,6 +65,7 @@ function compactHistoryEvent(event) {
 
 function parseMessages(text) {
   const messages = [];
+  const commands = new Map();
   let lineIndex = 0;
   for (const line of text.split("\n")) {
     lineIndex += 1;
@@ -75,7 +76,7 @@ function parseMessages(text) {
     } catch {
       continue;
     }
-    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex })) {
+    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex, commands })) {
       messages.push(message.event
         ? { ...message, event: compactHistoryEvent(message.event), sequence: messages.length }
         : {

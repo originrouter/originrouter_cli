@@ -1,3 +1,4 @@
+import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { createAgentPermissionStateTracker } from "../runtime/agentPermissionStateTracker.js";
 import { AgentCatalog, isCurrentNativeRename } from '../persistence/agentCatalog.js';
@@ -73,12 +74,6 @@ import {
   snapshotRemoteCodingStatus,
   staticProxyStatusFn,
 } from "../proxy/snapshot.js";
-import {
-  buildAgentRelayPlan,
-  normalizeAgentRelayMode,
-  relayModeDescription,
-} from "../relay/agentRelayPolicy.js";
-import { RelayClient } from "../relay/relayClient.js";
 import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
@@ -140,6 +135,7 @@ import {
   buildCommandResultEvent,
   buildCommandsEvent,
   commandsForSession,
+  contextCompactionEvent,
   normalizeCommandPayload,
 } from "../agent/slashCommands.js";
 
@@ -196,10 +192,6 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     process.env.ORIGINROUTER_RELAY ||
     relayConfig.relayUrl;
   const { relayUrl } = await resolveRelayEndpoint({ configuredRelayUrl });
-  const relayMode = normalizeAgentRelayMode(
-    options.relayMode || relayConfig.relayMode,
-    relayUrl,
-  );
   const device = ensureDevice(
     options.device || process.env.ORIGINROUTER_DEVICE || DEFAULT_DEVICE_ID,
   );
@@ -223,19 +215,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const sessionStartedAt = new Date().toISOString();
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
-  let relayPlan = await buildAgentRelayPlan({
-    stateDir,
-    relayUrl,
-    fallbackDeviceId: device.deviceId,
-    mode: relayMode,
-  });
-  let relayClient = relayPlan.enabled ? new RelayClient(relayPlan) : null;
-  let effectiveDeviceId = relayPlan.deviceId || device.deviceId;
-  if (!relayPlan.enabled) {
-    process.stderr.write(
-      `[originrouter] ${relayModeDescription(relayPlan)}; local and LAN control remain available.\n`,
-    );
-  }
+  // One machine, one relay socket — the daemon's. This session never opens
+  // its own: two live sockets under one device identity can never both stay
+  // in sync on the pairwise E2EE counters, and the loser's reset answers
+  // destroy the healthy peer's sessions. Remote reachability comes from the
+  // local bridge below, or not at all. relayUrl is still resolved above for
+  // the remote-coding caller path, which reads the target's e2ee directory
+  // from it without ever opening a socket.
+  const effectiveDeviceId = device.deviceId;
   const useNativeConfig = agent === 'agy' || options.nativeConfig === true;
   if (useNativeConfig && options.provider) {
     throw new Error(
@@ -453,15 +440,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const signalHandlers = new Map();
 
   const send = (type, extra = {}) => {
-    if (relayViaDaemon || !relayClient)
-      return Promise.resolve({ accepted: false, localOnly: true });
-    return relayClient
-      .send(type, {
-        sessionId,
-        localStarted: true,
-        ...extra,
-      })
-      .catch(() => {});
+    // Kept as a stable call site for events that used to go out on this
+    // session's own relay socket. Everything the App needs now travels
+    // through the local bridge's forwarder, so this sends nothing.
+    return Promise.resolve({ accepted: false, localOnly: true });
   };
   // Declared before `runtimeReporter` because the reporter's `nativeSessionId`
   // getter closes over it; a `let` below the reporter would be a TDZ error on
@@ -1021,6 +1003,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   };
   let structuredScanTail = Promise.resolve();
   let queuedScan = null;
+  let compactRequest = null;
+  let claudeCompaction = null;
   const drainStructuredEvents = () => {
     if (queuedScan) return queuedScan;
     const pending = structuredScanTail.then(async () => {
@@ -1072,6 +1056,30 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           nativeCatalog.updateSession(sessionId, { model: event.model });
         }
         if (event.type === "agent.permission.request.detected") continue;
+        if (agent === "claude" && event.activity === "context_compacting" && event.metadata?.hook_event === "PreCompact") {
+          const manual = event.metadata.trigger === "manual";
+          claudeCompaction = {
+            operationId: `claude-compact-${randomUUID()}`,
+            ...(manual ? { commandName: "compact", commandRequestId: compactRequest?.id } : {}),
+          };
+          displayEvent = { ...event, ...claudeCompaction, phase: "started" };
+        }
+        if (event.activity === "context_compacted" &&
+            (event.phase === "completed" || (claudeCompaction && !adapter.getTranscriptPath?.()))) {
+          if (claudeCompaction) displayEvent = { ...event, phase: "completed", ...claudeCompaction };
+          if (compactRequest && Date.now() - compactRequest.at < 300_000
+              && (agent === "codex" || displayEvent.commandName === "compact")) {
+            displayEvent = { ...displayEvent, commandName: "compact", commandRequestId: compactRequest.id };
+            compactRequest = null;
+          }
+          claudeCompaction = null;
+        } else if (claudeCompaction && ["agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+          await sendTransientEvent(contextCompactionEvent("claude", event.type === "agent.task.aborted" ? "aborted" : "failed", {
+            ...claudeCompaction, detail: event.error || event.reason,
+          }));
+          claudeCompaction = null;
+          compactRequest = null;
+        }
         if (event.type === 'agent.commands' && Array.isArray(adapter.commands)) {
           sessionCommands.splice(0, sessionCommands.length, ...adapter.commands);
         }
@@ -1390,7 +1398,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   }
   if (typeof adapter.beforeStart === "function") {
     try {
-      await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, relayClient, send,
+      await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, relayClient: null, send,
         onEventsReady: () => {
           if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
         },
@@ -1642,15 +1650,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     sessionId,
     onConnectionChange: (connected) => {
       relayViaDaemon = connected;
-      // The daemon relays for this session now; the wrapper's own socket
-      // would only keep the device "online" while ignoring every frame.
-      // The event loop opens a fresh one if the daemon goes away.
-      if (connected && relayClient) {
-        relayClient.disconnect();
-        relayClient = null;
-      }
     },
     onCommand: async (payload) => {
+      if (["agent.subagent.input", "agent.subagent.inspect"].includes(payload?.type)) {
+        return handleCodexSubagentInput(adapter.nativeBridge?.request, () => adapter.nativeThread?.id, payload, localAgentBridge);
+      }
       if (payload?.type === 'agent.device_tool.approval') return deviceToolApproval?.start(payload) ?? false;
       if (payload?.type === 'agent.device_tool.cancel') return deviceToolApproval?.cancel(payload.requestId) ?? false;
       if (['terminal.interrupt', 'session.stop'].includes(payload?.type)) deviceToolApproval?.close();
@@ -1672,12 +1676,29 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           applyEffort,
           sessionCommands,
         };
-        const renameApplied = payload?.type === "agent.command"
-          ? await applyIncomingRename(payload, commandCtx)
-          : null;
-        applied = renameApplied !== null
-          ? renameApplied
-          : await handleRemoteEvent(payload, commandCtx);
+        const compactCommand = payload?.type === "agent.command" &&
+          (agent === "claude" || (agent === "codex" && !adapter.nativeBridge))
+          && normalizeCommandPayload(payload).name === "compact";
+        const request = compactCommand ? { id: payload.requestId, at: Date.now() } : null;
+        if (request && claudeCompaction) {
+          commandCtx.commandRefusal = "turn_in_progress";
+          applied = false;
+        } else {
+          if (request) compactRequest = request;
+          try {
+            const renameApplied = payload?.type === "agent.command"
+              ? await applyIncomingRename(payload, commandCtx)
+              : null;
+            applied = renameApplied !== null
+              ? renameApplied
+              : await handleRemoteEvent(payload, commandCtx);
+          } catch (error) {
+            if (payload?.type !== "agent.command") throw error;
+            commandCtx.commandRefusal ||= String(error?.code || "agent_command_failed");
+            applied = false;
+          }
+          if (applied === false && compactRequest === request) compactRequest = null;
+        }
         if (payload?.type === "agent.command" || payload?.type === "agent.message") {
           // Fold the primitives' own refusal word into the result emitted
           // below — a busy terminal says turn_in_progress, not unsupported.
@@ -1717,6 +1738,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           requestId: command.requestId,
           command: command.name || command.kind,
           accepted: applied !== false,
+          ...(applied !== false && runtime !== "agy-acp" && command.kind === COMMAND_KIND_SLASH && command.name !== "rename"
+            ? { action: "submitted_to_terminal" } : {}),
           ...(applied === false
             ? { reason: agentCommandCtx?.commandRefusal || "unsupported" }
             : {}),
@@ -1750,6 +1773,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     pid: started.pid,
     startedAt: sessionStartedAt,
     runtime,
+    supportsSubagentInput: Boolean(agent === "codex" && adapter.nativeBridge?.request),
     ...(agent === 'agy' && adapter.supportsDeviceTools ? { supportsDeviceTools: true } : {}),
     ...(runtime === 'agy-acp' ? { supportsDeviceTools: true, supportsRuntimeRecovery: true } : {}),
     provider: resolvedProvider?.name,
@@ -1923,152 +1947,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     });
   });
 
-  const handleRemoteEventBound = async (payload) => {
-    if (payload?.type === "agent.history.request") {
-      let history = { messages: [], nextCursor: null, hasMore: false };
-      try {
-        if (typeof adapter.readConversationHistory === "function") {
-          history = adapter.readConversationHistory({
-            beforeCursor: payload.beforeCursor,
-            limit: payload.limit,
-          });
-        }
-      } catch (error) {
-        await sendTransientEvent({
-          type: "agent.adapter.status",
-          provider: agent,
-          state: "history_read_failed",
-          message: error.message,
-        });
-      }
-      await send("agent.history.page", {
-        requestId: payload.requestId,
-        messages: history.messages,
-        nextCursor: history.nextCursor,
-        hasMore: history.hasMore,
-        conversationId,
-        nativeSessionId,
-        detailProfile: detail.profile,
-        detailSource: detail.source,
-      });
-      return true;
-    }
-    if (payload?.type === "agent.interactions.snapshot.request") {
-      const sessionIds = Array.isArray(payload.sessionIds)
-        ? payload.sessionIds
-        : [];
-      if (!sessionIds.includes(sessionId)) return false;
-      await send("agent.interactions.snapshot", {
-        requestId: payload.requestId,
-        interactions: interactions.snapshot(),
-        events: recentEvents,
-        commands: sessionCommands,
-        // Terminal sessions have no side thread to report — but the App
-        // treats the snapshot as authoritative, so the absence must be said
-        // rather than left to a stale true.
-        sideOpen: false,
-        mode:
-          typeof adapter.modeStatusEvent === "function"
-            ? adapter.modeStatusEvent().mode
-            : initialModeStatus.mode,
-        modeControl: initialModeStatus.modeControl,
-        availableModes: modeList,
-        autonomyProfile,
-        autonomy: autonomyStatus(),
-      });
-      return true;
-    }
-    if (payload?.type === "agent.interaction.resolve") {
-      try {
-        return interactions.resolve(payload).accepted;
-      } catch (error) {
-        await send("agent.interaction.result", {
-          interactionId: payload?.interactionId,
-          responseId: payload?.responseId,
-          status: "failed",
-          reason: error.message,
-        });
-        return false;
-      }
-    }
-    const commandCtx = {
-      sessionId,
-      adapter,
-      executor,
-      applyAutonomy,
-      applySessionModel,
-      applyEffort,
-      sessionCommands,
-    };
-    const renameApplied = payload?.type === "agent.command"
-      ? await applyIncomingRename(payload, commandCtx)
-      : null;
-    const applied = renameApplied !== null
-      ? renameApplied
-      : await handleRemoteEvent(payload, commandCtx);
-    if (payload?.type === "agent.message") {
-      const message = String(payload.message || "").replace(/[\r\n]+$/g, "");
-      if (agent !== 'agy' && applied !== false && message) {
-        await sendTransientEvent({
-          type: "user.text",
-          provider: agent,
-          text: message,
-          ...(payload.origin === "supervisor" ? { origin: "supervisor" } : {}),
-          eventId: payload.messageId
-            ? `local-message-${payload.messageId}`
-            : undefined,
-        });
-      }
-      await send("agent.message.result", {
-        messageId: payload.messageId,
-        accepted: applied !== false,
-        ...(adapter.describe().runtime === 'agy-pty' && applied !== false ? { deliveryState: 'queued' } : {}),
-        ...messageRefusal(payload, applied, commandCtx),
-      });
-    }
-    if (payload?.type === "agent.command") {
-      const command = normalizeCommandPayload(payload);
-      await sendTransientEvent(buildCommandResultEvent({
-        sessionId,
-        requestId: command.requestId,
-        command: command.name || command.kind,
-        accepted: applied !== false,
-        ...(applied === false
-          ? { reason: commandCtx.commandRefusal || "unsupported" }
-          : {}),
-      }));
-    }
-    return applied;
-  };
 
   while (!exited) {
-    if (relayViaDaemon) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      continue;
-    }
-    if (!relayClient) {
-      relayPlan = await buildAgentRelayPlan({
-        stateDir: ensureStateDir(),
-        relayUrl,
-        fallbackDeviceId: device.deviceId,
-        mode: relayMode,
-      });
-      if (relayPlan.enabled) {
-        relayClient = new RelayClient(relayPlan);
-        effectiveDeviceId = relayPlan.deviceId || effectiveDeviceId;
-      } else {
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-        continue;
-      }
-    }
-    try {
-      await relayClient.connectEvents((payload) => {
-        if (!relayViaDaemon) return handleRemoteEventBound(payload);
-        return false;
-      });
-    } catch {
-      relayClient = null;
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    }
+    // Commands arrive through the local bridge's command channel. The loop
+    // stays only to keep the process alive until the executor exits.
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
 }

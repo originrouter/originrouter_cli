@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -10,6 +10,7 @@ import { LocalAuditStore } from "../src/persistence/localAuditStore.js";
 import { activateAccount } from "../src/persistence/accounts.js";
 import { checkRemoteAgentResume, deleteLocalAgentConversation, syncAgentConversationDeletions } from "../src/agent/agentConversationDeletion.js";
 import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
+import { saveAgyCompactionOutcome } from "../src/adapters/agy/history.js";
 
 function home(t) {
   const directory = mkdtempSync(join(tmpdir(), "originrouter-delete-test-"));
@@ -22,6 +23,30 @@ function run(catalog, sessionId, status = "stopped", overrides = {}) {
     nativeSessionId: "native-thread", agent: "claude", status,
     exitedAt: status === "stopped" ? new Date().toISOString() : null, ...overrides });
 }
+
+test("upgrading an existing deletion queue preserves rows and adds the retry clock", (t) => {
+  const stateDir = home(t);
+  const previous = new AgentCatalog({ stateDir });
+  previous.db.exec(`
+    ALTER TABLE agent_conversation_deletions DROP COLUMN next_cloud_attempt;
+    INSERT INTO agent_conversation_deletions
+      (conversation_id, agent_type, native_session_id, requested_at, local_cleaned, pending_cloud)
+    VALUES ('legacy', 'claude', 'native', '2026-11-29T06:00:00Z', 1, 1);
+  `);
+  previous.close();
+
+  for (let pass = 0; pass < 2; pass++) {
+    const catalog = new AgentCatalog({ stateDir });
+    try {
+      assert.deepEqual(catalog.db.prepare(`SELECT conversation_id, pending_cloud, next_cloud_attempt
+        FROM agent_conversation_deletions`).get(), {
+        conversation_id: "legacy", pending_cloud: 1, next_cloud_attempt: 0,
+      });
+    } finally {
+      catalog.close();
+    }
+  }
+});
 
 test("CLI command deletes a conversation and all its runs across daemon restarts", (t) => {
   const stateDir = home(t);
@@ -66,6 +91,18 @@ test("active runs block deletion before any rows are removed", (t) => {
   run(catalog, "active", "running");
   assert.throws(() => deleteLocalAgentConversation(catalog, "book"), { code: "agent_conversation_active" });
   assert.equal(catalog.getConversation("book").runs.length, 2);
+});
+
+test("AGY deletion removes the wrapper's compaction outcomes for that conversation", (t) => {
+  const catalog = new AgentCatalog({ stateDir: home(t) });
+  t.after(() => catalog.close());
+  run(catalog, "agy-run", "stopped", { agent: "agy" });
+  saveAgyCompactionOutcome(catalog.stateDir, "native-thread", 7, "aborted");
+  saveAgyCompactionOutcome(catalog.stateDir, "another-native-thread", 8, "failed");
+  deleteLocalAgentConversation(catalog, "book");
+  const files = readdirSync(join(catalog.stateDir, "agy-compactions"));
+  assert.equal(files.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(catalog.stateDir, "agy-compactions", files[0]), "utf8")), { 8: "failed" });
 });
 
 test("offline account deletion persists until the account confirms it", async (t) => {

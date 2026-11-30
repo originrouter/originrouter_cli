@@ -5,7 +5,8 @@ import {
   buildCodexModelProviderConfigArgs,
   CodexAppServerClient,
 } from "./codex/appServerClient.js";
-import { mapCodexAppServerEvent, mapCodexApprovalRequest } from "./codex/eventMapper.js";
+import { mapCodexAppServerEvent, mapCodexApprovalRequest, mapCodexNotification } from "./codex/eventMapper.js";
+import { contextCompactionEvent } from "../agent/slashCommands.js";
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
 import { CodexJsonlScanner, readCodexConversationHistory } from "./codex/jsonlScanner.js";
 import { assertNoCodexBypassFlag } from "../runtime/codexAppServerPrimitives.js";
@@ -135,7 +136,42 @@ export class CodexAdapter extends TerminalAdapter {
       this.nativeBridge = await startCodexNativeBridge({
         launch: this.buildLaunch(), sessionId, cwd: this.cwd, env, interactions,
         onTurnRequest: frame => this.observeSubmissionRequest(frame),
-        onReply: frame => this.observeSubmissionReply(frame),
+        onReply: frame => {
+          this.observeSubmissionReply(frame);
+          const compact = this.nativeCompact;
+          if (!compact || compact.rpcId !== frame.id || !frame.error) return;
+          this.nativeCompact = null;
+          if (!compact.requestId) return;
+          this.pendingEvents.push(contextCompactionEvent("codex", "failed", {
+            commandName: "compact", commandRequestId: compact.requestId,
+            detail: String(frame.error.message || "").slice(0, 512),
+          }));
+          onEventsReady?.();
+        },
+        onCompactRequest: frame => {
+          if (frame.params?.threadId !== this.nativeThread?.id) return;
+          const pending = this.appCompactInput;
+          this.appCompactInput = null;
+          this.nativeCompact = {
+            rpcId: frame.id,
+            requestId: pending && Date.now() - pending.at < 5_000 ? pending.id : null,
+          };
+        },
+        onCompactItem: frame => {
+          if (frame.params?.threadId !== this.nativeThread?.id) return;
+          for (let event of mapCodexNotification(frame.method, frame.params)) {
+            const compact = this.nativeCompact;
+            if (compact && (!compact.operationId || compact.operationId === event.operationId ||
+                (event.compactionFallback && event.nativeTurnId && event.nativeTurnId === compact.nativeTurnId))) {
+              compact.operationId = event.operationId;
+              compact.nativeTurnId = event.nativeTurnId;
+              event = { ...event, commandName: "compact", commandRequestId: compact.requestId };
+              if (event.phase === "completed") this.nativeCompact = null;
+            }
+            this.pendingEvents.push(event);
+          }
+          onEventsReady?.();
+        },
         // The TUI can notify before its rollout is flushed. Keep a file
         // notification armed until the ordered reader observes that boundary.
         // Late tool rows then stay on the correct side of the turn end.
@@ -154,6 +190,8 @@ export class CodexAdapter extends TerminalAdapter {
           if (thread.ephemeral || thread.parentThreadId || thread.source?.subAgent || !thread.id) return;
           if (this.nativeThread?.id !== thread.id) {
             if (this.nativeThread) this.submission?.finish("native_delivery_uncertain");
+            this.nativeCompact = null;
+            this.appCompactInput = null;
             this.closeRolloutWatcher();
             this.previousThread = this.nativeThread;
             this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
@@ -250,7 +288,7 @@ export class CodexAdapter extends TerminalAdapter {
   // Keep the TUI in control of its composer, queue and native shortcuts.
   // Bracketed paste gives multiline and burst input an explicit end before
   // Enter. A successful PTY write alone cannot confirm native submission.
-  async submitRemoteMessage(executor, message, { isCommand, onRefusal } = {}) {
+  async submitRemoteMessage(executor, message, { isCommand, onRefusal, requestId } = {}) {
     if (this.submission) return false;
     const write = async options => {
       if (executor.submitMessage) return (await executor.submitMessage(message, options)) !== false;
@@ -259,10 +297,19 @@ export class CodexAdapter extends TerminalAdapter {
       executor.write("\r");
       return true;
     };
-    if (isCommand) return write();
+    if (isCommand) {
+      if (this.nativeBridge && message.trim() === "/compact") {
+        const pending = { id: requestId, at: Date.now() };
+        this.appCompactInput = pending;
+        const accepted = await write();
+        if (!accepted && this.appCompactInput === pending) this.appCompactInput = null;
+        return accepted;
+      }
+      return write();
+    }
     let finish;
     const receipt = new Promise(resolve => { finish = resolve; });
-    this.submission = { message, finish, startedAt: Date.now() };
+    this.submission = { message, finish, ownerId: this.nativeThread?.id, startedAt: Date.now() };
     const timer = setTimeout(() => finish("native_delivery_uncertain"), 8000);
     try {
       if (!(await write({ bracketedPaste: true }))) return false;
@@ -277,10 +324,16 @@ export class CodexAdapter extends TerminalAdapter {
 
   observeSubmissionRequest({ id, params }) {
     const pending = this.submission;
-    if (!pending || id == null || pending.requestId != null || !this.nativeThread ||
-        params?.threadId !== this.nativeThread.id || !Array.isArray(params.input)) return;
-    const text = params.input.filter(part => part?.type === "text").map(part => part.text).join("\n");
-    if (pending.message.trim() === text.trim()) pending.requestId = id;
+    if (!pending || id == null || pending.requestId != null || !pending.ownerId || !Array.isArray(params?.input)) return;
+    const text = params.input.filter(part => part.type === "text").map(part => part.text).join("\n");
+    if (pending.message.trim() !== text.trim()) return;
+    if (params.threadId !== pending.ownerId || this.nativeThread?.id !== pending.ownerId) {
+      // The TUI may be reading a child when an App paste reaches Enter.
+      // Refuse this correlated submission before the bridge writes it upstream.
+      pending.finish("native_not_ready");
+      return false;
+    }
+    pending.requestId = id;
   }
 
   observeSubmissionReply(frame) {
@@ -306,7 +359,11 @@ export class CodexAdapter extends TerminalAdapter {
           this.submission && Date.parse(event.createdAt) >= this.submission.startedAt &&
           event.text.trim() === this.submission.message.trim()) this.submission.finish(null);
     }
-    return [...this.pendingEvents.splice(0), ...scanned];
+    const compact = this.nativeCompact;
+    return [...this.pendingEvents.splice(0), ...scanned.map(event =>
+      compact?.operationId && compact.operationId === event.operationId
+        ? { ...event, commandName: "compact", commandRequestId: compact.requestId }
+        : event)];
   }
 
   closeRolloutWatcher() {

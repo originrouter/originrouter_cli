@@ -223,6 +223,99 @@ test('a native receipt tolerates terminal trimming and persists the confirmed me
   } finally { a.cleanup(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('an interrupted AGY submission cannot claim the retry or a later identical message', () => {
+  const root = fixture(), adapter = new AgyAdapter();
+  adapter.nativeSessionId = 'native';
+  adapter.transcriptPath = join(root, 'transcript.jsonl');
+  adapter.queueStore = new AgyNativeQueueStore(root, 'conversation');
+  const row = step_index => JSON.stringify({ step_index, type: 'USER_INPUT', status: 'DONE',
+    content: 'hello', created_at: new Date().toISOString() }) + '\n';
+  try {
+    adapter.inFlightMessage = { id: 'abandoned', text: 'hello' };
+    adapter.noteSubmittedInput('hello', 'abandoned');
+    adapter.onInterrupt();
+    adapter.inFlightMessage = { id: 'retry', text: 'hello' };
+    adapter.noteSubmittedInput('hello', 'retry');
+    writeFileSync(adapter.transcriptPath, row(1) + row(2));
+    const live = adapter.scanStructuredEvents();
+    assert.deepEqual(live.filter(e => e.eventId?.startsWith('native:')).map(e => e.receiptEventId),
+      ['local-message-retry', undefined]);
+    assert.deepEqual(live.filter(e => e.type === 'agent.message.result').map(e => [e.messageId, e.accepted]),
+      [['abandoned', false], ['retry', true]]);
+  } finally { adapter.cleanup(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('AGY compaction failure and cancellation survive reopening, and a native checkpoint wins', () => {
+  const root = fixture();
+  try {
+    for (const phase of ['failed', 'aborted']) {
+      const adapter = new AgyAdapter();
+      adapter.historyStateDir = root;
+      adapter.nativeSessionId = phase;
+      const path = adapter.transcriptPath = agyTranscriptPath(phase, root);
+      mkdirSync(dirname(path), { recursive: true });
+      const opts = { stateDir: root };
+      const add = (step_index, type, content, extra = {}) => appendFileSync(path, JSON.stringify({
+        step_index, type, content, status: 'DONE', created_at: new Date().toISOString(), ...extra,
+      }) + '\n');
+      adapter.noteSubmittedInput('/compact keep decisions', `cmd-${phase}`, true);
+      // Also cover cancellation before the native input row has been flushed.
+      if (phase === 'failed') {
+        add(1, 'USER_INPUT', '/compact keep decisions');
+        adapter.onHook({ hookEventName: 'Stop', conversationId: phase, error: 'native failure', fullyIdle: true });
+      } else {
+        adapter.onInterrupt();
+        add(1, 'USER_INPUT', '/compact keep decisions');
+      }
+      const live = adapter.scanStructuredEvents();
+      const submitted = live.find(e => e.phase === 'submitted');
+      assert.ok(live.some(e => e.commandRequestId === `cmd-${phase}` && e.phase === phase &&
+        e.operationId === submitted.operationId));
+      adapter.cleanup();
+      const history = () => readAgyConversationHistory(path, opts).messages.map(row => row.event);
+      assert.deepEqual(history().map(e => [e.operationId, e.phase]), [[submitted.operationId, phase]]);
+      add(2, 'ERROR_MESSAGE', 'private details');
+      assert.equal(readAgyConversationHistory(path).messages[1].event.phase, 'failed');
+      add(3, 'CHECKPOINT', '# Resuming from a compaction\nprivate summary', { source: 'SYSTEM' });
+      assert.ok(history().some(e => e.phase === 'completed' && e.operationId === submitted.operationId));
+      assert.ok(!JSON.stringify(history()).includes('private'));
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('compaction and same-second dialogue retain native identity in live and history', () => {
+  const home = fixture(), adapter = new AgyAdapter({ home });
+  const path = agyTranscriptPath('native', home);
+  mkdirSync(dirname(path), { recursive: true });
+  const now = Math.floor(Date.now() / 1000);
+  const stamp = new Date((now - 1) * 1000).toISOString();
+  const rows = [
+    { step_index: 4159, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>/compact</USER_REQUEST>', created_at: stamp },
+    { step_index: 4161, type: 'CHECKPOINT', status: 'DONE', source: 'SYSTEM', content: '# Resuming from a compaction\nprivate summary', created_at: stamp },
+    { step_index: 4162, type: 'USER_INPUT', status: 'DONE', content: 'hello', created_at: stamp },
+    { step_index: 4163, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'hello reply', created_at: stamp },
+  ];
+  try {
+    adapter.nativeSessionId = 'native';
+    adapter.transcriptPath = path;
+    adapter.noteSubmittedInput('/compact', 'cmd-1', true);
+    adapter.noteSubmittedInput('hello', 'hello-1');
+    writeFileSync(path, rows.map(JSON.stringify).join('\n') + '\n');
+    const live = adapter.scanStructuredEvents();
+    const page = readAgyConversationHistory(path).messages;
+    const operations = live.filter(e => e.activity?.startsWith('context_compact'));
+    assert.deepEqual(operations.map(e => e.phase), ['submitted', 'completed']);
+    assert.equal(operations[0].commandRequestId, 'cmd-1');
+    assert.equal(operations[0].operationId, operations[1].operationId);
+    assert.equal(page[1].event.operationId, operations[1].operationId);
+    assert.ok(!JSON.stringify(page).includes('private summary'));
+    const user = live.find(e => e.eventId === 'native:agy-step-4162');
+    assert.equal(user.receiptEventId, 'local-message-hello-1');
+    assert.equal(user.createdAt, now - 1);
+    assert.ok(live.indexOf(user) < live.findIndex(e => e.eventId === 'native:agy-step-4163'));
+  } finally { adapter.cleanup(); rmSync(home, { recursive: true, force: true }); }
+});
+
 test('a live native child keeps the conversation locked after its wrapper disappears', () => {
   const root = fixture();
   try {

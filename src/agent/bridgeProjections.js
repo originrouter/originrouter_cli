@@ -1,3 +1,5 @@
+import { effortLevelsFromList } from "../runtime/agentEffort.js";
+
 function sliceWellFormed(value, maxLen) {
   let text = value.slice(0, maxLen);
   const last = text.charCodeAt(text.length - 1);
@@ -31,6 +33,10 @@ function safeLocalControlProviders(value) {
       deviceId: safeText(item.deviceId, 128),
     };
     const modelIds = new Set();
+    if (Array.isArray(item.launchAgents)) {
+      const launchAgents = ["claude", "codex"].filter(agent => item.launchAgents.includes(agent));
+      if (launchAgents.length) provider.launchAgents = launchAgents;
+    }
     const models = [];
     for (const raw of Array.isArray(item.models) ? item.models.slice(0, 256) : []) {
       const object = raw && typeof raw === "object" ? raw : null;
@@ -38,6 +44,12 @@ function safeLocalControlProviders(value) {
       if (!id || modelIds.has(id)) continue;
       modelIds.add(id);
       const enabled = object ? object.enabled !== false : true;
+      // The levels travel with the model: a launch form draws its rows
+      // before any session exists, which is exactly when no session can
+      // answer what the model takes. Filtering to the shared vocabulary is
+      // deliberate — a level no runtime can spell is a row that fails when
+      // it is tapped.
+      const effortLevels = object ? effortLevelsFromList(object.effortLevels) : [];
       models.push({
         id,
         enabled,
@@ -45,6 +57,7 @@ function safeLocalControlProviders(value) {
         ...(object?.pricing && typeof object.pricing === "object"
           ? { pricing: object.pricing }
           : {}),
+        ...(effortLevels.length ? { effortLevels } : {}),
       });
     }
     if (models.length > 0) provider.models = models;
@@ -569,7 +582,12 @@ function safeRemoteShareCatalog(value) {
     const provider = safeText(item?.provider, 640);
     if (!provider || seen.has(provider)) continue;
     seen.add(provider);
-    catalog.push({ provider, model: safeText(item?.model, 512) });
+    const effortLevels = effortLevelsFromList(item?.effortLevels);
+    catalog.push({
+      provider,
+      model: safeText(item?.model, 512),
+      ...(effortLevels.length ? { effortLevels } : {}),
+    });
   }
   return catalog;
 }

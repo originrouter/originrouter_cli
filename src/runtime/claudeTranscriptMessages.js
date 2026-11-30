@@ -1,6 +1,29 @@
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 
+import { redactDisplayText } from "../security/displayRedaction.js";
 import { displaySafeToolInput } from "./displaySafeToolInput.js";
+import { contextCompactionEvent } from "../agent/slashCommands.js";
+
+export function claudeCompactionFromRecord(raw) {
+  if (raw?.type !== "system" || raw.subtype !== "compact_boundary") return null;
+  const compact = raw.compact_metadata || raw.compactMetadata || {};
+  const sourceId = raw.uuid || raw.message?.id;
+  const eventId = sourceId ? `claude_${String(sourceId).slice(0, 80)}_context_compacted_0` : undefined;
+  return contextCompactionEvent("claude", "completed", {
+    summary: "Claude compacted the conversation context",
+    eventId,
+    operationId: eventId,
+    ...(compact.trigger === "manual" ? { commandName: "compact" } : {}),
+    ...(raw.timestamp ? { createdAt: raw.timestamp } : {}),
+    metadata: {
+      trigger: compact.trigger,
+      pre_tokens: compact.pre_tokens ?? compact.preTokens,
+      post_tokens: compact.post_tokens ?? compact.postTokens,
+      duration_ms: compact.duration_ms ?? compact.durationMs,
+    },
+  });
+}
 
 function textEntries(content) {
   if (typeof content === "string") return [{ text: content, blockIndex: 0 }];
@@ -15,14 +38,6 @@ function textEntries(content) {
   return entries;
 }
 
-// The CLI's own bookkeeping of a slash command.
-//
-// A command typed in the terminal — `/effort`, `/clear` — is recorded in
-// the transcript as a run of messages: the caveat that says the command was
-// not sent to the model, the command itself, and its output. None of it is
-// something anyone said, and the App draws the conversation, so the records
-// are dropped instead of showing up as three odd lines around every
-// command the runtime was asked to run.
 const LOCAL_COMMAND_MARKERS = [
   "<local-command-caveat>",
   "<local-command-stdout>",
@@ -45,7 +60,43 @@ function stableMessageId(raw, lineIndex, role, blockIndex, text) {
     .slice(0, 24)}`;
 }
 
-export function claudeConversationMessagesFromRaw(raw, { lineIndex = 0 } = {}) {
+function claudeTextMessage(raw, text, blockIndex, { role, lineIndex, commands, isLocalCommandOutput }) {
+  const value = text.trim();
+  if (!value) return null;
+  const message = {
+    messageId: stableMessageId(raw, lineIndex, role, blockIndex, value),
+    role, text: value,
+    createdAt: typeof raw.timestamp === "string" ? raw.timestamp : null,
+    ...(isLocalCommandOutput ? { commandOutput: true } : {}),
+  };
+  if (role !== "user" || !isLocalCommandRecord(value)) return message;
+  const command = /^<command-name>\/([a-zA-Z0-9:_-]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([\s\S]*?)<\/command-args>$/.exec(value);
+  if (command) {
+    const [, commandName, args] = command;
+    if (commands && raw.uuid) {
+      commands.set(raw.uuid, commandName);
+      if (commands.size > 128) commands.delete(commands.keys().next().value);
+    }
+    // Compaction already has its own typed native boundary.
+    if (commandName === "compact") return null;
+    return { ...message, commandName,
+      text: redactDisplayText(`/${commandName}${args.trim() ? ` ${args.trim()}` : ""}`, 8192) };
+  }
+  const output = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>$/.exec(value);
+  const commandName = commands?.get(raw.parentUuid);
+  if (!output || !commandName) return null;
+  const rendered = redactDisplayText(stripVTControlCharacters(output[1]), 16_384).trim();
+  if (!rendered) return null;
+  if (raw.uuid) {
+    commands.set(raw.uuid, commandName);
+    if (commands.size > 128) commands.delete(commands.keys().next().value);
+  }
+  // Successful compaction is already represented by its typed boundary.
+  if (commandName === "compact" && /^Compacted\b/i.test(rendered)) return null;
+  return { ...message, role: "assistant", text: rendered, commandName, commandOutput: true };
+}
+
+export function claudeConversationMessagesFromRaw(raw, { lineIndex = 0, commands } = {}) {
   const isLocalCommandOutput = raw?.type === "system" && raw?.subtype === "local_command_output";
   const role = raw?.type === "assistant" || isLocalCommandOutput
     ? "assistant"
@@ -55,14 +106,9 @@ export function claudeConversationMessagesFromRaw(raw, { lineIndex = 0 } = {}) {
   if (!role) return [];
   const content = isLocalCommandOutput ? raw.content : raw.message?.content;
   return textEntries(content)
-    .map(({ text, blockIndex }) => ({
-      messageId: stableMessageId(raw, lineIndex, role, blockIndex, text),
-      role,
-      text: text.trim(),
-      createdAt: typeof raw.timestamp === "string" ? raw.timestamp : null,
-    }))
-    .filter((message) => message.text)
-    .filter((message) => !isLocalCommandRecord(message.text));
+    .map(({ text, blockIndex }) => claudeTextMessage(raw, text, blockIndex,
+      { role, lineIndex, commands, isLocalCommandOutput }))
+    .filter(Boolean);
 }
 
 function safeToolResult(content) {
@@ -76,7 +122,12 @@ function safeToolResult(content) {
   return displaySafeToolInput(content && typeof content === "object" ? content : {});
 }
 
-export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0 } = {}) {
+export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0, commands } = {}) {
+  const compact = claudeCompactionFromRecord(raw);
+  if (compact) return [{
+    messageId: compact.eventId || stableMessageId(raw, lineIndex, "event", 0, "context_compacted"),
+    role: "event", createdAt: raw.timestamp || null, event: compact,
+  }];
   const isLocalCommandOutput = raw?.type === "system" && raw?.subtype === "local_command_output";
   const role = raw?.type === "assistant" || isLocalCommandOutput
     ? "assistant"
@@ -86,19 +137,15 @@ export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0 } = 
   if (!role) return [];
   const content = isLocalCommandOutput ? raw.content : raw?.message?.content;
   if (!Array.isArray(content)) {
-    return claudeConversationMessagesFromRaw(raw, { lineIndex });
+    return claudeConversationMessagesFromRaw(raw, { lineIndex, commands });
   }
   const items = [];
   for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
     const block = content[blockIndex];
     if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
-      if (isLocalCommandRecord(block.text)) continue;
-      items.push({
-        messageId: stableMessageId(raw, lineIndex, role, blockIndex, block.text),
-        role,
-        text: block.text.trim(),
-        createdAt: typeof raw.timestamp === "string" ? raw.timestamp : null,
-      });
+      const message = claudeTextMessage(raw, block.text, blockIndex,
+        { role, lineIndex, commands, isLocalCommandOutput });
+      if (message) items.push(message);
     }
     if (raw.type === "assistant" && block?.type === "tool_use") {
       items.push({

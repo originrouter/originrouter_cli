@@ -37,10 +37,17 @@ import {
  */
 export const DEVICE_E2EE_SESSION_RESET_TYPE = "e2ee.sessions.reset";
 
+const WORKSPACE_REPLIES = new Map([
+  ["agent.workspace.browse", "agent.workspace.page"],
+  ["agent.workspace.list", "agent.workspace.list.result"],
+  ["agent.workspace.trust", "agent.workspace.trust.result"],
+]);
+
 export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   "agent.control.subscribe",
   "agent.interactions.snapshot.request",
   "agent.interactions.snapshot",
+  "agent.interactions.delivery",
   "agent.interaction.requested",
   "agent.interaction.resolve",
   "agent.interaction.result",
@@ -61,11 +68,15 @@ export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   "agent.inquiry.page",
   "agent.message",
   "agent.message.result",
+  "agent.command",
+  "agent.command.result",
   "agent.stream.event",
   "agent.mode.set",
   "agent.model.set",
   "agent.effort.set",
   "agent.autonomy.set",
+  "agent.subagents.request",
+  "agent.subagents.result",
   "agent.workspace.browse",
   "agent.workspace.page",
   "agent.workspace.list",
@@ -234,6 +245,7 @@ export class DeviceE2eeRelayTransport {
     this.credentialProvider = credentialProvider;
     this.sessions = new Map();
     this.routes = new Map();
+    this.requestOrigins = new WeakMap();
     // A route key historically pointed at one E2EE session. Keep that
     // compatibility lookup for request/response traffic, but retain all
     // recently subscribed control sessions so live agent events can be
@@ -549,7 +561,33 @@ export class DeviceE2eeRelayTransport {
     let session = this.sessions.get(envelope.session_id);
     let opened;
     if (session) {
-      opened = session.open(envelope);
+      if (session.isReplay(envelope)) {
+        // Delivery is at-least-once in places — the offline queue redelivers
+        // an item whose post-send removal never happened, for one. The
+        // duplicate is not a gap, so it must not be answered with a reset:
+        // both sides actually agree about the session, and resetting it
+        // would only cost a handshake.
+        return null;
+      }
+      try {
+        opened = session.open(envelope);
+      } catch (error) {
+        // The envelope claims a session both sides hold, but the two halves
+        // no longer agree about it — most visibly a sequence the counter
+        // does not expect. Failing quietly leaves every later envelope
+        // failing the same way: the conversation wedges until `shouldRekey`
+        // ages the session out half an hour later. Treat it like the
+        // forgotten-session case below: drop the half and answer, so the
+        // peer drops its side and the next request opens clean at
+        // sequence 0.
+        this._discardSession(session.sessionId);
+        await this._announceSessionReset(
+          envelope.source_device_id,
+          envelope.session_id,
+          error,
+        );
+        return null;
+      }
     } else {
       const peer = await this._peer(
         envelope.source_device_id,
@@ -593,6 +631,12 @@ export class DeviceE2eeRelayTransport {
       this.routes.delete(key);
       this.routes.set(key, session.sessionId);
     }
+    if (payload.type === "agent.launch.request" && payload.watchSession === true &&
+        text(payload.sessionId) && text(payload.sessionId) === text(envelope.routing?.session_id)) {
+      // Launch may produce events before the requesting App can open the
+      // transcript. Its authenticated request is also its initial interest.
+      this._rememberSubscribers([text(payload.sessionId)], session.sessionId);
+    }
     if (payload.type === "agent.control.subscribe") {
       // Subscribers are remembered against every route key — the request id is
       // how a reply addressed to this poll is routed back, so it stays.
@@ -620,6 +664,17 @@ export class DeviceE2eeRelayTransport {
       await this._deliverGroupKey(payload, session, sessionIds);
     }
     this._pruneRoutes();
+    const workspaceReply = WORKSPACE_REPLIES.get(payload.type);
+    if (workspaceReply) {
+      // Keep the verified recipient with the request even when a socket
+      // reconnect clears the session and routing maps before I/O finishes.
+      this.requestOrigins.set(payload, {
+        responseType: workspaceReply,
+        sessionId: session.sessionId,
+        localKeyId: localIdentity.public_identity.key_id,
+        peer: session.peer,
+      });
+    }
     // Keep the origin metadata internal to the daemon. It is deliberately
     // non-wire and is removed by callers that forward business payloads.
     return Object.defineProperties(payload, {
@@ -755,7 +810,7 @@ export class DeviceE2eeRelayTransport {
     }
   }
 
-  async send(type, payload = {}) {
+  async send(type, payload = {}, { replySessionId } = {}) {
     const localIdentity = this._refreshLocalIdentity();
     if (!PROTECTED_DEVICE_MESSAGE_TYPES.has(type)) {
       return this.relayClient.send(type, payload);
@@ -764,6 +819,15 @@ export class DeviceE2eeRelayTransport {
     const keys = routeKeys(wirePayload);
     const explicitTargetDeviceId = text(wirePayload.targetDeviceId)
       || text(wirePayload.target_device_id);
+    if (replySessionId) {
+      // A correlated reply belongs to the requesting peer even when another
+      // viewer has since used the same request ID. Reuse that pairwise channel.
+      const original = this.sessions.get(replySessionId);
+      if (!original || !explicitTargetDeviceId || original.peer.device_id !== explicitTargetDeviceId) {
+        throw new Error("The requesting E2EE session is no longer available");
+      }
+      return this._sendOnSession(original, type, wirePayload);
+    }
     // An explicit target is authoritative. Without this guard, a conflict
     // response carrying both sessionId and targetDeviceId could be sent to
     // whichever App most recently refreshed the session route.
@@ -797,6 +861,38 @@ export class DeviceE2eeRelayTransport {
       throw error;
     }
     return this._sendOnSession(session, type, wirePayload);
+  }
+
+  async replyToWorkspaceRequest(request, type, payload) {
+    const origin = this.requestOrigins.get(request);
+    if (origin?.responseType !== type) {
+      throw new Error("Workspace reply requires an authenticated request");
+    }
+    const deadline = Date.now() + 8_000;
+    const sendReply = async ({ fresh = false } = {}) => {
+      if (this.relayClient.waitForEventSocket
+          && !await this.relayClient.waitForEventSocket(Math.max(0, deadline - Date.now()))) {
+        return { accepted: false, reason: "relay_disconnected" };
+      }
+      const local = this._refreshLocalIdentity();
+      if (local.public_identity.key_id !== origin.localKeyId) {
+        return { accepted: false, reason: "local_key_changed" };
+      }
+      let session = fresh ? null : this.sessions.get(origin.sessionId);
+      if (!session) {
+        session = DeviceE2eeSession.initiate({ local, peer: origin.peer });
+        this.sessions.set(session.sessionId, session);
+        this._pruneSessions();
+      }
+      return this._sendOnSession(session, type, payload, { webSocketOnly: true });
+    };
+    const result = await sendReply();
+    const delivery = result?.data || result;
+    if (delivery?.accepted === false && Date.now() < deadline
+        && ["relay_disconnected", "relay_send_failed", "e2ee_session_cleared"].includes(delivery.reason)) {
+      return sendReply({ fresh: true });
+    }
+    return result;
   }
 
   async sendAcknowledged(type, payload = {}) {
@@ -839,10 +935,13 @@ export class DeviceE2eeRelayTransport {
     return session;
   }
 
-  async _sendOnSession(session, type, wirePayload) {
+  async _sendOnSession(session, type, wirePayload, sendOptions) {
     const previous = this.sendTails.get(session.sessionId) || Promise.resolve();
     const operation = previous.then(async () => {
       const cache = await this._ensureDirectoryFresh();
+      if (sendOptions?.webSocketOnly && !this.sessions.has(session.sessionId)) {
+        return { accepted: false, reason: "e2ee_session_cleared" };
+      }
       const currentPeer = currentCachedDeviceIdentity(cache, session.peer.device_id);
       if (currentPeer?.trust_status !== "trusted"
           || currentPeer.key_id !== session.peer.key_id) {
@@ -860,7 +959,7 @@ export class DeviceE2eeRelayTransport {
         directory_head: deviceE2eeDirectoryHead(cache),
       };
       const envelope = session.seal(type, wirePayload, { routing });
-      const result = await this.relayClient.sendEnvelope(envelope);
+      const result = await this.relayClient.sendEnvelope(envelope, sendOptions);
       const delivery = result?.data || result || {};
       if (delivery.accepted === false) {
         this._discardSession(session.sessionId);

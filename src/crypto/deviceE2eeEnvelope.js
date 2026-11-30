@@ -386,6 +386,35 @@ export class DeviceE2eeSession {
     return this._openVerified(envelope);
   }
 
+  /**
+   * Whether this envelope is an exact replay of one already opened — every
+   * session-binding field matches and the sequence is below the expected
+   * next one. A replay carries no new information and no danger: delivery is
+   * at-least-once in places (an offline queue that redelivers after a flush
+   * crash, a relay retry), and the duplicate must be dropped quietly rather
+   * than mistaken for the sequence gap that means the two sides disagree
+   * about the session. A forged frame with a low sequence reads the same
+   * way, and dropping it is also the correct answer to that.
+   */
+  isReplay(envelope) {
+    if (!envelope) return false;
+    if (envelope.session_id !== this.sessionId
+        || envelope.ephemeral_public_key !== this.ephemeralPublicKey
+        || envelope.source_device_id !== this.peer.device_id
+        || envelope.target_device_id !== this.local.public_identity.device_id
+        || envelope.sender_key_id !== this.peer.key_id
+        || envelope.recipient_key_id !== this.local.public_identity.key_id
+        || envelope.epoch !== this.peer.epoch) {
+      return false;
+    }
+    const expectedDirection = this.initiator ? "response" : "request";
+    if (envelope.direction !== expectedDirection) return false;
+    const expected = envelope.direction === "request"
+      ? this.nextRequestReceive
+      : this.nextResponseReceive;
+    return Number.isInteger(envelope.sequence) && envelope.sequence < expected;
+  }
+
   _openVerified(envelope) {
     const expected = envelope.direction === "request"
       ? this.nextRequestReceive

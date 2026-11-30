@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import test from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mapCodexNotification } from "../src/adapters/codex/eventMapper.js";
 
 import {
   CodexJsonlScanner,
@@ -57,6 +59,69 @@ assert.deepEqual(
 );
 
 const settingsEvent = mapCodexJsonLine(JSON.stringify(lines[0]), 0)[0];
+
+const compactRollout = join(mkdtempSync(join(tmpdir(), "codex-compaction-")), "session.jsonl");
+const compactItem = { type: "ContextCompaction", id: "compact-1" };
+writeFileSync(compactRollout, [
+  { type: "compacted", payload: { replacement_history: ["private summary"] } },
+  { type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", item: compactItem } },
+  { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1" } },
+].map(JSON.stringify).join("\n") + "\n");
+const projectedCompactions = readCodexConversationHistory(compactRollout).messages
+  .filter(message => message.event?.activity === "context_compacted");
+const realTimeCompaction = mapCodexNotification("item/completed", {
+  turnId: "turn-1", item: { ...compactItem, type: "contextCompaction" },
+})[0];
+assert.equal(projectedCompactions.length, 1);
+assert.equal(projectedCompactions[0].messageId, realTimeCompaction.eventId);
+assert.equal(projectedCompactions[0].event.operationId, realTimeCompaction.operationId);
+assert.ok(!JSON.stringify(projectedCompactions).includes("private summary"));
+
+test("a raw compaction at EOF is emitted once and a late item replaces it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-compaction-eof-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const turnId of [undefined, "turn-1"]) {
+    const path = join(root, `${turnId}.jsonl`);
+    let now = 0;
+    const scanner = new CodexJsonlScanner({ cwd: root, startedAt: 0, now: () => now });
+    scanner.transcriptPath = path;
+    writeFileSync(path, JSON.stringify({ type: "compacted", payload: { turn_id: turnId } }) + "\n");
+    assert.deepEqual(scanner.scan(), []);
+    now = 1000;
+    const [fallback] = scanner.scan();
+    assert.equal(fallback.phase, "completed");
+    assert.deepEqual(scanner.scan(), []);
+    appendFileSync(path, JSON.stringify({ type: "event_msg", payload: {
+      type: "item_completed", turn_id: "turn-1", item: compactItem,
+    } }) + "\n");
+    const [canonical] = scanner.scan();
+    assert.equal(canonical.eventId, realTimeCompaction.eventId);
+    assert.equal(canonical.replacesOperationId, fallback.operationId || fallback.eventId);
+    assert.deepEqual(readCodexConversationHistory(path).messages.map(item => item.messageId), [canonical.eventId]);
+  }
+  const [legacy] = mapCodexNotification("thread/compacted", { turnId: "turn-1" });
+  assert.equal(legacy.phase, "completed");
+  assert.equal(legacy.operationId, "codex_compact_turn_turn-1");
+});
+
+test("Codex review items produce one event per phase with identical live and history IDs", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-review-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "review.jsonl");
+  const reviewItems = [
+    { type: "enteredReviewMode", id: "review-start", review: "review the diff" },
+    { type: "exitedReviewMode", id: "review-end", review: "one finding" },
+  ];
+  const turnId = "review-turn";
+  const live = reviewItems.flatMap(item => ["item/started", "item/completed"]
+    .flatMap(method => mapCodexNotification(method, { turnId, item })));
+  writeFileSync(path, reviewItems.flatMap(item => ["item_started", "item_completed"].map(type => ({
+    type: "event_msg", payload: { type, turn_id: turnId,
+      item: { ...item, type: item.type[0].toUpperCase() + item.type.slice(1) } },
+  }))).map(JSON.stringify).join("\n") + "\n");
+  assert.deepEqual(live.map(event => event.type), ["review.started", "review.completed"]);
+  assert.deepEqual(readCodexConversationHistory(path).messages.map(item => item.messageId), live.map(event => event.eventId));
+});
 for (const [itemType, expectedType] of [["UserMessage", "user.text"], ["AgentMessage", "agent.text"]]) {
   const events = mapCodexJsonLine(JSON.stringify({
     type: "event_msg", payload: { type: "item_completed", item: { type: itemType, content: [{ type: "text", text: "visible" }] } },

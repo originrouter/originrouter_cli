@@ -226,7 +226,7 @@ test('Codex submits multiline chat as one paste and requires the matching native
   const message = '/Users/example/a file\n第二行';
   const received = adapter.submitRemoteMessage(terminal, message);
   const params = { threadId: 'main', input: [{ type: 'text', text: message }] };
-  adapter.observeSubmissionRequest({ id: 1, params: { ...params, threadId: 'sub' } });
+  adapter.observeSubmissionRequest({ id: 1, params: { threadId: 'sub', input: [{type:'text', text:'local child message'}] } });
   adapter.observeSubmissionRequest({ id: 2, params: { ...params, input: [{ type: 'text', text: 'old' }] } });
   assert.equal(adapter.submission.requestId, undefined);
   adapter.observeSubmissionRequest({ id: 3, params });

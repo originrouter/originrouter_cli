@@ -239,6 +239,7 @@ export class DeviceE2eeLocalGateway {
         canonicalJson(trusted[key] ?? null) === canonicalJson(value ?? null));
     let trustContext;
     let localAccessKeyBinding = "";
+    let serverProof;
     if (method === AUTH_DEVICE_SIGNATURE) {
       if (!deviceE2eeDirectoryCacheState(cache).usable) {
         const error = new Error("cached device trust state is too old");
@@ -268,6 +269,9 @@ export class DeviceE2eeLocalGateway {
         throw error;
       }
       localAccessKeyBinding = accessKeyBinding(token);
+      serverProof = createHmac("sha256", token)
+        .update(`originrouter/local-e2ee-server-proof/v1\n${canonicalJson(pending.challenge)}`)
+        .digest("base64url");
       // Explicit access-key pairing is the offline/local-deployment path.
       // The HMAC authenticates the self-signed App identity without
       // granting it any account or Relay trust.
@@ -286,6 +290,7 @@ export class DeviceE2eeLocalGateway {
     return {
       accepted: true,
       auth_method: method,
+      ...(serverProof ? { server_proof: serverProof } : {}),
       trust_context: trustContext,
       app_device_id: appIdentity.device_id,
       app_key_id: appIdentity.key_id,
@@ -293,11 +298,11 @@ export class DeviceE2eeLocalGateway {
     };
   }
 
-  handleEnvelope(envelope, { localPort }) {
+  handleEnvelope(envelope, { localPort, localAddress }) {
     const sessionId = String(envelope?.session_id || "");
     const previous = this.inboundTails.get(sessionId) || Promise.resolve();
     const operation = previous.then(() =>
-      this._handleEnvelopeSerial(envelope, { localPort }));
+      this._handleEnvelopeSerial(envelope, { localPort, localAddress }));
     const tail = operation.catch(() => {});
     this.inboundTails.set(sessionId, tail);
     return operation.finally(() => {
@@ -307,7 +312,7 @@ export class DeviceE2eeLocalGateway {
     });
   }
 
-  async _handleEnvelopeSerial(envelope, { localPort }) {
+  async _handleEnvelopeSerial(envelope, { localPort, localAddress }) {
     this._prune();
     const localIdentity = this._refreshLocalIdentity();
     const sessionId = String(envelope?.session_id || "");
@@ -381,12 +386,15 @@ export class DeviceE2eeLocalGateway {
     if (body && Buffer.byteLength(body) > MAX_RPC_BODY_BYTES) {
       throw new Error("local RPC body too large");
     }
-    const url = new URL(`http://127.0.0.1:${localPort}${path}`);
+    const host = localAddress || "127.0.0.1";
+    const url = new URL(`http://${host.includes(":") ? `[${host}]` : host}:${localPort}`);
+    url.pathname = path;
     for (const [key, value] of Object.entries(rpc.query || {})) {
       if (value != null) url.searchParams.set(key, String(value));
     }
     const response = await this.fetchFn(url, {
       method,
+      redirect: "error",
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${token}`,
