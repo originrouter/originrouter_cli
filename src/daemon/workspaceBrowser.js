@@ -112,7 +112,20 @@ export async function browseAgentWorkspaces({
   };
   const prefix = location.prefix.toLocaleLowerCase();
   const showHidden = prefix.startsWith(".");
-  const children = await readdir(location.currentPath, { withFileTypes: true });
+  // A directory the process can enter but not list is still a location the
+  // reader can pick: the picker descends into it before asking for access,
+  // and the trust/authorization flow is what verifies the content. Degrade to
+  // an empty page marked with the OS error instead of failing the request,
+  // or a protected folder could never be entered, let alone authorized.
+  let children;
+  let listError = null;
+  try {
+    children = await readdir(location.currentPath, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== "EACCES" && error?.code !== "EPERM") throw error;
+    children = [];
+    listError = error.code;
+  }
   const entries = [];
   for (const child of children) {
     if (!showHidden && child.name.startsWith(".")) continue;
@@ -159,6 +172,7 @@ export async function browseAgentWorkspaces({
     parent_path: parent === location.currentPath ? "" : parent,
     query: location.prefix,
     current_workspace: publicWorkspace(current.workspace, current.readiness),
+    list_error: listError,
     entries: pageEntries,
     truncated: entries.length > pageEntries.length,
   };

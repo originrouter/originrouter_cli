@@ -12,7 +12,7 @@ function daemonEndpoint(stateDir) {
   return { baseUrl, token };
 }
 
-async function request(endpoint, method, path, body = null) {
+async function request(endpoint, method, path, body = null, { timeoutMs = 3000 } = {}) {
   const response = await fetch(`${endpoint.baseUrl}${path}`, {
     method,
     headers: {
@@ -20,10 +20,18 @@ async function request(endpoint, method, path, body = null) {
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(3000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!response.ok)
-    throw new Error(`local agent bridge HTTP ${response.status}`);
+  if (!response.ok) {
+    let detail = null;
+    try {
+      detail = await response.json();
+    } catch {}
+    const error = new Error(detail?.error || `local agent bridge HTTP ${response.status}`);
+    if (detail?.reason) error.code = String(detail.reason);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -172,6 +180,25 @@ export class LocalAgentBridgeClient {
   // The conversation the daemon resolved for this run, when it knows one.
   get resolvedConversationId() {
     return String(this.registeredSession?.conversation_id || "").trim();
+  }
+
+  // Ask the local daemon's managed supervisor to spawn a fresh session (used
+  // by managed `/clear` so the cleared conversation gets its own session and
+  // conversation identity rather than mutating this run in place).
+  async launchManagedSession(payload) {
+    if (this.closed || !(await this.connect())) {
+      const error = new Error("local agent bridge unavailable");
+      error.code = "bridge_unavailable";
+      throw error;
+    }
+    const response = await request(
+      this.endpoint,
+      "POST",
+      "/agent/local/launch",
+      payload,
+      { timeoutMs: 10_000 },
+    );
+    return response?.launch || response?.data?.launch || null;
   }
 
   // Unlike normal events, output samples are never persisted or replayed:

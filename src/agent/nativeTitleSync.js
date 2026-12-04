@@ -1,4 +1,4 @@
-import { exchangeNativeTitles, redactAgentActivityText } from "./bridgeReporter.js";
+import { catalogMemoryAllowed, exchangeNativeTitles, redactAgentActivityText } from "./bridgeReporter.js";
 import { nativeTitleProvider } from "./nativeTitleProvider.js";
 import { accountSelectionRoot, activeAccountStateDir } from "../persistence/accounts.js";
 
@@ -29,6 +29,10 @@ export function createNativeTitleSync({ catalog, registry, exchange = exchangeNa
     for (const entry of batch) add(catalog.nativeTitleRowById(entry.conversation_id));
     const byNative = new Map([...rows.values()].map(row => [row.agent_type + ":" + row.native_session_id, row]));
     const provider = providerFactory();
+    const consent = page.memory_consent;
+    const canShareTitle = (row) => consent && catalogMemoryAllowed({
+      ok: true, enabled: consent.enabled, pausedIntervals: consent.paused_intervals_ms,
+    }, row.created_at, row.last_activity_at);
     const applyNative = async (row, title, revision) => {
       const facts = registry?.sessionFacts(row.session_id);
       const liveCodex = row.agent_type === "codex" && facts?.attached && facts.runtime === "codex-app-server";
@@ -50,9 +54,11 @@ export function createNativeTitleSync({ catalog, registry, exchange = exchangeNa
     const observation = async row => {
       const native = await provider.read(row).catch(() => null);
       const confirmed = Boolean(row.title_sync_pending && native?.title === row.title);
+      const canShare = canShareTitle(row);
       return { agent_type: row.agent_type, native_session_id: row.native_session_id,
-        revision: row.title_revision, requested_title: row.local_title_request || "", confirmed, explicit: Boolean(native?.explicit),
-        title: native?.title === row.title && row.title_revision > 0 ? row.title : redactAgentActivityText(native?.title || "", 191) };
+        revision: row.title_revision, requested_title: canShare ? row.local_title_request || "" : "",
+        confirmed, explicit: canShare && Boolean(native?.explicit),
+        title: confirmed ? row.title : canShare ? redactAgentActivityText(native?.title || "", 191) : "" };
     };
     try {
       if (!online) {
@@ -78,7 +84,9 @@ export function createNativeTitleSync({ catalog, registry, exchange = exchangeNa
       for (const state of response.states) {
         if (!current()) return;
         const row = byNative.get(state.agent_type + ":" + state.native_session_id);
-        if (!row || !Number.isSafeInteger(state.revision) || state.revision <= 0
+        if (!row || (!state.pending && !canShareTitle(row)
+            && !(row.title_sync_pending && state.title === row.title))
+            || !Number.isSafeInteger(state.revision) || state.revision <= 0
             || typeof state.title !== "string" || !catalog.applyCloudTitle(row, state) || !state.pending) continue;
         const target = { ...row, local_title_request: "", title: state.title, title_revision: state.revision, title_sync_pending: true };
         let receipt = await observation(target);

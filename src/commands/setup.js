@@ -6,9 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { inheritSystemProxyEnv } from "../utils/systemProxy.js";
 import {
+  detectClaudeAgentSdkAvailability,
   detectCliAvailability,
   runCapture,
 } from "../utils/detect.js";
+import {
+  detectWindowsGitBash,
+  verifyPackageIntegrity,
+} from "../utils/installIntegrity.js";
+import { buildUpdateInstallerEnv, healMissingPlatformPackages } from "../update/coordinator.js";
 import { handleServiceCommand, isServiceInstalled, waitForLocalApiReady } from "./service.js";
 import { ProxyManager } from "../proxy/manager.js";
 import { ensureStateDir } from "../persistence/state.js";
@@ -60,7 +66,14 @@ async function runInstaller(installer) {
   const env = installerEnvironment(installer);
   if (installer.kind === "npm") {
     const command = process.platform === "win32" ? "npm.cmd" : "npm";
-    return runProcess(command, ["install", "--global", installer.packageName], { env });
+    const npmEnv = buildUpdateInstallerEnv(env);
+    let result = await runProcess(command, ["install", "--global", "--include=optional", installer.packageName], { env: npmEnv });
+    if (!result.ok && !result.signal) {
+      console.log(`Retrying ${installer.label} installation after transient failure...`);
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      result = await runProcess(command, ["install", "--global", "--include=optional", installer.packageName], { env: npmEnv });
+    }
+    return result;
   }
   if (installer.kind === "brew") {
     return runProcess("brew", installer.args, { env });
@@ -150,8 +163,9 @@ export async function verifySetupEnvironment({ includeProxy = true, includeAgy =
   const stateDir = ensureStateDir();
   const serviceInstalled = isServiceInstalled();
   const proxy = new ProxyManager({ stateDir });
-  const [claude, codex, python, serviceReady, proxyReady] = await Promise.all([
+  const [claude, claudeSdk, codex, python, serviceReady, proxyReady] = await Promise.all([
     detectCliAvailability("claude"),
+    detectClaudeAgentSdkAvailability(),
     detectCliAvailability("codex"),
     managedPythonStatus(stateDir),
     serviceInstalled
@@ -164,9 +178,26 @@ export async function verifySetupEnvironment({ includeProxy = true, includeAgy =
     : { ok: false };
   const checks = [
     { name: "Claude Code", ok: claude.available, detail: claude.version || "not available on PATH" },
+    {
+      name: "Claude Code SDK",
+      ok: claudeSdk.available,
+      detail: claudeSdk.available
+        ? claudeSdk.detail
+        : `${claudeSdk.detail || "native binary missing"} — run \`originrouter update --repair\``,
+    },
     { name: "Codex", ok: codex.available && codexAppServer.ok, detail: !codex.available ? "not available on PATH" : codexAppServer.ok ? (codex.version || "installed") : "app-server is unavailable" },
     { name: "Background service", ok: serviceInstalled && serviceReady, detail: !serviceInstalled ? "not installed" : serviceReady ? "installed and running" : "installed but not ready" },
   ];
+  const gitBash = detectWindowsGitBash();
+  if (gitBash.applicable) {
+    checks.splice(2, 0, {
+      name: "Git Bash (Windows)",
+      ok: gitBash.available,
+      detail: gitBash.available
+        ? gitBash.path
+        : "not found — required by Claude Code on Windows (install via `winget install --id Git.Git -e` or https://git-scm.com/downloads/win)",
+    });
+  }
   if (includeAgy) {
     const agy = await detectCliAvailability("agy");
     const acp = agy.available ? await runCapture("agy", ["acp", "--help"], { timeoutMs: 4000 }) : { ok: false };
@@ -289,6 +320,49 @@ export async function handleSetupCommand(args = []) {
       console.log("Setup cancelled.");
       process.exitCode = 2;
       return;
+    }
+
+    if (!dryRun) {
+      const integrity = verifyPackageIntegrity(undefined, {
+        loadNative: false,
+        allowFallbackClaude: false,
+      });
+      if (!integrity.ok && integrity.missingPackages.length > 0) {
+        console.log(`\nRestoring missing runtime package(s): ${integrity.missingPackages.join(", ")}...`);
+        try {
+          const heal = await healMissingPlatformPackages({
+            packageRoot: undefined,
+            prefixDir: integrity.healPrefixDir,
+            command: "npm",
+            env: buildUpdateInstallerEnv(process.env, { clearNpmPrefix: true }),
+          });
+          if (heal.healed) {
+            console.log("✓ Runtime platform packages restored.");
+          } else {
+            console.error(`✗ Runtime platform packages still incomplete: ${heal.integrity?.summary || "unknown error"}`);
+            process.exitCode = 1;
+          }
+        } catch (error) {
+          console.error(`✗ Failed to restore missing runtime package(s): ${error.message || error}`);
+          process.exitCode = 1;
+        }
+      }
+      if (currentPlatform === "win32" && !detectWindowsGitBash().available) {
+        const winget = await runCapture("winget", ["--version"], { timeoutMs: 4000 });
+        if (winget.ok) {
+          console.log("\nInstalling Git for Windows (required by Claude Code on Windows)...");
+          const gitInstall = await runProcess(
+            "winget",
+            ["install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements"],
+            { env: inheritSystemProxyEnv(process.env) },
+          );
+          if (gitInstall.ok) {
+            console.log("✓ Git for Windows installed.");
+          } else {
+            console.error("✗ Automatic Git for Windows installation did not complete. Install from https://git-scm.com/downloads/win.");
+          }
+        }
+      }
     }
 
     if (installAgents && !dryRun) {

@@ -27,6 +27,44 @@ const LIVE_STATUSES = new Set([
   "waiting_device",
 ]);
 
+const RENDERABLE_HISTORY_EVENT_TYPES = new Set([
+  "user.text",
+  "user_message",
+  "agent.text",
+  "agent_message",
+  "agent.thinking",
+  "agent.tool_call.start",
+  "agent.tool_call.end",
+  "tool_call",
+  "exec_command_begin",
+  "exec_command_end",
+  "patch_apply_begin",
+  "patch_apply_end",
+  "plan.updated",
+  "agent.subagent.started",
+  "agent.subagent.interacted",
+  "agent.subagent.interrupted",
+  "agent.subagent.completed",
+  "agent.interaction.requested",
+  "approval_requested",
+  "interaction_requested",
+  "agent.interaction.auto_resolved",
+]);
+
+export function hasRenderableHistoryMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  return messages.some((msg) => {
+    if (!msg || typeof msg !== "object") return false;
+    const role = safeText(msg.role, 32).trim().toLowerCase();
+    if (role === "user" || role === "assistant") {
+      return String(msg.text ?? msg.content ?? "").trim().length > 0;
+    }
+    const event = msg.event && typeof msg.event === "object" ? msg.event : msg;
+    const type = safeText(event.type || event.eventType || event.event_type, 96).trim();
+    return RENDERABLE_HISTORY_EVENT_TYPES.has(type);
+  });
+}
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -160,6 +198,7 @@ function resolveTurnState(session, publicStatus) {
     return publicStatus;
   }
   if (publicStatus === "waiting_device") return "waiting_device";
+  if (publicStatus === "starting") return "starting";
   // A process that is gone cannot own a turn, whatever the latch last saw.
   if (publicStatus !== "running") return "idle";
   const latched = safeText(session?.turnState, 32);
@@ -427,6 +466,113 @@ export class ExternalAgentRegistry {
     };
   }
 
+  registerLaunching(payload) {
+    const sessionId = safeText(payload?.sessionId, 64);
+    if (!sessionId) throw new Error("sessionId is required");
+    const existing = this.sessions.get(sessionId);
+    // If the child process already registered before the supervisor finished
+    // bookkeeping, never downgrade the live session back to `starting`.
+    if (existing) return this.project(existing);
+    this.catalog?.requireUndeletedIdentity?.({ ...payload, sessionId });
+    const nowMs = this.now();
+    const agent = safeText(payload?.agent, 32) || "unknown";
+    const conversationId = safeText(payload?.conversationId, 96) || sessionId;
+    const syncStreamId = randomUUID();
+    const events = [];
+    const eventIds = new Set();
+    let eventSequence = 0;
+    const initialMessage = String(payload?.initialMessage || "").trim();
+    if (initialMessage && !payload?.isResume) {
+      eventSequence = 1;
+      this.eventCursor += 1;
+      const launchEventId = `local-message-launch:${sessionId}`;
+      events.push({
+        eventId: launchEventId,
+        sessionId,
+        type: "user.text",
+        provider: agent,
+        text: initialMessage,
+        localSequence: eventSequence,
+        syncStreamId,
+        localCursor: this.eventCursor,
+        createdAt: Math.floor(nowMs / 1000),
+      });
+      eventIds.add(launchEventId);
+    }
+    const session = {
+      sessionId,
+      sessionKind: isCollaborationSessionPayload({ ...payload, sessionId })
+        ? "collaboration" : "interactive",
+      agent,
+      runtime: safeText(payload?.runtime, 64),
+      supportsSubagentInput: false,
+      supportsRuntimeRecovery: false,
+      supportsDeviceTools: false,
+      title: safeText(payload?.title, 191) || defaultConversationTitle(agent || "Agent"),
+      deviceId: safeText(payload?.deviceId, 191),
+      deviceName: safeText(payload?.deviceName, 191),
+      cwd: safeText(payload?.cwd, 1024),
+      pid: Number(payload?.pid) || null,
+      status: "starting",
+      launching: true,
+      conversationId,
+      conversationLabel: conversationId,
+      nativeSessionId: safeText(payload?.nativeSessionId, 191),
+      transcriptPath: "",
+      startedAt: nowIso(),
+      lastSeenAtMs: nowMs,
+      attached: true,
+      attachedAtMs: nowMs,
+      detachedAtMs: null,
+      events,
+      eventIds,
+      eventSequence,
+      syncStreamId,
+      commands: [],
+      commandMenu: [],
+      promptCapabilities: {},
+      usage: null,
+      commandSequence: 0,
+      commandStreamId: `local_commands_${randomUUID()}`,
+      pendingInteractions: new Set(),
+      pendingInteractionRequests: new Map(),
+      pendingInteractionKinds: new Map(),
+      mode: "default",
+      modeControl: "unsupported",
+      availableModes: [],
+      model: null,
+      modelProvider: null,
+      modelSource: payload?.nativeConfig === true || agent === "agy" ? "native" : "device",
+      modelControl: "unsupported",
+      availableModels: [],
+      effort: null,
+      effortControl: "unsupported",
+      availableEfforts: [],
+      autonomyRevision: 0,
+      autonomyProfile: safeText(payload?.autonomyProfile || payload?.permissionProfile, 32) || "manual",
+      autonomyControl: "unsupported",
+      availableAutonomyProfiles: [],
+      allowedAutonomyScopes: [],
+      availableAutonomyScopes: [],
+      approvalPolicy: null,
+      aiReviewPolicy: null,
+      autonomyStatus: null,
+      controlResults: new Map(),
+      approvalPolicyCapabilities: null,
+      detailProfile: "concise",
+      detailSource: "builtin_default",
+      currentStep: "Starting",
+      turnState: "starting",
+    };
+    this.sessions.set(sessionId, session);
+    const projected = this.project(session);
+    this.notify("registered", sessionId, {
+      ...payload,
+      session: projected,
+    });
+    return projected;
+  }
+
   register(payload) {
     const sessionId = safeText(payload?.sessionId, 64);
     if (!sessionId) throw new Error("sessionId is required");
@@ -612,9 +758,10 @@ export class ExternalAgentRegistry {
         safeText(payload?.detailSource, 32) ||
         existing?.detailSource ||
         "builtin_default",
-      currentStep: conversationChanged
+      currentStep: conversationChanged || existing?.launching
         ? "Running locally"
         : existing?.currentStep || "Running locally",
+      launching: false,
       // Registration means a freshly attached Agent process, so no turn can be
       // in flight yet. Inheriting `running` here left a reconnected session
       // showing a stop button until the next terminal event arrived — which
@@ -1116,7 +1263,8 @@ export class ExternalAgentRegistry {
     const live = LIVE_STATUSES.has(status) && session.attached !== false;
     const transcriptPending = initialRead
       && live
-      && (history.messages || []).length === 0;
+      && !history.hasMore
+      && !hasRenderableHistoryMessages(history.messages);
     return {
       ...(this.runtimeTaskStore?.annotateHistory(sessionId, history) || history),
       ...(transcriptPending ? { transcriptPending: true } : {}),
@@ -1214,7 +1362,7 @@ export class ExternalAgentRegistry {
   expireStale() {
     const cutoff = this.now() - STALE_AFTER_MS;
     for (const session of this.sessions.values()) {
-      if (session.status === "running" && session.lastSeenAtMs < cutoff) {
+      if ((session.status === "running" || session.status === "starting") && session.lastSeenAtMs < cutoff) {
         session.status = "stopped";
         session.attached = false;
         session.detachedAtMs = this.now();
@@ -1251,9 +1399,14 @@ export class ExternalAgentRegistry {
       title_is_custom: Boolean(conversation?.title_is_custom),
       title_revision: conversation?.title_revision || 0,
       title_sync_pending: Boolean(conversation?.title_sync_pending),
-      ...(session.agent === "agy" && !conversation?.title_is_custom &&
-        looksLikePlaceholderTitle(conversation?.title || session.title, "agy")
-        ? { first_prompt_preview: redactAgentActivityText(conversation?.first_prompt_preview, 1024) }
+      ...(conversation?.first_prompt_preview
+        && (session.agent === "agy" || session.agent === "claude")
+        && conversation.agent_type === session.agent
+        && conversation.native_session_id === session.nativeSessionId
+        && !conversation.title_is_custom
+        && !conversation.title_revision
+        && looksLikePlaceholderTitle(conversation.title || session.title, session.agent)
+        ? { first_prompt_preview: redactAgentActivityText(conversation.first_prompt_preview, 1024) }
         : {}),
       summary: conversation?.summary || "",
       status,
@@ -1268,7 +1421,9 @@ export class ExternalAgentRegistry {
           ? "Waiting for input"
           : status === "running"
             ? session.currentStep
-            : "Stopped",
+            : status === "starting"
+              ? "Starting"
+              : "Stopped",
       last_activity_at: new Date(session.lastSeenAtMs).toISOString(),
       // Attachment is the authoritative presence fact. `status` describes the
       // turn; `attached` describes whether the Agent process is still here.
@@ -1378,7 +1533,7 @@ export class ExternalAgentRegistry {
 
   requireActive(sessionId) {
     const session = this.require(sessionId);
-    if (session.status !== "running") {
+    if (session.status !== "running" && session.status !== "starting") {
       const error = new Error("local agent session is not active");
       error.code = "SESSION_NOT_ACTIVE";
       throw error;

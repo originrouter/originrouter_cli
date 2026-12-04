@@ -365,3 +365,44 @@ test("a daemon that names no conversation leaves the runtime's own label alone",
     globalThis.fetch = originalFetch;
   }
 });
+
+test("launchManagedSession posts to /agent/local/launch and forwards error codes", async () => {
+  const originalFetch = globalThis.fetch;
+  const endpoint = { baseUrl: "http://127.0.0.1:7437", token: "test" };
+  let launchStatus = 200;
+  let launchBody = { ok: true, launch: { sessionId: "claude-fresh-2", accepted: true } };
+  const launchPayloads = [];
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith("/agent/local/launch")) {
+      launchPayloads.push(JSON.parse(options.body));
+      return new Response(JSON.stringify(launchBody), { status: launchStatus });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const client = new LocalAgentBridgeClient({
+    stateDir: "/tmp/originrouter-managed-clear-launch-test",
+    sessionId: "claude-old-1",
+    endpointProvider: () => endpoint,
+  });
+  try {
+    await client.start({ sessionId: "claude-old-1", agent: "claude" });
+    const launched = await client.launchManagedSession({
+      launchId: "clear-1",
+      sessionId: "claude-fresh-2",
+      agentType: "claude",
+    });
+    assert.equal(launched.sessionId, "claude-fresh-2");
+    assert.equal(launchPayloads.length, 1);
+    assert.equal(launchPayloads[0].launchId, "clear-1");
+
+    launchStatus = 409;
+    launchBody = { ok: false, error: "Workspace not trusted", reason: "WORKSPACE_NOT_TRUSTED" };
+    await assert.rejects(
+      () => client.launchManagedSession({ launchId: "clear-2", sessionId: "claude-fresh-3", agentType: "claude" }),
+      (error) => error.code === "WORKSPACE_NOT_TRUSTED" && /Workspace not trusted/.test(error.message),
+    );
+  } finally {
+    await client.close();
+    globalThis.fetch = originalFetch;
+  }
+});

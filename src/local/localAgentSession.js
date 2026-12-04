@@ -491,7 +491,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     // agy publishes the adopted state after the native identity update.
     if (agent !== 'agy') void sendTransientEvent(autonomyStatus());
   };
-  const observeNativeSessionId = (nextId, { transcriptPath = null } = {}) => {
+  const observeNativeSessionId = (nextId, { transcriptPath = null, source = null } = {}) => {
     const id = String(nextId || "").trim().slice(0, 191);
     if (!id) return null;
     if (id !== runNativeSessionId) {
@@ -520,6 +520,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       fromNativeSessionId: runNativeSessionId,
       toNativeSessionId: id,
       transcriptPath: transcriptPath || null,
+      source: typeof source === "string" && source.trim() ? source.trim() : null,
     };
     return conversationSwitch;
   };
@@ -1023,6 +1024,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           // provider ID needs a fresh run, even when the same PTY observed it.
           const switched = observeNativeSessionId(nextNativeSessionId, {
             transcriptPath: event.transcriptPath || null,
+            source: event.source || null,
           });
           if (switched) {
             if (!finalizing) void performHandover(switched);
@@ -1181,7 +1183,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     signalHandlers.clear();
   };
 
-  const finalizeSession = async ({ code, signal }) => {
+  const finalizeSession = async ({ code, signal, handover = null }) => {
     if (finalizing) return runtimeReporter.flush();
     finalizing = true;
     exited = true;
@@ -1202,7 +1204,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     if (agent === 'agy' && localAgentBridge) {
       const bridge = localAgentBridge;
       await bridge.sendEvent({ type: 'session.exited', provider: agent,
-        runtime: requestedRuntime || 'agy-pty', sessionId, code: code ?? null, signal: signal ?? null });
+        runtime: requestedRuntime || 'agy-pty', sessionId, code: code ?? null, signal: signal ?? null,
+        ...(handover ? { handover } : {}) });
       await bridge.close(signal ? 'stopped' : code === 0 ? 'completed' : 'failed');
       localAgentBridge = null;
     }
@@ -1255,6 +1258,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       sessionId,
       code: code ?? null,
       signal: signal ?? null,
+      ...(handover ? { handover } : {}),
     });
     await localAgentBridge?.close(signal ? "stopped" : "completed");
     localAgentBridge = null;
@@ -1319,12 +1323,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       // The agent may already be gone; the handover goes on either way.
     }
 
-    // Close this run, so the App sees it end rather than keep a live dot on
-    // a run whose process has gone.
-    await finalizeSession({ code: 0, signal: "SIGTERM" });
-
     // The conversation the reader asked for may be open somewhere else. We
-    // cannot open it too, so we go back to the one they came from.
+    // cannot open it too, so we go back to the one they came from. Resolve the
+    // target before finalizing so the old session's exit event can announce
+    // the exact successor run when the switch actually moved to a new session.
     const holder = (agent === 'agy' && liveThreadLockHolder(toNativeSessionId, { isAlive: agyProcessAlive })) || findLiveSession(toNativeSessionId, {
       excludePids: agentChildPid ? [agentChildPid] : [],
     });
@@ -1334,9 +1336,24 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       fromNativeSessionId,
       toNativeSessionId,
       transcriptPath: switchInfo.transcriptPath,
+      source: switchInfo.source || null,
       cwd,
       holder,
     });
+    const nextSessionId = target.reason === "target-open"
+      ? null
+      : `${agent}-${randomUUID().replaceAll("-", "")}`;
+    const handoverInfo = nextSessionId
+      ? {
+          nextSessionId,
+          reason: target.reason === "switch" && target.mode === "fresh" ? "clear" : target.reason,
+          mode: target.mode,
+        }
+      : null;
+
+    // Close this run, so the App sees it end rather than keep a live dot on
+    // a run whose process has gone.
+    await finalizeSession({ code: 0, signal: "SIGTERM", handover: handoverInfo });
 
     const note = target.reason === "target-open"
       ? conversationSwitchBlockedMessage({ holder: target.holder, agent })
@@ -1361,7 +1378,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       argv: rewriteResumeArgv(
         process.argv.slice(2),
         target.resumeNativeSessionId,
-        { managed: process.env.ORIGINROUTER_MANAGED_AGENT === '1' },
+        {
+          managed: process.env.ORIGINROUTER_MANAGED_AGENT === '1',
+          ...(nextSessionId ? { nextSessionId } : {}),
+        },
       ),
       ...(agent === 'agy' ? { env: handoverEnv } : {}),
       note,
@@ -1409,8 +1429,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         writeLocal: (data) => { terminalOutputPump.flush(); writeLocal(data); },
         localTerminalAttached: process.stdin.isTTY === true });
     } catch (error) {
-      if (agent === "codex") cleanup();
-      await reportStartupFailure(error);
+      try {
+        await reportStartupFailure(error);
+      } finally {
+        cleanup();
+      }
       throw error;
     }
   }
@@ -1597,8 +1620,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     },
   }).catch(async (error) => {
     restoreOuterTtyOutput();
-    if (agent === "codex") cleanup();
-    await reportStartupFailure(error);
+    try {
+      await reportStartupFailure(error);
+    } finally {
+      cleanup();
+    }
     throw error;
   });
   agentChildPid = started.pid ?? null;

@@ -593,4 +593,32 @@ assert.equal(
   assert.equal(adapter.pendingEvents[lastIdx].type, "agent.adapter.status");
 }
 
+// ClaudeAdapter SessionStart forwards source (e.g. "clear") and wakes event drain immediately.
+{
+  let hookOptions;
+  let readyCalls = 0;
+  const adapter = new ClaudeAdapter({
+    args: ["--print"],
+    hookServerFactory: async (options) => {
+      hookOptions = options;
+      return { port: 2, stop() {} };
+    },
+  });
+  await adapter.beforeStart({
+    sessionId: "claude-clear-source-test",
+    send() {},
+    onEventsReady: () => { readyCalls += 1; },
+  });
+  hookOptions.onSessionStart("native-after-clear", {
+    source: "clear",
+    transcript_path: "/tmp/native-after-clear.jsonl",
+  });
+  assert.equal(readyCalls, 1, "SessionStart should trigger immediate event drain");
+  const events = adapter.scanStructuredEvents();
+  const start = events.find((e) => e.type === "agent.session.start");
+  assert.equal(start?.sessionId, "native-after-clear");
+  assert.equal(start?.source, "clear");
+  adapter.cleanup();
+}
+
 console.log("adapter tests ok");

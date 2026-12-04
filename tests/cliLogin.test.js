@@ -10,6 +10,11 @@ import test from "node:test";
 import { readCodingAuth, writeCodingAuth } from "../src/persistence/codingAuth.js";
 import { ensureDeviceE2eeIdentity, readDeviceE2eeIdentity } from "../src/crypto/deviceE2eeIdentity.js";
 import { dpopThumbprint } from "../src/crypto/dpopIdentity.js";
+import {
+  formatLoginServiceHint,
+  formatRelayOnlineSummary,
+  reconcileServiceAfterLogin,
+} from "../src/commands/auth.js";
 import { makeOAuthCredential } from "./support/oauthCredential.js";
 import { persistOAuthCredential } from '../src/auth/originrouterLogin.js';
 
@@ -30,6 +35,142 @@ function runCli(home, args, env = {}) {
     child.on("close", (code) => resolveRun({ code, stdout, stderr }));
   });
 }
+
+test("formatLoginServiceHint guides users to start the daemon when offline", () => {
+  assert.equal(
+    formatLoginServiceHint({ serviceInstalled: true, daemonPid: 12345 }),
+    null,
+  );
+  assert.match(
+    formatLoginServiceHint({ serviceInstalled: false, daemonPid: null }),
+    /originrouter setup/,
+  );
+  assert.match(
+    formatLoginServiceHint({ serviceInstalled: true, daemonPid: null }),
+    /originrouter service start/,
+  );
+});
+
+test("reconcileServiceAfterLogin restarts installed service on fresh login and reports cloud status", async () => {
+  const calls = [];
+  const logs = [];
+  const result = await reconcileServiceAfterLogin({
+    alreadySignedIn: false,
+    skipService: false,
+    isInteractive: true,
+    isServiceInstalledFn: () => true,
+    daemonPidFn: () => 5555,
+    restartServiceFn: async () => { calls.push("restart"); },
+    startServiceFn: async () => { calls.push("start"); },
+    installServiceFn: () => { calls.push("install"); },
+    waitForRelayStatusFn: async () => ({ reachable: true, connected: true, authState: "on", authError: null }),
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.action, "restarted");
+  assert.deepEqual(calls, ["restart"]);
+  assert.ok(logs.some((line) => /online — visible in the OriginRouter App/.test(line)));
+});
+
+test("reconcileServiceAfterLogin handles already-signed-in running vs stopped service", async () => {
+  const calls = [];
+  const running = await reconcileServiceAfterLogin({
+    alreadySignedIn: true,
+    skipService: false,
+    isServiceInstalledFn: () => true,
+    daemonPidFn: () => 1234,
+    startServiceFn: async () => { calls.push("start"); },
+    restartServiceFn: async () => { calls.push("restart"); },
+  });
+  assert.equal(running.action, "already_running");
+  assert.deepEqual(calls, []);
+
+  const logs = [];
+  const stopped = await reconcileServiceAfterLogin({
+    alreadySignedIn: true,
+    skipService: false,
+    isServiceInstalledFn: () => true,
+    daemonPidFn: () => null,
+    startServiceFn: async () => { calls.push("start"); },
+    restartServiceFn: async () => { calls.push("restart"); },
+    waitForRelayStatusFn: async () => ({ reachable: true, connected: true, authState: "on", authError: null }),
+    log: (line) => logs.push(line),
+  });
+  assert.equal(stopped.action, "started");
+  assert.deepEqual(calls, ["start"]);
+  assert.ok(logs.some((line) => /online/.test(line)));
+});
+
+test("reconcileServiceAfterLogin auto-installs on interactive TTY when service missing, skips on non-TTY", async () => {
+  const interactiveCalls = [];
+  const interactiveLogs = [];
+  const interactive = await reconcileServiceAfterLogin({
+    alreadySignedIn: false,
+    registeredTrustStatus: "pending",
+    skipService: false,
+    isInteractive: true,
+    isServiceInstalledFn: () => false,
+    daemonPidFn: () => null,
+    installServiceFn: () => { interactiveCalls.push("install"); },
+    startServiceFn: async () => { interactiveCalls.push("start"); },
+    waitForRelayStatusFn: async () => ({ reachable: true, connected: false, authState: "on", authError: null }),
+    log: (line) => interactiveLogs.push(line),
+  });
+  assert.equal(interactive.action, "installed_and_started");
+  assert.deepEqual(interactiveCalls, ["install", "start"]);
+  assert.ok(interactiveLogs.some((line) => /waiting for E2EE approval/.test(line)));
+
+  const nonTtyCalls = [];
+  const nonTtyLogs = [];
+  const nonTty = await reconcileServiceAfterLogin({
+    alreadySignedIn: false,
+    skipService: false,
+    isInteractive: false,
+    isServiceInstalledFn: () => false,
+    daemonPidFn: () => null,
+    installServiceFn: () => { nonTtyCalls.push("install"); },
+    startServiceFn: async () => { nonTtyCalls.push("start"); },
+    log: (line) => nonTtyLogs.push(line),
+  });
+  assert.equal(nonTty.action, "hint");
+  assert.deepEqual(nonTtyCalls, []);
+  assert.ok(nonTtyLogs.some((line) => /originrouter setup/.test(line)));
+});
+
+test("reconcileServiceAfterLogin degrades gracefully on service errors and formats relay states", async () => {
+  const logs = [];
+  const failed = await reconcileServiceAfterLogin({
+    alreadySignedIn: false,
+    skipService: false,
+    isInteractive: true,
+    isServiceInstalledFn: () => true,
+    daemonPidFn: () => null,
+    restartServiceFn: async () => { throw new Error("Access is denied"); },
+    log: (line) => logs.push(line),
+  });
+  assert.equal(failed.action, "failed");
+  assert.ok(logs.some((line) => /Access is denied/.test(line)));
+  assert.ok(logs.some((line) => /originrouter service restart/.test(line)));
+
+  assert.match(formatRelayOnlineSummary({ connected: false, authState: "disabled" }), /local-only/);
+  assert.match(formatRelayOnlineSummary({ connected: false, authError: "network_down" }), /network_down/);
+});
+
+test("reconcileServiceAfterLogin never touches host launchd/systemd when using a custom stateDir", async () => {
+  const calls = [];
+  const res = await reconcileServiceAfterLogin({
+    stateDir: "/tmp/custom-originrouter-home",
+    defaultStateDir: "/Users/example/.originrouter",
+    currentPlatform: "darwin",
+    alreadySignedIn: false,
+    skipService: false,
+    isInteractive: true,
+    isServiceInstalledFn: () => true,
+    restartServiceFn: async () => { calls.push("restart"); },
+    installServiceFn: () => { calls.push("install"); },
+  });
+  assert.equal(res.action, "custom_state_dir");
+  assert.deepEqual(calls, []);
+});
 
 test("auth status reports no local OAuth session", async () => {
   const home = mkdtempSync(join(tmpdir(), "originrouter-cli-empty-"));

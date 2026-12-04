@@ -270,8 +270,15 @@ function Invoke-WithSpinner {
         $quotedArgs = ($ArgumentList | ForEach-Object { '"' + ($_ -replace '"', '') + '"' }) -join " "
         $cmdLine = '""{0}" {1} > "{2}" 2> "{3}""' -f $FilePath, $quotedArgs, $outLog, $errLog
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = "cmd.exe"
+        $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { Join-Path $env:WINDIR 'System32\cmd.exe' }
         $psi.Arguments = "/d /s /c $cmdLine"
+        # Push-Location only updates PowerShell's logical location, not Win32
+        # [Environment]::CurrentDirectory. Pass it explicitly so child processes
+        # never inherit C:\Windows\System32 from an elevated terminal.
+        $currentProviderPath = (Get-Location).ProviderPath
+        if ($currentProviderPath -and (Test-Path -LiteralPath $currentProviderPath)) {
+            $psi.WorkingDirectory = $currentProviderPath
+        }
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $proc = [System.Diagnostics.Process]::Start($psi)
@@ -424,26 +431,46 @@ if (-not $mutex.WaitOne(0)) {
     exit 1
 }
 
+$managedRoot = if ($env:ORIGINROUTER_HOME) { $env:ORIGINROUTER_HOME } else { Join-Path $env:USERPROFILE ".originrouter" }
+$managedBinDir = Join-Path $managedRoot "bin"
+$managedVersionsDir = Join-Path $managedRoot "versions"
+$installerPushedUserLocation = $false
+try {
+    $currentDir = (Get-Location).ProviderPath
+    $systemRootPath = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
+    if ($currentDir -and $currentDir.StartsWith($systemRootPath, [System.StringComparison]::OrdinalIgnoreCase) -and $env:USERPROFILE -and (Test-Path -LiteralPath $env:USERPROFILE)) {
+        Push-Location -LiteralPath $env:USERPROFILE
+        $installerPushedUserLocation = $true
+    }
+} catch { }
+
+function Ensure-ManagedBinOnUserPath {
+    param([string]$BinDir)
+    $currentProcessPath = $env:Path
+    $processEntries = @($currentProcessPath -split ';' | Where-Object { $_ -and $_.Trim() })
+    if (-not ($processEntries | Where-Object { $_.Trim().Equals($BinDir, [System.StringComparison]::OrdinalIgnoreCase) })) {
+        $env:Path = "$BinDir;$currentProcessPath"
+    }
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $userEntries = @()
+    if ($userPath) {
+        $userEntries = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() })
+    }
+    if (-not ($userEntries | Where-Object { $_.Trim().Equals($BinDir, [System.StringComparison]::OrdinalIgnoreCase) })) {
+        $nextUserPath = if ($userEntries.Count -gt 0) { "$BinDir;" + ($userEntries -join ';') } else { $BinDir }
+        [Environment]::SetEnvironmentVariable("Path", $nextUserPath, "User")
+    }
+}
+
 try {
     $existing = Get-Command originrouter -ErrorAction SilentlyContinue
     $existingPath = $null
     if ($null -ne $existing) { $existingPath = Resolve-Executable "originrouter" }
-    $npmPrefix = (& npm prefix --global).Trim()
-    $expectedCommand = Join-Path $npmPrefix "originrouter.cmd"
     $globalPackage = Join-Path ((& npm root --global).Trim()) "@originrouter\cli"
     if (Test-Path -LiteralPath $globalPackage) {
         $packageItem = Get-Item -LiteralPath $globalPackage -Force
         if ($null -ne $packageItem.LinkType) {
             throw "A repository-linked OriginRouter installation was found at $globalPackage. Run npm unlink --global @originrouter/cli before using the official installer."
-        }
-    }
-    if ($null -ne $existingPath -and -not $existingPath.Equals($expectedCommand, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "An OriginRouter command outside the active npm global directory was found at $($existing.Source). Resolve the PATH or installation conflict before continuing."
-    }
-    if ($null -ne $existing) {
-        & npm list --global --depth=0 $PackageName *> $null
-        if ($LASTEXITCODE -ne 0) {
-            throw "An OriginRouter command managed outside the global npm installation was found at $($existing.Source). Remove the conflicting repository link or installation before continuing."
         }
     }
 
@@ -457,8 +484,11 @@ try {
     if ($DryRun) { $setupArgs += "--dry-run" }
 
     if ($DryRun) {
-        Write-Host "Would run: npm install --global $packageSpec"
-        if ($null -ne $existingPath) {
+        Write-Host "Would stage $packageSpec under $managedVersionsDir and atomically link $managedBinDir\originrouter.cmd"
+        $managedCmd = Join-Path $managedBinDir "originrouter.cmd"
+        if (Test-Path -LiteralPath $managedCmd) {
+            & $managedCmd setup @setupArgs
+        } elseif ($null -ne $existingPath) {
             & $existingPath setup @setupArgs
         } else {
             Write-Host "Would run: originrouter setup --dry-run"
@@ -466,23 +496,65 @@ try {
         exit 0
     }
 
-    Write-Host "==> Stopping the previous OriginRouter background service"
-    Stop-PreviousOriginRouterService -PackageRoot $globalPackage
-    Write-Host "==> Installing $packageSpec from npm (this may take a few minutes)"
-    $npmCommand = Resolve-Executable "npm"
-    $installExit = Invoke-WithSpinner -FilePath $npmCommand -ArgumentList @("install", "--global", $packageSpec) -Activity "Installing $packageSpec"
-    if ($installExit -ne 0) {
-        throw "OriginRouter CLI installation failed. Verify that the npm global directory is writable and that the npm registry is reachable. The installer does not change npm permissions automatically."
+    New-Item -ItemType Directory -Path $managedVersionsDir -Force | Out-Null
+    $safeRelease = ($Release -replace '[^0-9A-Za-z._-]', '_')
+    $stagingDir = $null
+
+    try {
+        $npmCommand = Resolve-Executable "npm"
+        $installExit = 1
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $stagingDir = Join-Path $managedVersionsDir (".staging-$safeRelease-$PID-$attempt-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+            New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+            if ($attempt -eq 1) {
+                Write-Host "==> Staging $packageSpec into isolated managed slot (this may take a few minutes)"
+            } else {
+                Write-Host "==> Retrying $packageSpec installation (attempt $attempt of 2)"
+            }
+            $previousPrefixEnv = $env:npm_config_prefix
+            $previousOmitEnv = $env:npm_config_omit
+            $previousIncludeEnv = $env:npm_config_include
+            $env:npm_config_prefix = $null
+            $env:npm_config_omit = $null
+            $env:npm_config_include = "optional"
+            try {
+                $installExit = Invoke-WithSpinner -FilePath $npmCommand -ArgumentList @("install", "--prefix", $stagingDir, "--no-audit", "--no-fund", "--no-save", "--include=optional", $packageSpec) -Activity "Installing $packageSpec"
+            } finally {
+                $env:npm_config_prefix = $previousPrefixEnv
+                $env:npm_config_omit = $previousOmitEnv
+                $env:npm_config_include = $previousIncludeEnv
+            }
+            if ($installExit -eq 0) { break }
+            if ($null -ne $stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+                $stagingDir = $null
+            }
+            if ($attempt -lt 2) { Start-Sleep -Seconds 3 }
+        }
+        if ($installExit -ne 0) {
+            throw "OriginRouter CLI installation failed. Verify that $managedRoot is writable and that the npm registry is reachable."
+        }
+
+        $commitScript = Join-Path $stagingDir "node_modules\@originrouter\cli\src\update\commitManagedSlot.js"
+        if (-not (Test-Path -LiteralPath $commitScript)) {
+            throw "Staged OriginRouter package is missing commitManagedSlot.js."
+        }
+        $activatedVersion = (& node $commitScript --managed-root $managedRoot --staging-dir $stagingDir --expected-version $Release).Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "Staged OriginRouter package failed pre-commit verification."
+        }
+        $stagingDir = $null
+        Write-Host "==> Activated OriginRouter CLI $activatedVersion"
+    } finally {
+        if ($null -ne $stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    $cliPath = Resolve-Executable "originrouter"
-    if ($null -eq $cliPath) {
-        $candidate = Join-Path $npmPrefix "originrouter.cmd"
-        if (Test-Path -LiteralPath $candidate) {
-            $cliPath = $candidate
-        } else {
-            throw "OriginRouter was installed, but the command could not be found on PATH. Open a new terminal and run this installer again."
-        }
+    Ensure-ManagedBinOnUserPath -BinDir $managedBinDir
+    $cliPath = Join-Path $managedBinDir "originrouter.cmd"
+    if (-not (Test-Path -LiteralPath $cliPath)) {
+        throw "OriginRouter was installed, but $cliPath was not found."
     }
 
     & $cliPath --version
@@ -501,9 +573,32 @@ try {
     if ($NoProxy) { $verifyArgs += '--no-proxy' }
     & $cliPath @verifyArgs
     if ($LASTEXITCODE -ne 0) { throw "OriginRouter verification failed. Run the same installer command again to resume." }
+
+    # Clean up any legacy global npm copy after setup has switched the daemon
+    # onto the new managed slot so an old copy cannot shadow the managed CLI.
+    if ((Test-Path -LiteralPath $globalPackage) -and -not $globalPackage.StartsWith($managedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "==> Removing legacy global npm copy at $globalPackage"
+        $npmUninstallExit = 1
+        try {
+            $npmUninstallExit = Invoke-WithSpinner -FilePath $npmCommand -ArgumentList @("uninstall", "--global", $PackageName) -Activity "Removing legacy global npm copy" -TimeoutSeconds 120
+        } catch {
+            $npmUninstallExit = 1
+        }
+        if ($npmUninstallExit -eq 0) {
+            Write-Host "==> Removed legacy global npm copy of $PackageName"
+        } else {
+            Write-Host "==> Note: an older OriginRouter command still exists at $globalPackage."
+            Write-Host "    Your user PATH now prioritizes $managedBinDir; you can remove the old global npm copy with:"
+            Write-Host "    npm uninstall --global @originrouter/cli"
+        }
+    }
+
     Write-Host "==> OriginRouter installation complete"
 }
 finally {
+    if ($installerPushedUserLocation) {
+        try { Pop-Location } catch { }
+    }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }

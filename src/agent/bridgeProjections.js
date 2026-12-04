@@ -330,6 +330,14 @@ function displaySummaryForAgentEvent(event) {
 }
 
 function projectRuntimeEvent({ eventType, event, summary, riskLevel }) {
+  if (eventType === "session.starting") {
+    return {
+      eventType: "session_starting",
+      status: "starting",
+      summary: "Agent session starting",
+      currentStep: "Starting",
+    };
+  }
   if (eventType === "session.started") {
     return {
       eventType: "session_started",

@@ -17,8 +17,14 @@ import {
   isOAuthCredentialShape,
   OAUTH_RESOURCES,
 } from "../runtime/authContract.js";
-import { getStateDir } from "../persistence/state.js";
-import { readConfig } from "../persistence/state.js";
+import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
+import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
+import { isServiceInstalled, isServiceStoppedByUser } from "./service.js";
+import {
+  detectDuplicateOriginRouterInstalls,
+  detectWindowsGitBash,
+  verifyPackageIntegrity,
+} from "../utils/installIntegrity.js";
 import { getAgentRoutes, getRoutes } from "../config/routes.js";
 import {
   DEFAULT_ORIGINROUTER_CONTROL_BASE_URL,
@@ -62,6 +68,10 @@ export async function runDoctor(options = {}) {
     await _checkSignin(stateDir),
     await _checkTokenVerify(stateDir),
     _checkCodingKeyShape(stateDir),
+    _checkBackgroundService(stateDir),
+    _checkRuntimeIntegrity(),
+    ...(process.platform === "win32" ? [_checkWindowsGitBash()] : []),
+    _checkDuplicateInstalls(),
     _checkRoutesConfig(config),
     await _checkReachable(`${suretyBaseUrl}/healthz`, "Surety", timeoutMs),
     await _checkReachable(`${apiBaseUrl}/health`, "Gateway", timeoutMs),
@@ -191,6 +201,98 @@ async function _checkTokenVerify(stateDir) {
     status: "warn",
     detail: `audience tokens are cached; local refresh expiry is ${refreshMinutes} min away (not server-verified)`,
     next: "Run `originrouter auth verify` before relying on cloud, relay, or remote-device features.",
+  };
+}
+
+function _checkBackgroundService(stateDir) {
+  const installed = isServiceInstalled();
+  const pid = liveDaemonPid(readDaemonState(stateDir));
+  if (pid != null) {
+    return {
+      name: "Background service",
+      status: "pass",
+      detail: `running (pid ${pid})`,
+    };
+  }
+  if (!installed) {
+    return {
+      name: "Background service",
+      status: "fail",
+      detail: "not installed — device will appear offline in OriginRouter App",
+      next: "Run `originrouter setup` (or `originrouter service install && originrouter service start`).",
+    };
+  }
+  const stoppedByUser = isServiceStoppedByUser(stateDir);
+  return {
+    name: "Background service",
+    status: "fail",
+    detail: stoppedByUser
+      ? "installed but stopped by user — device will appear offline in OriginRouter App"
+      : "installed but not running — device will appear offline in OriginRouter App",
+    next: "Run `originrouter service start`.",
+  };
+}
+
+function _checkRuntimeIntegrity() {
+  const integrity = verifyPackageIntegrity(undefined, {
+    loadNative: false,
+    allowFallbackClaude: true,
+  });
+  if (!integrity.ok) {
+    return {
+      name: "Runtime integrity",
+      status: "fail",
+      detail: integrity.summary,
+      next: "Run `originrouter update --repair` to restore missing platform packages.",
+    };
+  }
+  const degraded = integrity.checks.find((item) => item.degraded);
+  if (degraded) {
+    return {
+      name: "Runtime integrity",
+      status: "warn",
+      detail: degraded.detail,
+      next: "Run `originrouter update --repair` to install the bundled SDK binary.",
+    };
+  }
+  return {
+    name: "Runtime integrity",
+    status: "pass",
+    detail: "native modules and Claude Code SDK binary verified",
+  };
+}
+
+function _checkWindowsGitBash() {
+  const bash = detectWindowsGitBash();
+  if (bash.available) {
+    return {
+      name: "Git Bash",
+      status: "pass",
+      detail: bash.path,
+    };
+  }
+  return {
+    name: "Git Bash",
+    status: "fail",
+    detail: "not found (required by Claude Code on Windows)",
+    next: "Install Git for Windows (`winget install --id Git.Git -e` or https://git-scm.com/downloads/win) or set CLAUDE_CODE_GIT_BASH_PATH.",
+  };
+}
+
+function _checkDuplicateInstalls() {
+  const result = detectDuplicateOriginRouterInstalls();
+  if (!result.duplicate) {
+    return {
+      name: "CLI installations",
+      status: "pass",
+      detail: result.active ? `single active command (${result.active})` : "no conflicting copies on PATH",
+    };
+  }
+  return {
+    name: "CLI installations",
+    status: "warn",
+    detail: `multiple originrouter binaries found on PATH: ${result.installations.join(", ")}`,
+    next: "Remove the legacy global npm copy (`npm uninstall --global @originrouter/cli`) so the managed installation takes precedence.",
   };
 }
 

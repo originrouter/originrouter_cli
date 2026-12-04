@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import {
   assertNoRunningDaemon,
   buildLaunchdPlist,
@@ -8,11 +12,14 @@ import {
   buildWindowsTaskXml,
   buildWindowsElevationCommand,
   daemonServiceAction,
+  isServiceStoppedByUser,
+  serviceUserStoppedMarkerPath,
   waitForLocalApiReady,
   waitForLaunchdUnloaded,
+  waitForRelayOnlineStatus,
   warnIfLocalApiPortMoved,
 } from "../src/commands/service.js";
-import { liveDaemonPid } from "../src/daemon/daemonPrimitives.js";
+import { DAEMON_RESTART_EXIT_CODE, liveDaemonPid } from "../src/daemon/daemonPrimitives.js";
 
 const common = {
   nodePath: "/usr/local/bin/node",
@@ -43,12 +50,20 @@ const common = {
     cliPath: "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@originrouter\\cli\\bin\\originrouter.js",
     inheritedPath: "C:\\custom;C:\\Windows\\System32;C:\\custom",
     currentPlatform: "win32",
+    env: {
+      APPDATA: "C:\\Users\\me\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\me",
+    },
   });
   const entries = value.split(";");
   assert.equal(entries[0], "C:\\Program Files\\nodejs");
   assert.equal(entries[1], "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@originrouter\\cli\\bin");
   assert.equal(entries.filter((item) => item === "C:\\custom").length, 1);
   assert.ok(entries.includes("C:\\Windows\\System32"));
+  assert.ok(entries.includes("C:\\Users\\me\\AppData\\Roaming\\npm"));
+  assert.ok(entries.includes("C:\\Users\\me\\AppData\\Local\\agy\\bin"));
+  assert.ok(entries.includes("C:\\Users\\me\\.local\\bin"));
 }
 
 {
@@ -71,7 +86,7 @@ const common = {
   // which may be a Unix path (/home/...) or a Windows drive path (C:\Users\...)
   // depending on the CI runner — both are valid absolute paths to systemd.
   assert.doesNotMatch(unit, /WorkingDirectory="/);
-  assert.match(unit, /Restart=on-failure/);
+  assert.match(unit, /Restart=always/);
   assert.match(unit, /RestartSec=5/);
   assert.match(unit, /WantedBy=default\.target/);
 }
@@ -101,6 +116,10 @@ const common = {
   // so the encoded script failed to parse and the daemon never launched.
   assert.doesNotMatch(decoded, /\\"/);
   assert.match(decoded, /-ArgumentList '[^']* daemon --originrouter-service-home /);
+  assert.match(decoded, /while \(\$true\)/);
+  assert.match(decoded, new RegExp(`\\$code -ne ${DAEMON_RESTART_EXIT_CODE}`));
+  assert.match(decoded, /\$rapid -ge 5/);
+  assert.match(decoded, /service-start-failed/);
   assert.match(task, /\/\/B \/\/NoLogo \/\/E:JScript/);
   assert.match(decoded, /Program Files\\nodejs/);
 }
@@ -299,6 +318,66 @@ const common = {
     assert.match(message, /originrouter local api set-port/);
   } finally {
     console.warn = originalWarn;
+  }
+}
+
+// waitForRelayOnlineStatus polls /local/status until relay.connected turns true
+// (or authState is disabled / deadline expires).
+{
+  let pollCount = 0;
+  const connected = await waitForRelayOnlineStatus({
+    timeoutMs: 1_000,
+    pollIntervalMs: 1,
+    readState: () => ({ localApiPort: 7437, localApiBindAddress: "127.0.0.1" }),
+    readToken: () => "relay-probe-token",
+    fetchFn: async () => {
+      pollCount += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          relay: {
+            connected: pollCount >= 2,
+            authState: "on",
+            authError: null,
+          },
+        }),
+      };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(connected.reachable, true);
+  assert.equal(connected.connected, true);
+  assert.equal(pollCount, 2);
+
+  let disabledPolls = 0;
+  const disabled = await waitForRelayOnlineStatus({
+    timeoutMs: 1_000,
+    pollIntervalMs: 1,
+    readState: () => ({ localApiPort: 7437, localApiBindAddress: "127.0.0.1" }),
+    readToken: () => "relay-probe-token",
+    fetchFn: async () => {
+      disabledPolls += 1;
+      return {
+        ok: true,
+        json: async () => ({ relay: { connected: false, authState: "disabled", authError: null } }),
+      };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(disabled.connected, false);
+  assert.equal(disabled.authState, "disabled");
+  assert.equal(disabledPolls, 1, "local-only mode must stop polling immediately");
+}
+
+// Explicit user-stop marker helpers reflect presence of service-stopped-by-user.
+{
+  const tmpState = mkdtempSync(join(tmpdir(), "originrouter-stop-marker-"));
+  try {
+    assert.equal(isServiceStoppedByUser(tmpState), false);
+    writeFileSync(serviceUserStoppedMarkerPath(tmpState), "2026-12-03T00:00:00Z\n");
+    assert.equal(isServiceStoppedByUser(tmpState), true);
+  } finally {
+    rmSync(tmpState, { recursive: true, force: true });
   }
 }
 

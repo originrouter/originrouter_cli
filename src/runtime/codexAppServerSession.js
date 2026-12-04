@@ -22,6 +22,7 @@ import {
   findCodexTranscript,
   readCodexConversationHistory,
 } from "../adapters/codex/jsonlScanner.js";
+import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
 import {
   createRuntimeEventReporter,
   captureRelayAccountContext,
@@ -1585,11 +1586,15 @@ export async function runCodexAppServerSession(rawArgs) {
         beforeCursor: payload.beforeCursor,
         limit: payload.limit,
       });
+      const transcriptPending = !payload.beforeCursor
+        && !history.hasMore
+        && !hasRenderableHistoryMessages(history.messages);
       await send("agent.history.page", {
         requestId: payload.requestId,
         messages: history.messages,
         nextCursor: history.nextCursor,
         hasMore: history.hasMore,
+        ...(transcriptPending ? { transcriptPending: true } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,
       });

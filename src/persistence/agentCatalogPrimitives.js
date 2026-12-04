@@ -1,3 +1,4 @@
+import { redactAgentActivityText } from "../agent/bridgeProjections.js";
 import { defaultConversationTitle } from "../agent/agentTitleSource.js";
 import { publicPermissionState } from "../runtime/agentPermissionState.js";
 import { createHash } from "node:crypto";
@@ -5,7 +6,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
@@ -98,10 +99,14 @@ function isWithinPath(candidate, parent) {
 }
 
 function assertTrustableWorkspacePath(value) {
-  const requested = safeText(value, 4096);
+  let requested = safeText(value, 4096);
   if (!requested) {
     throw workspaceTrustError("WORKSPACE_NOT_FOUND", "workspace path is required");
   }
+  // The browser expands the same shorthand when it lists directories, so a
+  // typed path that browses fine must not die here as a literal "~" folder.
+  if (requested === "~") requested = homedir();
+  else if (/^~[\\/]/.test(requested)) requested = join(homedir(), requested.slice(2));
   const absolute = resolve(requested);
   let canonical;
   let info;

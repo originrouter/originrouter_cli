@@ -89,7 +89,7 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   const bridgeId = randomUUID();
   const pending = new Map();
   const fileChanges = new Map();
-  const threadRequests = new Set();
+  const threadRequests = new Map();
   let server, terminal;
   let closed = false, registered = false;
 
@@ -124,7 +124,11 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   function observe(frame) {
     if (!frame.method) {
       onReply?.(frame);
-      if (threadRequests.delete(frame.id) && frame.result?.thread) onThread(frame.result.thread);
+      const threadRequest = threadRequests.get(frame.id);
+      if (threadRequest) {
+        threadRequests.delete(frame.id);
+        if (frame.result?.thread) onThread(frame.result.thread, threadRequest);
+      }
       return;
     }
     const { item, threadId, itemId } = frame.params || {};
@@ -204,7 +208,14 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
         return;
       }
       if (frame.method === "thread/compact/start") onCompactRequest?.(frame);
-      if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) threadRequests.add(frame.id);
+      if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
+        threadRequests.set(frame.id, {
+          method: frame.method,
+          source: typeof frame.params?.sessionStartSource === "string"
+            ? frame.params.sessionStartSource
+            : null,
+        });
+      }
       if (!frame.method && frame.id != null) {
         const entry = pending.get(frame.id);
         if (entry?.winner) return;

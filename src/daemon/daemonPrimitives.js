@@ -4,6 +4,11 @@ import { normalizeProviderForRead } from "../config/providers.js";
 import { routeModelControl } from "../proxy/sessionModels.js";
 import { buildAgentRelayPlan } from "../relay/agentRelayPolicy.js";
 
+// Dedicated non-zero exit code used when the daemon intentionally exits to
+// reload account/session state under a supervisor (login, re-login, logout).
+// Normal stop signals (SIGTERM/SIGINT) keep exit code 0.
+export const DAEMON_RESTART_EXIT_CODE = 75;
+
 export function httpHost(address) {
   return String(address).includes(":") && !String(address).startsWith("[")
     ? `[${address}]`

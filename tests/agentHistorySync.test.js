@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { buildAgentHistoryChunks, syncAgentHistoryBodies as syncBodies } from "../src/agent/agentHistorySync.js";
 
-const syncAgentHistoryBodies = (options) => syncBodies({ manifestFn: async () => ({ ok: true }), ...options });
+const syncAgentHistoryBodies = (options) => syncBodies({ manifestFn: async () => ({ ok: true }), consentFn: async () => ({ ok: true, enabled: true }), ...options });
 
 
 test("buildAgentHistoryChunks redacts secrets and creates stable IDs", () => {
@@ -468,6 +468,156 @@ test("partial history upload reserves a new version when its workspace metadata 
     assert.equal(result.ok, true);
     assert.ok(retry.length >= 2);
     assert.ok(retry.every((chunk) => chunk.content_version === 2 && chunk.workspace_id === "workspace-b"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Account-level memory consent
+// ---------------------------------------------------------------------------
+
+function consentCatalog(dir, transcript) {
+  const metadata = new Map();
+  return {
+    metadata,
+    catalog: {
+      listConversations: () => [{
+        conversation_id: "conversation-1",
+        agent_type: "claude",
+        device_id: "device-1",
+        workspace_id: "workspace-1",
+        created_at: "2026-08-12T01:00:00Z",
+      }],
+      getConversationTranscriptLocator: () => transcript,
+      getMeta: (key) => metadata.get(key),
+      setMeta: (key, value) => metadata.set(key, value),
+    },
+  };
+}
+
+function writeTranscript(dir) {
+  const transcript = join(dir, "claude.jsonl");
+  writeFileSync(transcript, JSON.stringify({
+    type: "user", uuid: "u1", timestamp: "2026-08-12T01:00:00Z",
+    message: { content: "hello" },
+  }));
+  return transcript;
+}
+
+test("disabled consent stops the pass before any scanning or uploading", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "originrouter-consent-"));
+  const transcript = writeTranscript(dir);
+  const { catalog } = consentCatalog(dir, transcript);
+  let scanned = false;
+  catalog.listConversations = () => { scanned = true; return []; };
+  const uploads = [];
+  const result = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: true, enabled: false }),
+    reportFn: async (chunk) => { uploads.push(chunk); return { ok: true }; },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "memory_disabled");
+  assert.equal(result.scanned, 0);
+  assert.equal(scanned, false);
+  assert.deepEqual(uploads, []);
+});
+
+test("probe answer is cached and reused when the probe later fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "originrouter-consent-"));
+  const transcript = writeTranscript(dir);
+  const { catalog, metadata } = consentCatalog(dir, transcript);
+  // First pass: probe says disabled and writes the cache.
+  await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: true, enabled: false }),
+    reportFn: async () => ({ ok: true }),
+  });
+  const cached = JSON.parse(metadata.get("agent_history_memory_consent_v1"));
+  assert.equal(cached.enabled, false);
+  // Second pass: the probe is unreachable — the cached answer still stops work.
+  const result = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: false, error: "request_failed" }),
+    reportFn: async () => ({ ok: true }),
+  });
+  assert.equal(result.error, "memory_disabled");
+  // Third pass: probe recovers and says enabled — scanning resumes.
+  const resumed = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: true, enabled: true }),
+    reportFn: async () => ({ ok: true }),
+  });
+  assert.equal(resumed.error, undefined);
+  assert.equal(JSON.parse(metadata.get("agent_history_memory_consent_v1")).enabled, true);
+});
+
+test("unreachable probe with no cache stops before scanning or uploading", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "originrouter-consent-"));
+  const transcript = writeTranscript(dir);
+  const { catalog } = consentCatalog(dir, transcript);
+  const uploads = [];
+  const result = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: false, error: "request_failed" }),
+    reportFn: async (chunk) => { uploads.push(chunk); return { ok: true }; },
+  });
+  assert.equal(result.error, "memory_consent_unavailable");
+  assert.equal(result.scanned, 0);
+  assert.deepEqual(uploads, []);
+});
+
+test("a memory_disabled rejection mid-upload trips the cache and stops the pass", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "originrouter-consent-"));
+  const transcript = writeTranscript(dir);
+  const { catalog, metadata } = consentCatalog(dir, transcript);
+  const result = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: true, enabled: true }),
+    reportFn: async () => ({ ok: false, status: 409, error: "memory_disabled" }),
+  });
+  assert.equal(result.error, "memory_disabled");
+  assert.equal(JSON.parse(metadata.get("agent_history_memory_consent_v1")).enabled, false);
+  // And the next pass stops early even if the probe cannot be reached.
+  const next = await syncAgentHistoryBodies({
+    catalog,
+    consentFn: async () => ({ ok: false, error: "request_failed" }),
+    reportFn: async () => ({ ok: true }),
+  });
+  assert.equal(next.error, "memory_disabled");
+  assert.equal(next.scanned, 0);
+});
+
+test("resume uploads eligible turns without collecting the pause or a late response", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "originrouter-consent-"));
+  try {
+    const transcript = join(dir, "claude.jsonl");
+    const turns = [
+      ["user", "00:00:00", "before pause"],
+      ["assistant", "00:00:03", "late response for the old turn"],
+      ["user", "00:00:01", "during pause"],
+      ["assistant", "00:00:03", "response for paused turn"],
+      ["user", "00:00:03", "new turn after resume"],
+      ["assistant", "00:00:04", "new response"],
+    ];
+    writeFileSync(transcript, turns.map(([type, time, text], index) => JSON.stringify({
+      type, uuid: `m${index}`, timestamp: `2026-06-01T${time}Z`, message: { content: text },
+    })).join("\n"));
+    const { catalog } = consentCatalog(dir, transcript);
+    const pausedIntervals = [[Date.parse("2026-06-01T00:00:01Z"), Date.parse("2026-06-01T00:00:03Z")]];
+    const sent = [];
+    const result = await syncAgentHistoryBodies({
+      catalog, consentFn: async () => ({ ok: true, enabled: true, pausedIntervals }),
+      reportFn: async (chunk, options) => {
+        assert.equal(options.memoryConsentRevision, pausedIntervals[0][0] + 1);
+        sent.push(...chunk.entries.map((entry) => entry.text));
+        return { ok: true };
+      },
+    });
+    assert.equal(result.synced, 1);
+    assert.deepEqual(sent, ["before pause", "new turn after resume", "new response"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

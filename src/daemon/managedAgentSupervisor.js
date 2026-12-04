@@ -49,7 +49,10 @@ export class ManagedAgentSupervisor {
   constructor({
     catalog,
     deviceId,
+    deviceName = "",
     relayUrl,
+    registry = null,
+    reportLaunchingFn = null,
     agentBudgetStore = null,
     spawnFn = spawn,
     nodePath = process.execPath,
@@ -57,7 +60,10 @@ export class ManagedAgentSupervisor {
   }) {
     this.catalog = catalog;
     this.deviceId = deviceId;
+    this.deviceName = deviceName;
     this.relayUrl = relayUrl;
+    this.registry = registry;
+    this.reportLaunchingFn = reportLaunchingFn;
     this.agentBudgetStore = agentBudgetStore;
     this.spawnFn = spawnFn;
     this.nodePath = nodePath;
@@ -443,8 +449,16 @@ export class ManagedAgentSupervisor {
           : {}),
       },
       detached: false,
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
     });
+    let stderrTail = "";
+    child.stderr?.on?.("data", (chunk) => {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
+      if (!text) return;
+      stderrTail = (stderrTail + text).slice(-4096);
+    });
+    child.stderr?.unref?.();
     await new Promise((resolve, reject) => {
       child.once("spawn", resolve);
       child.once("error", reject);
@@ -487,8 +501,45 @@ export class ManagedAgentSupervisor {
       status: "starting",
     });
     this.catalog?.recordLaunchReceipt?.(result);
+    try {
+      this.registry?.registerLaunching?.({
+        sessionId,
+        sessionKind: collaborationWorker ? "collaboration" : "interactive",
+        conversationId,
+        runId,
+        agent,
+        runtime: command,
+        title,
+        deviceId: this.deviceId,
+        deviceName: this.deviceName,
+        cwd: workspace.canonical_path,
+        pid: child.pid,
+        nativeSessionId,
+        nativeConfig,
+        permissionProfile,
+        initialMessage,
+        isResume: Boolean(resumeConversationId),
+      });
+    } catch {}
+    if (!collaborationWorker && typeof this.reportLaunchingFn === "function") {
+      try {
+        void Promise.resolve(this.reportLaunchingFn({
+          sessionId,
+          agentType: agent,
+          nativeSessionId,
+          title,
+          deviceName: this.deviceName,
+          workspaceDisplayPath: workspace.display_name || workspace.canonical_path,
+        })).catch(() => {});
+      } catch {}
+    }
     child.once("error", () => {
       this.catalog?.finishSession(sessionId, { status: "failed" });
+      if (this.registry?.sessionFacts?.(sessionId)?.status === "starting") {
+        try {
+          this.registry.unregister(sessionId, { status: "failed" });
+        } catch {}
+      }
       this.launches.delete(launchId);
     });
     child.once("exit", (code, signal) => {
@@ -503,15 +554,41 @@ export class ManagedAgentSupervisor {
         "waiting_input",
         "waiting_device",
       ]);
+      const exitStatus = recordedStatus && !activeStatuses.has(recordedStatus)
+        ? recordedStatus
+        : code === 0 && !signal
+          ? "completed"
+          : "failed";
+      const stderrSummary = stderrTail.trim();
+      if (exitStatus === "failed" && stderrSummary) {
+        console.error(`[managed-agent] ${agent} (${sessionId}) exited (${code ?? signal}): ${stderrSummary}`);
+      }
       this.catalog?.finishSession(sessionId, {
-        status: recordedStatus && !activeStatuses.has(recordedStatus)
-          ? recordedStatus
-          : code === 0 && !signal
-            ? "completed"
-            : "failed",
+        status: exitStatus,
         exitCode: code,
         exitSignal: signal,
       });
+      if (this.registry?.sessionFacts?.(sessionId)?.status === "starting") {
+        if (exitStatus === "failed" && stderrSummary) {
+          try {
+            this.registry.appendEvent?.(sessionId, {
+              type: "session.error",
+              provider: agent,
+              runtime: command,
+              sessionId,
+              message: stderrSummary.slice(0, 2048),
+            });
+            this.registry.appendEvent?.(sessionId, {
+              type: "agent.task.failed",
+              provider: agent,
+              error: stderrSummary.slice(0, 2048),
+            });
+          } catch {}
+        }
+        try {
+          this.registry.unregister(sessionId, { status: exitStatus });
+        } catch {}
+      }
       this.launches.delete(launchId);
     });
     return result;

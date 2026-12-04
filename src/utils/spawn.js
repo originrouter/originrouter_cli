@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { platform } from "node:os";
@@ -20,10 +20,42 @@ import { platform } from "node:os";
 
 const IS_WINDOWS = platform() === "win32";
 export const CMD_SHIM_PATTERN = /\.(cmd|bat)$/i;
-const WINDOWS_EXECUTABLE_EXTENSIONS = String(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
-    .split(";")
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean);
+const DEFAULT_WINDOWS_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+
+function getWindowsEnvVar(env, name) {
+    if (!env || typeof env !== "object") return "";
+    if (Object.prototype.hasOwnProperty.call(env, name) && env[name] != null) {
+        return String(env[name]);
+    }
+    const target = name.toLowerCase();
+    for (const [key, value] of Object.entries(env)) {
+        if (key.toLowerCase() === target && value != null) {
+            return String(value);
+        }
+    }
+    return "";
+}
+
+function windowsExecutableExtensions(env = process.env) {
+    return (getWindowsEnvVar(env, "PATHEXT") || DEFAULT_WINDOWS_PATHEXT)
+        .split(";")
+        .map((entry) => entry.trim().toLowerCase())
+        .filter(Boolean);
+}
+
+// Always return an absolute path to cmd.exe on Windows. Passing a bare
+// "cmd.exe" to node-pty triggers an upstream path_util::get_shell_path() bug
+// whenever cwd is C:\Windows\System32 (the default for elevated terminals):
+// file_exists(L"cmd.exe") matches .\cmd.exe and returns an empty string,
+// making ConPTY throw "File not found: ".
+export function resolveWindowsCmdExe(env = process.env) {
+    const comSpec = getWindowsEnvVar(env, "ComSpec").trim().replace(/^"(.*)"$/, "$1");
+    if (comSpec && path.win32.isAbsolute(comSpec)) {
+        return comSpec;
+    }
+    const systemRoot = (getWindowsEnvVar(env, "SystemRoot").trim().replace(/^"(.*)"$/, "$1")) || "C:\\Windows";
+    return path.win32.join(systemRoot, "System32", "cmd.exe");
+}
 
 export const SPAWN_DEFAULTS = Object.freeze({
     shell: false,
@@ -43,10 +75,11 @@ export function buildSpawnOptions(options = {}) {
 }
 
 // Quote a single argument per the MS C runtime rules Node uses when building
-// a Windows command line. Only needed for the cmd.exe shim route where we
-// build the command line ourselves.
+// a Windows command line. Also quotes bare tokens containing cmd.exe
+// metacharacters (& | < > ^ ( )) so unspaced URLs or expressions stay inside
+// quotes when routed through `cmd.exe /d /s /c`.
 export function quoteWindowsArgument(value) {
-    if (value !== "" && !/[\s"]/.test(value)) return value;
+    if (value !== "" && !/[\s"&|<>^()]/.test(value)) return value;
     return `"${value.replace(/(\\*)"/g, "$1\\\"").replace(/(\\+)$/, "$1$1")}"`;
 }
 
@@ -62,16 +95,23 @@ export function toWindowsCommandLine(command, args) {
 // `where npm` lists the extensionless Unix shell script (unrunnable via
 // CreateProcess) BEFORE npm.cmd. Probing PATH x PATHEXT in order is what
 // makes this land on the .cmd shim.
-export function resolveWindowsCommand(command) {
-    if (path.isAbsolute(command) || command.includes("/") || command.includes("\\") || path.extname(command)) {
+export function resolveWindowsCommand(command, env = process.env) {
+    if (
+        path.win32.isAbsolute(command)
+        || path.posix.isAbsolute(command)
+        || command.includes("/")
+        || command.includes("\\")
+        || path.extname(command)
+    ) {
         return command;
     }
-    const directories = String(process.env.PATH || "")
+    const extensions = windowsExecutableExtensions(env);
+    const directories = getWindowsEnvVar(env, "PATH")
         .split(";")
-        .map((entry) => entry.trim())
+        .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
         .filter(Boolean);
     for (const directory of directories) {
-        for (const extension of WINDOWS_EXECUTABLE_EXTENSIONS) {
+        for (const extension of extensions) {
             const candidate = path.join(directory, `${command}${extension}`);
             try {
                 if (fs.statSync(candidate).isFile()) return candidate;
@@ -83,22 +123,62 @@ export function resolveWindowsCommand(command) {
     return command;
 }
 
-// Thin wrapper that applies SPAWN_DEFAULTS, resolves Windows command shims,
-// and delegates to node:child_process.spawn. Caller-supplied options win.
-export function spawnCommand(command, args, options = {}) {
+// Pure helper shared by spawnCommand and execCommandFile: on Windows, resolves
+// bare names against PATH/PATHEXT and routes .cmd/.bat shims through an
+// absolute cmd.exe with windowsVerbatimArguments so Node does not escape the
+// pre-quoted /c command line.
+export function resolveChildProcessTarget(
+    command,
+    args,
+    options = {},
+    { currentPlatform = platform() } = {},
+) {
     const mergedOptions = buildSpawnOptions(options);
-    if (!IS_WINDOWS || mergedOptions.shell) {
-        return spawn(command, args, mergedOptions);
+    if (currentPlatform !== "win32" || mergedOptions.shell) {
+        return { command, args, options: mergedOptions };
     }
-    const resolved = resolveWindowsCommand(command);
+    const env = mergedOptions.env || process.env;
+    const resolved = resolveWindowsCommand(command, env);
     if (!CMD_SHIM_PATTERN.test(resolved)) {
-        return spawn(resolved, args, mergedOptions);
+        return { command: resolved, args, options: mergedOptions };
     }
     // Route the shim through cmd.exe. windowsVerbatimArguments passes our
     // pre-quoted single /c argument through untouched; /s tells cmd to strip
     // exactly the outer quotes we add around the whole command line.
-    return spawn("cmd.exe", ["/d", "/s", "/c", `"${toWindowsCommandLine(resolved, args)}"`], {
-        ...mergedOptions,
-        windowsVerbatimArguments: true,
+    return {
+        command: resolveWindowsCmdExe(env),
+        args: ["/d", "/s", "/c", `"${toWindowsCommandLine(resolved, args)}"`],
+        options: {
+            ...mergedOptions,
+            windowsVerbatimArguments: true,
+        },
+    };
+}
+
+// Thin wrapper that applies SPAWN_DEFAULTS, resolves Windows command shims,
+// and delegates to node:child_process.spawn. Caller-supplied options win.
+export function spawnCommand(command, args, options = {}) {
+    const target = resolveChildProcessTarget(command, args, options, {
+        currentPlatform: IS_WINDOWS ? "win32" : platform(),
+    });
+    return spawn(target.command, target.args, target.options);
+}
+
+// Promise-based execFile equivalent that applies the same Windows PATH/PATHEXT
+// resolution and .cmd/.bat shim routing as spawnCommand.
+export function execCommandFile(command, args = [], options = {}) {
+    const target = resolveChildProcessTarget(command, args, options, {
+        currentPlatform: IS_WINDOWS ? "win32" : platform(),
+    });
+    return new Promise((resolve, reject) => {
+        execFile(target.command, target.args, target.options, (error, stdout, stderr) => {
+            if (error) {
+                error.stdout = stdout;
+                error.stderr = stderr;
+                reject(error);
+                return;
+            }
+            resolve({ stdout, stderr });
+        });
     });
 }

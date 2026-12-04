@@ -1,10 +1,78 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { VERSION } from "../constants.js";
-import { readUpdateState, writeUpdateState } from "./state.js";
+import { isUpdateLockActive, readUpdateState, writeUpdateState } from "./state.js";
 import { isNewerVersion, parseSemver } from "./semver.js";
 import { updateModeFromConfig } from "./settings.js";
 
-export const NPM_LATEST_URL = "https://registry.npmjs.org/@originrouter%2fcli/latest";
+export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
+export const NPM_LATEST_URL = `${DEFAULT_NPM_REGISTRY}/@originrouter%2fcli/latest`;
 export const UPDATE_CHECK_INTERVAL_MS = 20 * 60 * 60_000;
+
+function normalizeRegistryBase(raw) {
+  const trimmed = String(raw || "").trim().replace(/^["']|["']$/g, "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function readNpmrcRegistry(npmrcPath) {
+  if (!npmrcPath || !existsSync(npmrcPath)) return null;
+  let content;
+  try {
+    content = readFileSync(npmrcPath, "utf8");
+  } catch {
+    return null;
+  }
+  let scoped = null;
+  let globalRegistry = null;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const eqIndex = line.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = line.slice(0, eqIndex).trim().toLowerCase();
+    const value = line.slice(eqIndex + 1).trim();
+    if (key === "@originrouter:registry") {
+      const normalized = normalizeRegistryBase(value);
+      if (normalized) scoped = normalized;
+    } else if (key === "registry") {
+      const normalized = normalizeRegistryBase(value);
+      if (normalized) globalRegistry = normalized;
+    }
+  }
+  return scoped || globalRegistry;
+}
+
+export function resolveNpmLatestUrl({
+  env = process.env,
+  homeDir = homedir(),
+  npmrcPath = null,
+} = {}) {
+  const envCandidates = [
+    env?.["npm_config_@originrouter:registry"],
+    env?.["NPM_CONFIG_@ORIGINROUTER:REGISTRY"],
+    env?.npm_config_registry,
+    env?.NPM_CONFIG_REGISTRY,
+  ];
+  for (const candidate of envCandidates) {
+    const normalized = normalizeRegistryBase(candidate);
+    if (normalized) return `${normalized}/@originrouter%2fcli/latest`;
+  }
+  const resolvedNpmrc = npmrcPath
+    || env?.NPM_CONFIG_USERCONFIG
+    || env?.npm_config_userconfig
+    || (homeDir ? join(homeDir, ".npmrc") : null);
+  const npmrcRegistry = readNpmrcRegistry(resolvedNpmrc);
+  const base = npmrcRegistry || DEFAULT_NPM_REGISTRY;
+  return `${base}/@originrouter%2fcli/latest`;
+}
 
 export function updateCheckIsDue(state, {
   now = new Date(),
@@ -19,6 +87,7 @@ export function buildUpdateStatus({
   state = {},
   currentVersion = VERSION,
   installContext = null,
+  lockActive = null,
 } = {}) {
   const latestVersion = parseSemver(state.latest_version) ? state.latest_version : null;
   const installedVersion = parseSemver(state.installed_version) ? state.installed_version : null;
@@ -31,6 +100,9 @@ export function buildUpdateStatus({
   const updateAvailable = latestVersion
     ? isNewerVersion(latestVersion, effectiveVersion)
     : false;
+  const effectiveLastResult = state.last_result === "installing" && lockActive === false
+    ? "interrupted"
+    : (state.last_result || null);
   return {
     current_version: currentVersion,
     effective_version: effectiveVersion,
@@ -38,6 +110,7 @@ export function buildUpdateStatus({
     restart_required: restartRequired,
     latest_version: latestVersion,
     update_available: updateAvailable,
+    update_in_progress: Boolean(lockActive),
     mode: updateModeFromConfig(config),
     channel: "stable",
     last_checked_at: state.last_checked_at || null,
@@ -45,7 +118,7 @@ export function buildUpdateStatus({
     last_check_error: state.last_check_error || null,
     dismissed_version: state.dismissed_version || null,
     last_attempt_at: state.last_attempt_at || null,
-    last_result: state.last_result || null,
+    last_result: effectiveLastResult,
     last_update_error: state.last_error || null,
     last_failure_kind: state.last_failure_kind || null,
     install_method: installContext?.method || null,
@@ -67,16 +140,22 @@ export async function checkForUpdate({
   timeoutMs = 5_000,
   force = false,
   installContext = null,
+  env = process.env,
+  registryUrl = null,
 } = {}) {
   const current = readUpdateState(stateDir);
+  const lockActive = isUpdateLockActive(stateDir, { now });
   if (!force && !updateCheckIsDue(current, { now })) {
-    return buildUpdateStatus({ config, state: current, currentVersion, installContext });
+    return buildUpdateStatus({ config, state: current, currentVersion, installContext, lockActive });
   }
+  const latestUrl = registryUrl
+    ? `${normalizeRegistryBase(registryUrl) || DEFAULT_NPM_REGISTRY}/@originrouter%2fcli/latest`
+    : resolveNpmLatestUrl({ env });
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   timeout.unref?.();
   try {
-    const response = await fetchFn(NPM_LATEST_URL, {
+    const response = await fetchFn(latestUrl, {
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });
@@ -89,7 +168,7 @@ export async function checkForUpdate({
       last_checked_at: now.toISOString(),
       last_check_error: null,
     });
-    return buildUpdateStatus({ config, state: next, currentVersion, installContext });
+    return buildUpdateStatus({ config, state: next, currentVersion, installContext, lockActive });
   } catch (error) {
     const next = writeUpdateState(stateDir, {
       last_check_attempt_at: now.toISOString(),
@@ -97,7 +176,7 @@ export async function checkForUpdate({
     });
     const wrapped = new Error(next.last_check_error);
     wrapped.code = "UPDATE_CHECK_FAILED";
-    wrapped.status = buildUpdateStatus({ config, state: next, currentVersion, installContext });
+    wrapped.status = buildUpdateStatus({ config, state: next, currentVersion, installContext, lockActive });
     throw wrapped;
   } finally {
     clearTimeout(timeout);
@@ -110,5 +189,6 @@ export function cachedUpdateStatus({ stateDir, config, currentVersion = VERSION,
     state: readUpdateState(stateDir),
     currentVersion,
     installContext,
+    lockActive: isUpdateLockActive(stateDir),
   });
 }

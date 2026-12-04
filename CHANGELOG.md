@@ -3,6 +3,140 @@
 All notable changes to OriginRouter CLI will be documented here. The project
 uses Semantic Versioning and follows the Keep a Changelog structure.
 
+## 0.7.1 - 2026-12-04
+
+### Added
+
+- **Subagent transcripts are readable from the App.** A Claude or Codex run
+  that fans out into subagents used to expose only its main thread: the
+  children worked, but nobody could read what they did. Each registered run
+  now opens its native subagent transcripts — Claude's `subagents` directory,
+  Codex's recorded child sessions — as read-only views scoped to the run
+  itself. No caller-supplied path or provider session id is ever used to open
+  history, so a view can only ever reach the children of the run it belongs
+  to. Pages are capped in count and bytes, and a message the App sends to a
+  waiting subagent is delivered through the same intent path as the main
+  thread's.
+- **A launch announces itself before it exists.** A session the App asked for
+  used to be invisible until the child process had started answering — a slow
+  provider left the reader staring at nothing. The supervisor now reports a
+  `session.starting` projection as soon as the launch is accepted, so the App
+  can draw the session in its starting state instead of pretending the click
+  did nothing.
+- **The reasoning level the reader picks at launch is pinned end to end.**
+  The level travels App payload → supervisor argv → session validation → the
+  first query's settings file (Claude) or the first turn's collaboration mode
+  (Codex), and the projections let the App read what was forwarded before the
+  first answer arrives.
+- **Context compaction is a timeline event.** When Claude or Codex compacts
+  the conversation, the run now reports `context_compacting` and
+  `context_compacted` (or the failed/cancelled variant) as visible activity,
+  instead of the transcript silently shrinking.
+- **Self-updates are staged, verified and repairable.** An update installs
+  into a staging slot and is committed only after its platform runtime
+  packages verify — a half-written install no longer replaces the working
+  one, and a failed commit rolls the active slot back. `update --repair`
+  restores missing platform packages in place, `update` reports when runtime
+  dependencies are incomplete instead of declaring the version current, and a
+  crashed update is reconciled on the next run rather than leaving the
+  installation in an unknown state.
+- **Workspace browsing canonicalizes what it publishes.** A browsed directory
+  is resolved to its real path, checked against the registered workspaces and
+  the unattended-readiness preflight before it is offered, so a symlink or a
+  `~`-relative spelling cannot publish a path the session would not be
+  allowed to open.
+- **Memory history is sync only with consent, and fails closed.** Agent
+  history chunks are reported only when the server's memory consent answers
+  enabled; when the consent probe cannot be answered, the last cached consent
+  decides and a never-consented device sends nothing. The chunks themselves
+  are redacted for secrets and carry stable ids, so a re-sent chunk is
+  deduplicated rather than duplicated.
+- **Login tells you whether the device is actually online.** `auth` and the
+  login flow now report the service state in plain terms — not installed,
+  installed but not running, running but waiting for E2EE approval, or online
+  and visible in the App — and name the exact command that fixes the state,
+  instead of leaving a signed-in user to discover that the device never
+  appeared.
+- **A service stopped by hand stays stopped.** `service stop` writes a
+  marker that the update and restart paths respect, so a user who stopped the
+  daemon does not find it resurrected by an update; an explicit
+  `service start` clears the marker.
+
+### Changed
+
+- **A remote-coding caller no longer opens its own relay socket.** One
+  machine opens exactly one relay connection — the daemon's. A wrapper
+  running a remote-coding route now publishes its encrypted request envelope
+  through the daemon's local API and reads the answer frames back off the
+  same HTTP stream; the daemon pipes the frames in both directions without
+  ever seeing the plaintext, because the per-request decryption keys live in
+  the caller's process. A request whose HTTP consumer goes away is cancelled
+  upstream and dropped. The one exception is the key directory read, which
+  still goes to the relay directly: pinning the target's key is exactly the
+  kind of decision the caller must make with its own eyes.
+- **A superseded device stops fighting for its socket.** When another live
+  client claims this device's one relay socket, the wait before the next
+  reconnect now follows an exponential series that never resets for the life
+  of the process — two machines that used to kill each other's connection in
+  an endless ping-pong, resetting every pairwise E2EE session on each round,
+  decay into longer and longer stable windows instead. Ordinary drops never
+  touch the series, and the legitimate reclaim of a dead device's line is
+  unaffected, because a dead client never reconnects at all.
+- **Claude first-prompt previews are sanitized at the source.** The preview a
+  conversation reports strips IDE file and selection embeds, system reminders
+  and command plumbing before it is stored, and a bare slash command or an
+  empty shell yields no preview at all — the reader sees what the user
+  actually typed, not the markup wrapped around it. Transcript path reads are
+  cached against resolution and negative lookups expire after a minute, so
+  the poll no longer re-walks the filesystem for a file that does not exist.
+- **A conversation switch inside Claude Code hands the terminal over.**
+  `/resume`, `/branch` and `/clear` swap the conversation id and transcript
+  under the running process, and a wrapper that kept its old identity would
+  show the old conversation's messages under the new one's name. The run now
+  closes and the other conversation opens as a fresh wrapper — re-executed in
+  the foreground so the terminal keeps its keyboard, not forked into a
+  background process group. `/clear` while a turn is running is refused
+  rather than tearing the turn down mid-stream.
+- **Windows launches carry their own runtime facts.** A Claude SDK session on
+  Windows detects the Git Bash the SDK needs and passes it explicitly, falls
+  back to the bundled CLI executable when the SDK cannot resolve one, and
+  spawns children through the platform-aware resolver — so a session no
+  longer depends on whatever the user's PATH happened to contain.
+- **The proxy snapshot reports the route map's model aliases.** A device in
+  route mode now reads the alias keys out of its route map file, so the
+  control plane can see which models the proxy will actually answer for
+  rather than only that a route map exists.
+- **agy catalog probes go through the platform-aware spawn.** `agy models`
+  and `agy --version` are resolved the same way every other child process is,
+  so a Windows installation no longer fails to find a `agy.cmd` that the
+  installer itself put on the PATH.
+
+### Fixed
+
+- A `device_connection_superseded` close no longer triggers an immediate
+  reconnect: see the exponential series above.
+- Device-to-device relay transports re-establish their pairwise sessions
+  after a supersede fight instead of reusing a session the peer has already
+  reset.
+- The install scripts stage into `~/.originrouter/versions` under an install
+  lock and clean up a half-written staging directory on failure, so a
+  interrupted install no longer leaves the active tree in an unknown state.
+- A conversation with only bookkeeping events is no longer mistaken for one
+  with renderable history: the empty-conversation check now requires actual
+  user, agent, tool, or interaction events.
+
+### Upgrade notes
+
+- **No configuration change is needed.** Remote-coding callers stop opening
+  their own relay sockets on upgrade; nothing in the saved config names the
+  old path. A server that never learned to dispatch
+  `remote.coding.response.*` frames simply answers nothing, which reads as a
+  timed-out request exactly as an unreachable target did before.
+- **`update --repair` is the recovery path for a damaged install.** An
+  installation whose platform runtime packages are missing reports the fact
+  on `update` and restores them on `update --repair`; a reinstall is no
+  longer the only way back.
+
 ## 0.6.1 - 2026-11-26
 
 ### Added

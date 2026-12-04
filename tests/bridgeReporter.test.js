@@ -4,12 +4,13 @@ import test from "node:test";
 import {
   buildRuntimeEventEnvelope,
   buildAgentConversationMetadata,
+  fetchAgentMemoryConsent,
   createRuntimeEventReporter,
   pollResolvedApprovals,
-  reportAgentConversationMetadata,
+  reportAgentConversationMetadata as reportCatalog,
   reportAgentHistoryChunk,
   reportAgentHistoryManifest,
-  reconcileAgentCatalogPreview,
+  reconcileAgentCatalogPreview as reconcilePreview,
   reportAgentSessionHeartbeat,
   reportLocalControlRuntime,
   reportRuntimeEvent,
@@ -23,6 +24,21 @@ import { accountStateDir, activateAccount } from "../src/persistence/accounts.js
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const allowedMemory = { ok: true, enabled: true };
+const reportAgentConversationMetadata = (body, options) =>
+  reportCatalog(body, { memoryConsent: allowedMemory, ...options });
+const reconcileAgentCatalogPreview = (body, options) =>
+  reconcilePreview(body, { memoryConsent: allowedMemory, ...options });
+
+test("an older server without a consent endpoint does not authorize history", async () => {
+  const result = await fetchAgentMemoryConsent({
+    ensureFreshAccessTokenFn: async () => makeOAuthCredential({ deviceId: "device-1" }),
+    fetchFn: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "memory_consent_unavailable");
+});
 
 test("catalog and history uploads reject credentials from another account", async () => {
   const accountA = "sha256:account-a";
@@ -1318,4 +1334,25 @@ test("an escalation reaches its own endpoint with identifiers only", async () =>
     { stateDir: "/tmp/originrouter-missing-auth", fetchFn: async () => { throw new Error("should not fetch"); } },
   );
   assert.equal(unauthenticated.ok, false);
+});
+
+test("catalog sync omits content while memory is off or a session spans a pause", async () => {
+  const consent = { ok: true, enabled: true,
+    pausedIntervals: [[Date.parse("2026-06-01T00:00:01Z"), Date.parse("2026-06-01T00:00:03Z")]] };
+  const sent = [];
+  const options = {
+    ensureFreshAccessTokenFn: async () => makeOAuthCredential({ deviceId: "device-1" }),
+    fetchFn: async (_url, request) => {
+      sent.push(JSON.parse(request.body));
+      return { ok: true, status: 200 };
+    },
+  };
+  const payload = { conversationId: "c1", sessionId: "run1", title: "title", summary: "summary",
+    firstPromptPreview: "prompt", createdAt: "2026-06-01T00:00:00Z", lastActivityAt: "2026-06-01T00:00:04Z" };
+  await reportCatalog(payload, { ...options, memoryConsent: consent });
+  await reportCatalog(payload, { ...options, memoryConsent: { ok: true, enabled: false } });
+  await reportCatalog({ ...payload, createdAt: "2026-06-01T00:00:03Z" }, { ...options, memoryConsent: consent });
+  assert.deepEqual(sent.map(({ session_id, title, summary, first_prompt_preview }) =>
+    [session_id, title, summary, first_prompt_preview]),
+  [["run1", "", "", ""], ["run1", "", "", ""], ["run1", "title", "summary", "prompt"]]);
 });

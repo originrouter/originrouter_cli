@@ -1,6 +1,11 @@
 import { createNativeTitleSync } from "../agent/nativeTitleSync.js";
 import process from "node:process";
-import { reportLocalControlRuntime, reportSupervisorEscalation } from "../agent/bridgeReporter.js";
+import {
+  buildRuntimeEventEnvelope,
+  reportLocalControlRuntime,
+  reportRuntimeEvent,
+  reportSupervisorEscalation,
+} from "../agent/bridgeReporter.js";
 import { syncAgentActivityCatalog } from "../agent/agentActivityCatalogSync.js";
 import { syncAgentHistoryBodies } from "../agent/agentHistorySync.js";
 import { AgentBudgetStore } from "../agent/agentBudgetStore.js";
@@ -105,6 +110,7 @@ import {
 import { loopbackDialHost } from "../local/localApiHttp.js";
 import {
   buildProxyBaseUrl,
+  DAEMON_RESTART_EXIT_CODE,
   httpHost,
   localControlProviderSnapshot,
   localControlRouteSnapshot,
@@ -458,7 +464,26 @@ export async function startDaemon(args) {
   const managedAgentSupervisor = new ManagedAgentSupervisor({
     catalog: agentCatalog,
     deviceId: effectiveDeviceId,
+    deviceName: defaultDeviceDisplayName(),
     relayUrl,
+    registry: externalAgentRegistry,
+    reportLaunchingFn: relayMode !== "local"
+      ? ({ sessionId, agentType, nativeSessionId, title, deviceName, workspaceDisplayPath }) => {
+        const envelope = buildRuntimeEventEnvelope({
+          sessionId,
+          agentType,
+          nativeSessionId,
+          title,
+          deviceName: deviceName || defaultDeviceDisplayName(),
+          workspaceDisplayPath,
+          eventType: "session.starting",
+          sequence: 0,
+          clientEventId: `launch_starting:${sessionId}`,
+        });
+        if (!envelope) return null;
+        return reportRuntimeEvent(envelope, { stateDir });
+      }
+      : null,
     agentBudgetStore,
   });
   const scheduledTaskStore = new ScheduledTaskStore({ stateDir });
@@ -823,7 +848,7 @@ export async function startDaemon(args) {
   let authContextTimer = null;
   let compatibilityUpdateTimer = null;
   let deviceNameTimer = null;
-  const shutdown = async (signal) => {
+  const shutdown = async (signal, { exitCode = 0 } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(agentDeletionSyncTimer);
@@ -897,16 +922,17 @@ export async function startDaemon(args) {
     } catch (e) {
       console.error(`[daemon] agent catalog close: ${e.message}`);
     }
-    process.exit(0);
+    process.exit(exitCode);
   };
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGHUP", () => shutdown("SIGHUP"));
 
   // Re-login for the same account keeps accountScope unchanged, but replaces
-  // the OAuth session and the session-scoped E2EE cache. Restart the daemon so
-  // its WebSocket, stores, and credentials cannot remain bound to the old
-  // session. A supervised service will launch the replacement automatically.
+  // the OAuth session and the session-scoped E2EE cache. Exit with the
+  // dedicated restart code so launchd, systemd, and the Windows service
+  // wrapper relaunch a fresh daemon cleanly without keeping stale stores or
+  // credentials bound to the previous session.
   authContextTimer = setInterval(() => {
     if (shuttingDown) return;
     const credential = readCodingAuth(stateDir);
@@ -919,7 +945,7 @@ export async function startDaemon(args) {
       nextAccountScope !== accountScope ||
       nextSessionId !== sessionId
     ) {
-      void shutdown("AUTH_CONTEXT_CHANGED");
+      void shutdown("AUTH_CONTEXT_CHANGED", { exitCode: DAEMON_RESTART_EXIT_CODE });
     }
   }, 5_000);
   authContextTimer.unref?.();
@@ -1056,7 +1082,7 @@ export async function startDaemon(args) {
       console.warn(
         `[daemon] account context changed (${previousAccountScope || "none"} -> ${nextAccountScope || "none"}); restarting local state`,
       );
-      void shutdown("ACCOUNT_CHANGED");
+      void shutdown("ACCOUNT_CHANGED", { exitCode: DAEMON_RESTART_EXIT_CODE });
       return;
     }
     const accessToken = credential?.accessTokens?.control?.token;
@@ -1272,7 +1298,7 @@ export async function startDaemon(args) {
         console.warn(
           `[daemon] account context changed (${accountScope || "none"} -> ${liveAccountScope || "none"}); restarting local state`,
         );
-        await shutdown("ACCOUNT_CHANGED");
+        await shutdown("ACCOUNT_CHANGED", { exitCode: DAEMON_RESTART_EXIT_CODE });
         return;
       }
       // Enrollment must precede the first Relay handshake: the Relay no

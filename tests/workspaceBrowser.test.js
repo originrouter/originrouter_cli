@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -119,6 +119,21 @@ try {
     () => catalog.trustWorkspace("/", { deviceId: "device-1" }),
     (error) => error.code === "WORKSPACE_UNSAFE",
   );
+
+  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+    const sealed = join(projects, "sealed-app");
+    mkdirSync(sealed);
+    mkdirSync(join(sealed, "hidden-child"));
+    chmodSync(sealed, 0o000);
+    try {
+      page = await browseAgentWorkspaces({ path: sealed, catalog, deviceId: "device-1" });
+      assert.equal(page.current_path, realpathSync(sealed), "an unreadable directory is still a location");
+      assert.deepEqual(page.entries, [], "an unreadable directory degrades to an empty page");
+      assert.equal(page.list_error, "EACCES", "the page names the OS error");
+    } finally {
+      chmodSync(sealed, 0o755);
+    }
+  }
 } finally {
   catalog.close();
 }

@@ -16,8 +16,10 @@ import { ensureStateDir } from "./state.js";
 import { activeAccountStateDir } from "./accounts.js";
 import {
   readAgentSessionTitle,
+  readClaudeTranscriptMeta,
   readAgyConversationName,
   looksLikePlaceholderTitle,
+  sanitizeFirstPromptPreview,
 } from "../agent/agentTitleSource.js";
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
 import {
@@ -235,6 +237,11 @@ export class AgentCatalog {
       END;
     `);
     this.db.transaction(() => {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS queue_native_display_fallback;
+        DROP TRIGGER IF EXISTS reset_native_display_fallback;
+        DELETE FROM agent_catalog_preview_queue WHERE field = 'native_display_fallback';
+      `);
       const columns = this.db.prepare("PRAGMA table_info(agent_conversation_deletions)").all();
       if (!columns.some((column) => column.name === "next_cloud_attempt")) {
         this.db.exec("ALTER TABLE agent_conversation_deletions ADD COLUMN next_cloud_attempt INTEGER NOT NULL DEFAULT 0");
@@ -312,57 +319,85 @@ export class AgentCatalog {
   // concurrent rename, resume, or change of native identity.
   refreshMissingNativeTitles() {
     if (this.titleRefresh) return this.titleRefresh;
-    if (Date.now() < (this.nextTitleProbeAt || 0)) return;
-    this.titleRefresh = this._refreshMissingNativeTitles().finally(() => {
+    const fullScan = Date.now() >= (this.nextTitleProbeAt || 0);
+    if (!fullScan && !this.dirtyTitleRows?.size) return;
+    const dirty = this.dirtyTitleRows;
+    this.dirtyTitleRows = new Set();
+    this.titleRefresh = this._refreshMissingNativeTitles(fullScan ? null : dirty).finally(() => {
       this.titleRefresh = null;
-      this.nextTitleProbeAt = Date.now() + 60_000;
+      if (fullScan) this.nextTitleProbeAt = Date.now() + 60_000;
     });
     return this.titleRefresh;
   }
 
-  async _refreshMissingNativeTitles() {
-    const query = this.db.prepare(`
+  async _refreshMissingNativeTitles(ids) {
+    if (ids) {
+      const byId = this.db.prepare(`
+        SELECT c.conversation_id, c.native_session_id, c.agent_type, c.transcript_locator,
+               c.title, c.first_prompt_preview, w.canonical_path
+        FROM agent_conversations c LEFT JOIN agent_workspaces w USING (workspace_id)
+        WHERE c.conversation_id = ? AND c.native_session_id <> '' AND c.local_title_request = '' AND c.title_revision = 0 AND c.title_is_custom = 0
+          AND c.agent_type IN ('agy','claude','codex') AND is_placeholder_title(c.title, c.agent_type)
+      `);
+      for (const id of ids) {
+        if (!this.db.open) return;
+        const row = byId.get(id);
+        if (row && row.agent_type !== "codex") this._refreshNativeTitle(row);
+      }
+      return;
+    }
+    const rows = this.db.prepare(`
       SELECT c.conversation_id, c.native_session_id, c.agent_type, c.transcript_locator,
              c.title, c.first_prompt_preview, w.canonical_path
       FROM agent_conversations c LEFT JOIN agent_workspaces w USING (workspace_id)
-      WHERE c.conversation_id > ? AND c.native_session_id <> '' AND c.local_title_request = '' AND c.title_revision = 0 AND c.title_is_custom = 0
+      WHERE c.native_session_id <> '' AND c.local_title_request = '' AND c.title_revision = 0 AND c.title_is_custom = 0
         AND c.agent_type IN ('agy','claude','codex') AND is_placeholder_title(c.title, c.agent_type)
-      ORDER BY c.conversation_id LIMIT 8
-    `);
-    let cursor = "";
-    while (this.db.open) {
-      const rows = query.all(cursor);
-      for (const row of rows) this._refreshNativeTitle(row);
-      if (rows.length < 8) return;
-      cursor = rows.at(-1).conversation_id;
-      await yieldToDaemon();
+      ORDER BY c.last_activity_at DESC, c.conversation_id DESC LIMIT 100
+    `).all();
+    for (let index = 0; index < rows.length; index += 1) {
+      if (!this.db.open) return;
+      this._refreshNativeTitle(rows[index]);
+      if ((index + 1) % 16 === 0) await yieldToDaemon();
     }
   }
 
   _refreshNativeTitle(row) {
-    let transcriptPath = row.transcript_locator;
-    if (!transcriptPath && row.agent_type === "claude" && row.canonical_path &&
-        /^[a-zA-Z0-9_-]+$/.test(row.native_session_id)) {
-      transcriptPath = claudeTranscriptPathForSession(row.canonical_path, row.native_session_id);
-    }
-    const { title, preview } = row.agent_type === "agy"
-      ? readAgyConversationName(row.native_session_id)
-      : { title: readAgentSessionTitle({
+    let title = "";
+    let preview = "";
+    let resolvedLocator = row.transcript_locator || "";
+    if (row.agent_type === "agy") {
+      ({ title, preview } = readAgyConversationName(row.native_session_id));
+    } else if (row.agent_type === "claude") {
+      const meta = readClaudeTranscriptMeta(row.transcript_locator, {
+        nativeSessionId: row.native_session_id,
+        canonicalPath: row.canonical_path,
+      });
+      title = meta.title || meta.summary;
+      preview = meta.firstPrompt;
+      if (!resolvedLocator && meta.transcriptPath) resolvedLocator = meta.transcriptPath;
+    } else {
+      title = readAgentSessionTitle({
         agentType: row.agent_type,
         nativeSessionId: row.native_session_id,
-        transcriptPath,
-      }) };
+        transcriptPath: row.transcript_locator,
+      });
+    }
     const foundTitle = !looksLikePlaceholderTitle(title, row.agent_type);
-    const previewChanged = Boolean(preview && preview !== row.first_prompt_preview);
-    if (!foundTitle && !previewChanged) return;
+    const previewFilled = !row.first_prompt_preview && Boolean(preview);
+    const locatorFilled = !row.transcript_locator && Boolean(resolvedLocator);
+    if (!this.db.open || (!foundTitle && !previewFilled && !locatorFilled)) return;
     this.db.transaction(() => {
       const updated = this.db.prepare(`
-        UPDATE agent_conversations SET title = ?, first_prompt_preview = ?
+        UPDATE agent_conversations SET title = ?, first_prompt_preview = ?, transcript_locator = ?
         WHERE conversation_id = ? AND native_session_id = ? AND agent_type = ?
           AND local_title_request = '' AND title_revision = 0 AND title_is_custom = 0 AND title = ? AND first_prompt_preview = ?
-      `).run(foundTitle ? title : row.title, preview || row.first_prompt_preview,
-        row.conversation_id, row.native_session_id, row.agent_type, row.title, row.first_prompt_preview);
-      if (updated.changes && (foundTitle || (row.agent_type === "agy" && previewChanged))) {
+      `).run(
+        foundTitle ? title : row.title,
+        previewFilled ? preview : row.first_prompt_preview,
+        locatorFilled ? resolvedLocator : row.transcript_locator,
+        row.conversation_id, row.native_session_id, row.agent_type, row.title, row.first_prompt_preview,
+      );
+      if (updated.changes && (foundTitle || previewFilled)) {
         this.db.prepare("INSERT INTO agent_catalog_insert_queue(conversation_id) VALUES (?)").run(row.conversation_id);
       }
     }).immediate();
@@ -1188,8 +1223,11 @@ export class AgentCatalog {
     const updates = [];
     const values = [];
     if (type === "user.text" && text) {
-      updates.push("first_prompt_preview = CASE WHEN first_prompt_preview = '' THEN ? ELSE first_prompt_preview END");
-      values.push(text.slice(0, 1024));
+      const cleanedPrompt = sanitizeFirstPromptPreview(text, 1024);
+      if (cleanedPrompt) {
+        updates.push("first_prompt_preview = CASE WHEN first_prompt_preview = '' THEN ? ELSE first_prompt_preview END");
+        values.push(cleanedPrompt);
+      }
       updates.push("last_message_preview = ?");
       values.push(text.slice(0, 1024));
     } else if (type === "agent.text" && text) {
@@ -1216,6 +1254,9 @@ export class AgentCatalog {
     if (type === "agent.session.start" && event.transcriptPath) {
       updates.push("transcript_locator = ?");
       values.push(canonicalPath(event.transcriptPath));
+    }
+    if (["user.text", "agent.task.complete", "agent.session_id"].includes(type)) {
+      (this.dirtyTitleRows ??= new Set()).add(conversationId);
     }
     updates.push("last_activity_at = MAX(last_activity_at, ?)");
     values.push(createdAt, conversationId);

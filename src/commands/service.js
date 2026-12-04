@@ -5,7 +5,7 @@ import { dirname, join, posix as posixPath, resolve, win32 as win32Path } from "
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { readApiToken } from "../persistence/authToken.js";
-import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
+import { DAEMON_RESTART_EXIT_CODE, liveDaemonPid } from "../daemon/daemonPrimitives.js";
 import { DEFAULT_BIND_ADDRESS } from "../local/localApi.js";
 import { loopbackDialHost } from "../local/localApiHttp.js";
 import { getStateDir, readDaemonState, readLocalApiConfig } from "../persistence/state.js";
@@ -14,6 +14,33 @@ import { quoteWindowsArgument } from "../utils/spawn.js";
 const SERVICE_LABEL = "com.originrouter.daemon";
 const SYSTEMD_UNIT = "originrouter.service";
 const WINDOWS_TASK = "OriginRouterDaemon";
+const USER_STOPPED_MARKER = "service-stopped-by-user";
+
+export function serviceUserStoppedMarkerPath(stateDir = getStateDir()) {
+  return join(stateDir, USER_STOPPED_MARKER);
+}
+
+export function isServiceStoppedByUser(stateDir = getStateDir()) {
+  return existsSync(serviceUserStoppedMarkerPath(stateDir));
+}
+
+function markServiceStoppedByUser(stateDir = getStateDir()) {
+  try {
+    ensureDir(stateDir);
+    writeFileSync(serviceUserStoppedMarkerPath(stateDir), `${new Date().toISOString()}\n`, "utf8");
+  } catch {
+    // Best-effort intent tracking must never prevent stopping the service.
+  }
+}
+
+function clearServiceStoppedByUser(stateDir = getStateDir()) {
+  try {
+    const markerPath = serviceUserStoppedMarkerPath(stateDir);
+    if (existsSync(markerPath)) unlinkSync(markerPath);
+  } catch {
+    // Best-effort cleanup.
+  }
+}
 
 function parseServiceArgs(args) {
   const dryRun = args.includes("--dry-run");
@@ -66,6 +93,7 @@ export function buildServiceEnvironmentPath({
   cliPath,
   inheritedPath = process.env.PATH,
   currentPlatform = platform(),
+  env = process.env,
 } = {}) {
   const pathApi = currentPlatform === "win32" ? win32Path : posixPath;
   const separator = pathApi.delimiter;
@@ -74,7 +102,11 @@ export function buildServiceEnvironmentPath({
     .map((item) => item.trim())
     .filter(Boolean);
   const fallbacks = currentPlatform === "win32"
-    ? []
+    ? [
+        env?.APPDATA ? win32Path.join(env.APPDATA, "npm") : "",
+        env?.LOCALAPPDATA ? win32Path.join(env.LOCALAPPDATA, "agy", "bin") : "",
+        env?.USERPROFILE ? win32Path.join(env.USERPROFILE, ".local", "bin") : "",
+      ].filter(Boolean)
     : [
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -150,7 +182,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=${systemdQuote(nodePath)} ${systemdQuote(cliPath)} daemon
 Environment=${systemdQuote(`PATH=${environmentPath}`)}
-Restart=on-failure
+Restart=always
 RestartSec=5
 WorkingDirectory=${homedir()}
 StandardOutput=append:${stdoutPath}
@@ -176,9 +208,9 @@ export function buildWindowsTaskXml({
   // launched. Single-quoted strings are literal in PowerShell; the embedded
   // double quotes around cliPath stay intact.
   const args = psSingleQuote(`"${cliPath}" daemon --originrouter-service-home "${stateDir}"`);
+  const failedMarker = psSingleQuote(win32Path.join(stateDir, "service-start-failed"));
   const logCommand = [
     "$ErrorActionPreference = 'Stop'",
-    `if (Test-Path -LiteralPath ${psSingleQuote(win32Path.join(stateDir, "service-start-failed"))}) { exit 0 }`,
     `$env:PATH = ${psSingleQuote(environmentPath)}`,
     `$env:ORIGINROUTER_HOME = ${psSingleQuote(stateDir)}`,
     // The GUI launcher hides PowerShell before Windows creates its console.
@@ -187,7 +219,11 @@ export function buildWindowsTaskXml({
     // With a quickly exiting redirected child, WaitForExit on the returned
     // Process can leave ExitCode null in PowerShell 5.1. Start-Process -Wait
     // retains the exit code; otherwise a daemon crash is reported as success.
-    `try { $p = Start-Process -FilePath ${psSingleQuote(nodePath)} -ArgumentList ${args} -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput ${psSingleQuote(stdoutPath)} -RedirectStandardError ${psSingleQuote(stderrPath)}; exit $p.ExitCode } catch { [IO.File]::AppendAllText(${psSingleQuote(stderrPath)}, ($_ | Out-String)); exit 1 }`,
+    // When the daemon exits with DAEMON_RESTART_EXIT_CODE (e.g. after login,
+    // re-login, or logout), relaunch immediately in-place instead of relying
+    // on Task Scheduler's RestartOnFailure (which ignores exit 0, enforces a
+    // 1-minute minimum delay, and stops permanently after 3 restarts).
+    `try { $rapid = 0; while ($true) { if (Test-Path -LiteralPath ${failedMarker}) { exit 0 }; $started = [DateTime]::UtcNow; $p = Start-Process -FilePath ${psSingleQuote(nodePath)} -ArgumentList ${args} -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput ${psSingleQuote(stdoutPath)} -RedirectStandardError ${psSingleQuote(stderrPath)}; $code = $p.ExitCode; if ($code -ne ${DAEMON_RESTART_EXIT_CODE}) { exit $code }; if (([DateTime]::UtcNow - $started).TotalSeconds -lt 15) { $rapid++ } else { $rapid = 0 }; if ($rapid -ge 5) { exit 1 }; Start-Sleep -Seconds 1 } } catch { [IO.File]::AppendAllText(${psSingleQuote(stderrPath)}, ($_ | Out-String)); exit 1 }`,
   ].join("; ");
   const encoded = powershellEncodedCommand(logCommand);
   return `<?xml version="1.0" encoding="UTF-16"?>
@@ -386,6 +422,24 @@ export function isServiceInstalled(currentPlatform = platform()) {
   return Boolean(paths.configPath && existsSync(paths.configPath));
 }
 
+function readWindowsRegistryPath() {
+  try {
+    const script = "[Environment]::GetEnvironmentVariable('Path','User'), [Environment]::GetEnvironmentVariable('Path','Machine') | Where-Object { $_ } | ForEach-Object { $_ }";
+    const output = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(script)],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000, windowsHide: true },
+    );
+    return String(output || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join(";");
+  } catch {
+    return "";
+  }
+}
+
 function serviceConfigForPlatform(currentPlatform = platform()) {
   const paths = servicePaths(currentPlatform);
   const common = {
@@ -395,9 +449,13 @@ function serviceConfigForPlatform(currentPlatform = platform()) {
     stderrPath: paths.stderr,
     stateDir: getStateDir(),
   };
+  const liveInheritedPath = currentPlatform === "win32"
+    ? [process.env.PATH, readWindowsRegistryPath()].filter(Boolean).join(";")
+    : process.env.PATH;
   common.environmentPath = buildServiceEnvironmentPath({
     nodePath: common.nodePath,
     cliPath: common.cliPath,
+    inheritedPath: liveInheritedPath,
     currentPlatform,
   });
   if (currentPlatform === "darwin") {
@@ -460,7 +518,51 @@ export async function waitForLocalApiReady({
   throw new Error(`OriginRouter Local API was not ready within ${timeoutMs}ms${lastUrl ? ` (${lastUrl})` : ""}. Check ${logPaths().stderr}.`);
 }
 
-function installService({ dryRun = false } = {}) {
+export async function waitForRelayOnlineStatus({
+  timeoutMs = 4_000,
+  pollIntervalMs = 300,
+  readState = readDaemonState,
+  readToken = () => readApiToken(getStateDir()),
+  fetchFn = globalThis.fetch,
+  sleep = delay,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let last = { reachable: false, connected: false, authState: null, authError: null };
+  while (true) {
+    const state = readState();
+    const baseUrl = localApiUrlFromState(state);
+    if (baseUrl) {
+      try {
+        const token = readToken();
+        const remainingForFetch = Math.max(250, deadline - Date.now());
+        const response = await fetchFn(`${baseUrl}/local/status`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: AbortSignal.timeout(remainingForFetch),
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          const relay = payload?.relay || {};
+          last = {
+            reachable: true,
+            connected: Boolean(relay.connected),
+            authState: relay.authState ?? null,
+            authError: relay.authError ?? null,
+          };
+          if (last.connected || last.authState === "disabled") {
+            return last;
+          }
+        }
+      } catch {
+        // Keep polling until the short deadline expires.
+      }
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return last;
+    await sleep(Math.min(pollIntervalMs, remaining));
+  }
+}
+
+export function installService({ dryRun = false } = {}) {
   const currentPlatform = platform();
   const { paths, body } = serviceConfigForPlatform(currentPlatform);
   const previousConfig = !dryRun && existsSync(paths.configPath) ? readFileSync(paths.configPath) : null;
@@ -469,7 +571,7 @@ function installService({ dryRun = false } = {}) {
     // Reinstalling must release the old wrapper and daemon before replacing
     // the task. Otherwise IgnoreNew can leave the old CLI running after an
     // upgrade, and the new setup still probes its broken API.
-    stopService({ dryRun });
+    stopService({ dryRun, recordUserStop: false });
   }
   if (dryRun) {
     console.log(`# would write ${paths.configPath}`);
@@ -564,8 +666,9 @@ export function warnIfLocalApiPortMoved(expectedPort, localApiUrl) {
   ].join("\n"));
 }
 
-async function startService({ dryRun = false } = {}) {
+export async function startService({ dryRun = false } = {}) {
   const currentPlatform = platform();
+  if (!dryRun) clearServiceStoppedByUser();
   // Read before the daemon can rewrite it, so the comparison is against the port
   // that was actually requested rather than the one it ended up on.
   const expectedPort = dryRun ? null : readLocalApiConfig().port;
@@ -603,7 +706,7 @@ async function startService({ dryRun = false } = {}) {
         // Scheduled retries must not resurrect a start that we reported as
         // failed. A deliberate subsequent start clears this marker.
         writeFileSync(join(getStateDir(), "service-start-failed"), String(error.message));
-        stopService({ dryRun });
+        stopService({ dryRun, recordUserStop: false });
       } catch (failure) {
         cleanupError = failure;
       }
@@ -681,8 +784,8 @@ export function assertNoRunningDaemon({
 }
 
 export async function restartService({ dryRun = false } = {}) {
-  if (platform() === "win32") stopService({ dryRun });
-  else try { stopService({ dryRun }); } catch {}
+  if (platform() === "win32") stopService({ dryRun, recordUserStop: false });
+  else try { stopService({ dryRun, recordUserStop: false }); } catch {}
   if (platform() === "darwin" && !dryRun) {
     await waitForLaunchdUnloaded();
   }
@@ -729,17 +832,22 @@ export function buildWindowsStopCommand({ cliPath, stateDir, pid = null, taskNam
   ].join("; ");
 }
 
-function stopService({ dryRun = false } = {}) {
+function stopService({ dryRun = false, recordUserStop = true } = {}) {
   const currentPlatform = platform();
+  const shouldRecordUserStop = !dryRun
+    && recordUserStop
+    && process.env.ORIGINROUTER_INTERNAL_SERVICE_STOP !== "1";
   if (currentPlatform === "darwin") {
     const paths = servicePaths(currentPlatform);
     const target = `gui/${userInfo().uid}`;
     tryRun("launchctl", ["bootout", target, paths.configPath], { dryRun });
+    if (shouldRecordUserStop) markServiceStoppedByUser();
     console.log("OriginRouter service stopped. Autostart file remains installed.");
     return;
   }
   if (currentPlatform === "linux") {
     run("systemctl", ["--user", "stop", SYSTEMD_UNIT], { dryRun });
+    if (shouldRecordUserStop) markServiceStoppedByUser();
     console.log("OriginRouter service stopped. Autostart remains enabled.");
     return;
   }
@@ -750,6 +858,7 @@ function stopService({ dryRun = false } = {}) {
     run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-EncodedCommand", powershellEncodedCommand(command)], { dryRun });
     const statePath = join(getStateDir(), "daemon.state.json");
     if (!dryRun && existsSync(statePath)) unlinkSync(statePath);
+    if (shouldRecordUserStop) markServiceStoppedByUser();
     console.log("OriginRouter service stopped. Autostart task remains installed.");
     return;
   }
@@ -783,8 +892,9 @@ function statusService({ dryRun = false } = {}) {
 function uninstallService({ dryRun = false } = {}) {
   const currentPlatform = platform();
   const paths = servicePaths(currentPlatform);
+  if (!dryRun) clearServiceStoppedByUser();
   if (currentPlatform === "darwin") {
-    try { stopService({ dryRun }); } catch {}
+    try { stopService({ dryRun, recordUserStop: false }); } catch {}
     if (dryRun) console.log(`$ rm ${paths.configPath}`);
     else if (existsSync(paths.configPath)) unlinkSync(paths.configPath);
     console.log("OriginRouter service uninstalled.");
@@ -800,7 +910,7 @@ function uninstallService({ dryRun = false } = {}) {
     return;
   }
   if (currentPlatform === "win32") {
-    stopService({ dryRun });
+    stopService({ dryRun, recordUserStop: false });
     runSchtasks(["/Delete", "/TN", WINDOWS_TASK, "/F"], { dryRun });
     if (dryRun) console.log(`$ rm ${paths.configPath}`);
     else if (existsSync(paths.configPath)) unlinkSync(paths.configPath);
@@ -860,7 +970,7 @@ export async function handleServiceCommand(args) {
   if (action === "refresh") {
     // Called in a fresh CLI process after updating the installed package.
     // Rebuild the task/unit with the new implementation and executable paths.
-    if (platform() !== "win32") stopService({ dryRun });
+    if (platform() !== "win32") stopService({ dryRun, recordUserStop: false });
     installService({ dryRun });
     if (args.includes("--start")) await startService({ dryRun });
     return;

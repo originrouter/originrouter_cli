@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { scheduleForceKill } from "./processTreeKill.js";
 import {
   CMD_SHIM_PATTERN,
+  resolveWindowsCmdExe,
   resolveWindowsCommand,
   toWindowsCommandLine,
 } from "../utils/spawn.js";
@@ -83,23 +84,50 @@ export function disableNestedPtyOutputPostprocessing(
 // Pure helper: pick what node-pty should spawn. On Windows, ConPTY launches
 // through CreateProcess, which — unlike PowerShell or the spawnCommand path —
 // never resolves bare names against PATH/PATHEXT and cannot execute .cmd/.bat
-// shims directly (npm installs `claude` as claude.cmd; node-pty then fails
-// with "File not found: claude"). Mirror spawnCommand: resolve the bare name
-// against PATH/PATHEXT and route shims through cmd.exe. node-pty does not
-// re-quote an argument that is already fully quoted, so the pre-quoted /c
-// line passes through untouched.
-export function resolvePtySpawnTarget(command, args, { platform = process.platform } = {}) {
+// shims directly (npm installs `claude`/`codex` as .cmd shims).
+//
+// Two node-pty Windows quirks require care here:
+//   1. Passing a bare "cmd.exe" hits path_util::get_shell_path() in conpty.cc,
+//      which has an upstream bug: if `file_exists(filename)` matches in cwd
+//      (e.g. elevated cmd.exe starting in C:\Windows\System32), it returns an
+//      empty string and throws "File not found: ". Always pass an absolute
+//      cmd.exe path so PathIsRelativeW is false.
+//   2. Passing `args` as a string[] runs argsToCommandLine()'s character loop,
+//      which escapes every `"` into `\"` even when outer quotes are already
+//      present — turning `"/c" "\"C:\...\claude.cmd ...\""` into
+//      `/c \"C:\...\claude.cmd ...\"` so cmd.exe rejects it. Passing `args` as
+//      a single pre-formatted CommandLine string triggers node-pty's verbatim
+//      `isCommandLine(args)` path instead (matching windowsVerbatimArguments).
+export function resolvePtySpawnTarget(
+  command,
+  args,
+  { platform = process.platform, env = process.env } = {},
+) {
   if (platform !== "win32") {
     return { command, args };
   }
-  const resolved = resolveWindowsCommand(command);
+  const resolved = resolveWindowsCommand(command, env);
   if (CMD_SHIM_PATTERN.test(resolved)) {
     return {
-      command: "cmd.exe",
-      args: ["/d", "/s", "/c", `"${toWindowsCommandLine(resolved, args)}"`],
+      command: resolveWindowsCmdExe(env),
+      args: `/d /s /c "${toWindowsCommandLine(resolved, args)}"`,
     };
   }
   return { command: resolved, args };
+}
+
+export function formatPtySpawnError(error, { command, targetCommand, platform = process.platform } = {}) {
+  const message = error instanceof Error ? error.message : String(error || "");
+  if (platform === "win32" && /^File not found:\s*/i.test(message)) {
+    const missing = message.replace(/^File not found:\s*/i, "").trim() || command || targetCommand || "executable";
+    const wrapped = new Error(
+      `Command "${missing}" was not found on PATH. Run \`originrouter setup\` to install missing agent runtimes, or ensure "${command || missing}" is available on PATH.`,
+      { cause: error },
+    );
+    wrapped.code = "ENOENT";
+    return wrapped;
+  }
+  return error;
 }
 
 export class PtyExecutor {
@@ -138,14 +166,18 @@ export class PtyExecutor {
       throw new Error("node-pty is not installed. Install it before using --executor pty.");
     }
 
-    const target = resolvePtySpawnTarget(command, args);
-    this.terminal = pty.spawn(target.command, target.args, {
-      name: "xterm-256color",
-      cols,
-      rows,
-      cwd,
-      env,
-    });
+    const target = resolvePtySpawnTarget(command, args, { env: env || process.env });
+    try {
+      this.terminal = pty.spawn(target.command, target.args, {
+        name: "xterm-256color",
+        cols,
+        rows,
+        cwd,
+        env,
+      });
+    } catch (error) {
+      throw formatPtySpawnError(error, { command, targetCommand: target.command });
+    }
 
     // A PTY slave normally applies OPOST/ONLCR before its master receives
     // output. When the parent TTY already switched to -opost (the standard

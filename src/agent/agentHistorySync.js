@@ -4,7 +4,7 @@ import { readCodexConversationHistory } from "../adapters/codex/jsonlScanner.js"
 import { readClaudeConversationHistory } from "../runtime/claudeConversationHistory.js";
 import { readAgyConversationHistory } from '../adapters/agy/history.js';
 import { redactDisplayText, redactDisplayValue } from "../security/displayRedaction.js";
-import { reportAgentHistoryChunk, reportAgentHistoryManifest } from "./bridgeReporter.js";
+import { fetchAgentMemoryConsent, reportAgentHistoryChunk, reportAgentHistoryManifest } from "./bridgeReporter.js";
 import { accountSelectionRoot } from "../persistence/accounts.js";
 
 
@@ -131,6 +131,33 @@ function writeState(catalog, state) {
   catalog.setMeta?.(SYNC_META_KEY, JSON.stringify(state));
 }
 
+const CONSENT_META_KEY = "agent_history_memory_consent_v1";
+
+function readConsentCache(catalog) {
+  try {
+    const cached = JSON.parse(catalog.getMeta?.(CONSENT_META_KEY) || "{}") || {};
+    return typeof cached.enabled === "boolean" ? cached : null;
+  } catch { return null; }
+}
+
+function writeConsentCache(catalog, enabled) {
+  catalog.setMeta?.(CONSENT_META_KEY, JSON.stringify({
+    enabled, checked_at: new Date().toISOString(),
+  }));
+}
+
+async function resolveMemoryConsent({ catalog, consentFn, options }) {
+  const probe = typeof consentFn === "function" ? await consentFn(options) : null;
+  if (probe?.ok && typeof probe.enabled === "boolean") {
+    writeConsentCache(catalog, probe.enabled);
+    return probe;
+  }
+  // A last-known denial still suppresses work. A stale grant cannot authorize
+  // reading transcripts when the service cannot confirm the current policy.
+  return { ok: false, error: readConsentCache(catalog)?.enabled === false
+    ? "memory_disabled" : "memory_consent_unavailable" };
+}
+
 function selectConversations(catalog) {
   const read = () => {
     const rows = [];
@@ -155,10 +182,24 @@ function selectConversations(catalog) {
   ];
 }
 
-export function buildAgentHistoryChunks({ conversation, transcriptPath, contentVersion = 1 }) {
+export function buildAgentHistoryChunks({ conversation, transcriptPath, contentVersion = 1, pausedIntervals = [] }) {
   const messages = readCompleteHistory(conversation.agent_type, transcriptPath);
   const fallback = conversation.last_activity_at || conversation.created_at;
-  const entries = messages.map((message) => historyEntry(message, fallback)).filter(Boolean);
+  let userTurnStartedAt = null;
+  const allowed = pausedIntervals.length ? messages.filter((message) => {
+    const time = Date.parse(message.createdAt ?? "");
+    const canUse = Number.isFinite(time) && time > 0 && !pausedIntervals.some(
+      ([start, end]) => start <= time && (end === null || time < end),
+    );
+    if (message.role === "user") userTurnStartedAt = canUse ? time : null;
+    if (!canUse) userTurnStartedAt = null;
+    // Keep a response or tool trace only when its originating user turn was
+    // eligible. An unproven timestamp never falls back to the session date.
+    return canUse && userTurnStartedAt !== null && !pausedIntervals.some(
+      ([start]) => userTurnStartedAt < start && start <= time,
+    );
+  }) : messages;
+  const entries = allowed.map((message) => historyEntry(message, fallback)).filter(Boolean);
   return splitEntries(entries).map((group) => finalizeChunk({
     schema_version: 1,
     conversation_id: conversation.conversation_id,
@@ -180,12 +221,32 @@ export async function syncAgentHistoryBodies({
   stateDir,
   reportFn = reportAgentHistoryChunk,
   manifestFn = reportAgentHistoryManifest,
+  consentFn = fetchAgentMemoryConsent,
   nowFn = Date.now,
 } = {}) {
   if (!catalog?.listConversations || !catalog?.getConversationTranscriptLocator) {
     return { ok: false, error: "catalog_unavailable", scanned: 0, synced: 0 };
   }
   stateDir = catalog.stateDir || stateDir;
+  const options = { stateDir, expectedAccountStateDir: catalog.stateDir,
+    accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined };
+  // Account-level consent is checked once per pass, before any transcript
+  // scanning. While disabled the CLI does not even read local transcripts
+  // for upload purposes — the scans themselves are memory work.
+  const consent = await resolveMemoryConsent({ catalog, consentFn, options });
+  if (!consent.ok) {
+    return { ok: false, error: consent.error, scanned: 0, synced: 0, skipped: 0 };
+  }
+  if (!consent.enabled) {
+    return { ok: false, error: "memory_disabled", scanned: 0, synced: 0, skipped: 0 };
+  }
+  const pausedIntervals = consent.pausedIntervals || [];
+  if (pausedIntervals.length) options.memoryConsentRevision = pausedIntervals.at(-1)[0] + 1;
+  const memoryDisabled = (error) => {
+    if (error !== "memory_disabled" && error !== "memory_consent_changed") return false;
+    writeConsentCache(catalog, false);
+    return true;
+  };
   const state = readState(catalog);
   const conversations = selectConversations(catalog);
   let synced = 0;
@@ -204,7 +265,7 @@ export async function syncAgentHistoryBodies({
     }
     let probe;
     try {
-      probe = buildAgentHistoryChunks({ conversation, transcriptPath, contentVersion: 1 });
+      probe = buildAgentHistoryChunks({ conversation, transcriptPath, contentVersion: 1, pausedIntervals });
     } catch (error) {
       // A damaged, missing or oversized local transcript should not prevent
       // unrelated conversations from syncing. Do not checkpoint its content:
@@ -237,13 +298,14 @@ export async function syncAgentHistoryBodies({
       const now = nowFn();
       const lastCheck = Number(previous.index_retry_checked_at) || Date.parse(previous.synced_at || "") || 0;
       if (now < lastCheck || now - lastCheck >= INDEX_RETRY_INTERVAL_MS) {
-        const options = { stateDir, expectedAccountStateDir: catalog.stateDir,
-          accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined };
         const chunks = probe.map((chunk) => finalizeChunk({ ...chunk, content_version: previous.content_version }));
         const ids = chunks.map((chunk) => chunk.chunk_id);
         const status = await manifestFn("status", { conversation_id: conversation.conversation_id,
           content_version: previous.content_version, chunk_ids: ids }, options);
         if (!status?.ok) {
+          if (memoryDisabled(status?.error)) {
+            return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+          }
           if (["history_manifest_stale", "history_manifest_conflict", "history_conversation_not_found"].includes(status?.error)) {
             failed += 1;
             firstError ||= status.error;
@@ -265,6 +327,9 @@ export async function syncAgentHistoryBodies({
           const completion = await manifestFn("complete", { conversation_id: conversation.conversation_id,
             content_version: previous.content_version, chunk_ids: ids }, options);
           if (!completion?.ok) {
+            if (memoryDisabled(completion?.error)) {
+              return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+            }
             failed += 1;
             firstError ||= completion?.error || "manifest_complete_failed";
           }
@@ -273,6 +338,9 @@ export async function syncAgentHistoryBodies({
           if (!pending.has(chunk.chunk_id)) continue;
           const result = await reportFn(chunk, options);
           if (!result?.ok) {
+            if (memoryDisabled(result?.error)) {
+              return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+            }
             failed += 1;
             firstError ||= result?.error || "history_index_retry_failed";
             break;
@@ -296,11 +364,12 @@ export async function syncAgentHistoryBodies({
     // Use the exact entries fingerprinted above, even if the transcript grows
     // while this sync runs. A later scan will pick up the new content.
     const chunks = probe.map((chunk) => finalizeChunk({ ...chunk, content_version: version }));
-    const options = { stateDir, expectedAccountStateDir: catalog.stateDir,
-      accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined };
     const manifest = { conversation_id: conversation.conversation_id, content_version: version };
     const start = await manifestFn("start", manifest, options);
     if (!start?.ok) {
+      if (memoryDisabled(start?.error)) {
+        return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+      }
       if (["history_version_stale", "history_conversation_not_found"].includes(start?.error) || start?.status === 422) {
         failed += 1;
         firstError ||= start?.error || `http_${start.status}`;
@@ -313,6 +382,9 @@ export async function syncAgentHistoryBodies({
     for (const chunk of chunks) {
       const result = await reportFn(chunk, options);
       if (!result?.ok) {
+        if (memoryDisabled(result?.error)) {
+          return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+        }
         // These errors identify this document or device rather than an
         // unavailable account/service. Preserve its checkpoint for retry,
         // but continue with unrelated conversations.
@@ -332,6 +404,9 @@ export async function syncAgentHistoryBodies({
     }
     const complete = await manifestFn("complete", { ...manifest, chunk_ids: chunks.map((chunk) => chunk.chunk_id) }, options);
     if (!complete?.ok) {
+      if (memoryDisabled(complete?.error)) {
+        return { ok: false, error: "memory_disabled", scanned: conversations.length, synced, skipped };
+      }
       if (complete?.error === "history_manifest_incomplete") {
         // A conflicting receipt set cannot safely be reused. Preserve the
         // reserved version so the next attempt allocates a newer one.

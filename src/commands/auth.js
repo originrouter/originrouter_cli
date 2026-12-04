@@ -1,3 +1,5 @@
+import { homedir, platform } from "node:os";
+import { join, resolve } from "node:path";
 import { revokeOAuthToken } from "../auth/originrouterAuthClient.js";
 import {
   loginWithDeviceFlow,
@@ -44,9 +46,18 @@ import {
   defaultDeviceDisplayName,
   ensureStateDir,
   isStaleDeviceId,
+  readDaemonState,
   readDevice,
   updateDeviceDisplayName,
 } from "../persistence/state.js";
+import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
+import {
+  installService,
+  isServiceInstalled,
+  restartService,
+  startService,
+  waitForRelayOnlineStatus,
+} from "./service.js";
 import { formatCliError, reportCliError } from "../runtime/cliErrors.js";
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { OAUTH_RESOURCES } from "../runtime/authContract.js";
@@ -164,8 +175,121 @@ export async function verifyStoredLogin({
   }
 }
 
+export function formatLoginServiceHint({
+  serviceInstalled = isServiceInstalled(),
+  daemonPid = liveDaemonPid(readDaemonState()),
+} = {}) {
+  if (daemonPid != null) return null;
+  if (!serviceInstalled) {
+    return "Service: not installed — run `originrouter setup` (or `originrouter service install && originrouter service start`) so this device appears online in the App.";
+  }
+  return "Service: not running — run `originrouter service start` so this device appears online in the App.";
+}
+
+export function formatRelayOnlineSummary(relay, { registeredTrustStatus = null } = {}) {
+  if (registeredTrustStatus === "pending") {
+    return relay?.connected
+      ? "Service: running (connected; approve this device in the OriginRouter App to complete E2EE)"
+      : "Service: running (waiting for E2EE approval in the OriginRouter App)";
+  }
+  if (relay?.connected) {
+    return "Service: running (online — visible in the OriginRouter App)";
+  }
+  if (relay?.authState === "disabled") {
+    return "Service: running (local-only mode; cloud relay is disabled)";
+  }
+  if (relay?.authError) {
+    return `Service: running (connecting to OriginRouter Cloud: ${relay.authError})`;
+  }
+  return "Service: running (connecting to OriginRouter Cloud...)";
+}
+
+export async function reconcileServiceAfterLogin({
+  stateDir = null,
+  currentPlatform = platform(),
+  defaultStateDir = join(homedir(), ".originrouter"),
+  alreadySignedIn = false,
+  registeredTrustStatus = null,
+  skipService = process.env.ORIGINROUTER_SKIP_LOGIN_SERVICE === "1",
+  isInteractive = Boolean(process.stdin?.isTTY && process.stdout?.isTTY),
+  isServiceInstalledFn = isServiceInstalled,
+  daemonPidFn = () => liveDaemonPid(readDaemonState()),
+  installServiceFn = installService,
+  startServiceFn = startService,
+  restartServiceFn = restartService,
+  waitForRelayStatusFn = waitForRelayOnlineStatus,
+  log = console.log,
+} = {}) {
+  if (skipService) return { action: "skipped" };
+  // On macOS/Linux, launchd and systemd always manage ~/.originrouter rather
+  // than an isolated ORIGINROUTER_HOME. Never restart the host's default
+  // service when a caller or test explicitly targets a different stateDir.
+  if (
+    stateDir
+    && currentPlatform !== "win32"
+    && resolve(stateDir) !== resolve(defaultStateDir)
+  ) {
+    return { action: "custom_state_dir" };
+  }
+  const serviceInstalled = Boolean(isServiceInstalledFn());
+  const daemonPid = daemonPidFn();
+
+  if (alreadySignedIn && daemonPid != null) {
+    return { action: "already_running", daemonPid };
+  }
+
+  if (serviceInstalled) {
+    try {
+      if (alreadySignedIn) {
+        await startServiceFn();
+      } else {
+        await restartServiceFn();
+      }
+      const relay = await waitForRelayStatusFn({ timeoutMs: 4_000 });
+      log(formatRelayOnlineSummary(relay, { registeredTrustStatus }));
+      return { action: alreadySignedIn ? "started" : "restarted", relay };
+    } catch (error) {
+      const message = String(error?.message || error);
+      const recovery = alreadySignedIn ? "originrouter service start" : "originrouter service restart";
+      log(`Service: could not ${alreadySignedIn ? "start" : "restart"} automatically (${message}).`);
+      log(`Run \`${recovery}\` so this device appears online in the App.`);
+      return { action: "failed", error: message };
+    }
+  }
+
+  if (daemonPid != null) {
+    log(
+      `Service: unmanaged foreground daemon detected (pid ${daemonPid}); `
+      + "restart it with `originrouter daemon` or install the background service with `originrouter setup`.",
+    );
+    return { action: "foreground_daemon", daemonPid };
+  }
+
+  if (!isInteractive) {
+    const hint = formatLoginServiceHint({ serviceInstalled: false, daemonPid: null });
+    if (hint) log(hint);
+    return { action: "hint" };
+  }
+
+  log("Installing and starting OriginRouter background service...");
+  try {
+    await installServiceFn();
+    await startServiceFn();
+    const relay = await waitForRelayStatusFn({ timeoutMs: 4_000 });
+    log(formatRelayOnlineSummary(relay, { registeredTrustStatus }));
+    return { action: "installed_and_started", relay };
+  } catch (error) {
+    const message = String(error?.message || error);
+    log(`Service: automatic setup did not complete (${message}).`);
+    const hint = formatLoginServiceHint({ serviceInstalled: false, daemonPid: null });
+    if (hint) log(hint);
+    return { action: "failed", error: message };
+  }
+}
+
 export async function handleLogin(args, {
   fetchFn = globalThis.fetch,
+  reconcileServiceFn = reconcileServiceAfterLogin,
 } = {}) {
   const stateDir = ensureStateDir();
   const suretyBaseUrl = parseFlag(args, "surety-url") ||
@@ -185,6 +309,7 @@ export async function handleLogin(args, {
     console.log("Already signed in to OriginRouter.");
     console.log(`Device:  ${credential.deviceName || credential.deviceId}`);
     console.log("Run `originrouter auth status` to view the session.");
+    await reconcileServiceFn({ stateDir, alreadySignedIn: true });
     return;
   }
   if (storedLogin.state === "invalid") {
@@ -339,6 +464,11 @@ export async function handleLogin(args, {
     if (registered?.trust_status === "pending") {
       console.log("Compare this fingerprint with the pending-device entry in the App before approving it.");
     }
+    await reconcileServiceFn({
+      stateDir,
+      alreadySignedIn: false,
+      registeredTrustStatus: registered?.trust_status || null,
+    });
   } catch (error) {
     if (error?.code === "device_flow_denied") {
       // A denied authorization is account/request scoped. Never delete the

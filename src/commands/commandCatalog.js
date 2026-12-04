@@ -392,11 +392,13 @@ export const COMMAND_CATALOG = [
     children: [leaf("all", "Show the exhaustive command reference")],
   }),
   leaf("update", "Check for and install OriginRouter CLI updates", {
-    options: ["--json"],
+    options: ["--json", "--repair"],
     children: [
       leaf("status", "Show update status"),
       leaf("check", "Check for a newer version"),
       leaf("install", "Install the available update"),
+      leaf("repair", "Verify and repair missing runtime dependencies"),
+      leaf("rollback", "Roll back a managed installation to the previous version"),
     ],
   }),
   leaf("run", "Run a command with the resolved agent environment", {

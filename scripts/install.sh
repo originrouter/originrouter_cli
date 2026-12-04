@@ -6,7 +6,10 @@ PACKAGE_NAME="@originrouter/cli"
 RELEASE="${ORIGINROUTER_RELEASE:-latest}"
 DRY_RUN=false
 SETUP_ARGS=()
-LOCK_DIR="${HOME}/.originrouter/install.lock.d"
+MANAGED_ROOT="${ORIGINROUTER_HOME:-$HOME/.originrouter}"
+MANAGED_BIN_DIR="${MANAGED_ROOT}/bin"
+MANAGED_VERSIONS_DIR="${MANAGED_ROOT}/versions"
+LOCK_DIR="${MANAGED_ROOT}/install.lock.d"
 
 usage() {
   cat <<'EOF'
@@ -266,6 +269,62 @@ fi
 
 NODE_VERSION="$(node --version 2>/dev/null || true)"
 
+LOCK_OWNED=false
+ACTIVE_NPM_PID=""
+ACTIVE_INSTALL_LOG=""
+ACTIVE_STAGING_DIR=""
+
+stop_active_npm() {
+  local pid="${ACTIVE_NPM_PID:-}"
+  [[ -n "$pid" ]] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 15 ]]; do
+      sleep 0.2
+      waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+  ACTIVE_NPM_PID=""
+}
+
+cleanup_staging_dir() {
+  if [[ -n "${ACTIVE_STAGING_DIR:-}" && -d "${ACTIVE_STAGING_DIR}" ]]; then
+    rm -rf "$ACTIVE_STAGING_DIR"
+    ACTIVE_STAGING_DIR=""
+  fi
+}
+
+cleanup() {
+  stop_active_npm
+  cleanup_staging_dir
+  if [[ "$LOCK_OWNED" == true ]]; then
+    rm -rf "$LOCK_DIR"
+    LOCK_OWNED=false
+  fi
+}
+
+handle_signal() {
+  local sig="$1"
+  local code=143
+  [[ "$sig" == "INT" ]] && code=130
+  printf '\r\033[K' >&2
+  if [[ -n "${ACTIVE_NPM_PID:-}" ]]; then
+    echo "Installation interrupted (${sig}); stopping npm and cleaning up staging directory..." >&2
+  fi
+  stop_active_npm
+  cleanup_staging_dir
+  if [[ -n "${ACTIVE_INSTALL_LOG:-}" && -f "${ACTIVE_INSTALL_LOG}" ]]; then
+    rm -f "$ACTIVE_INSTALL_LOG"
+    ACTIVE_INSTALL_LOG=""
+  fi
+  exit "$code"
+}
+
 mkdir -p "$(dirname "$LOCK_DIR")"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
@@ -273,41 +332,39 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "Another OriginRouter installation is running (PID $LOCK_PID)." >&2
     exit 1
   fi
-  rm -rf "$LOCK_DIR"
-  mkdir "$LOCK_DIR"
+  STALE_TMP="${LOCK_DIR}.stale.$$"
+  if mv "$LOCK_DIR" "$STALE_TMP" 2>/dev/null; then
+    rm -rf "$STALE_TMP"
+  fi
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    echo "Another OriginRouter installation is running${LOCK_PID:+ (PID $LOCK_PID)}." >&2
+    exit 1
+  fi
 fi
+LOCK_OWNED=true
 echo "$$" >"$LOCK_DIR/pid"
-cleanup() { rm -rf "$LOCK_DIR"; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'handle_signal INT' INT
+trap 'handle_signal TERM' TERM
 
 EXISTING_COMMAND="$(command -v originrouter 2>/dev/null || true)"
 NPM_PREFIX="$(npm prefix --global 2>/dev/null || true)"
-EXPECTED_COMMAND="${NPM_PREFIX:+$NPM_PREFIX/bin/originrouter}"
 GLOBAL_PACKAGE_ROOT="$(npm root --global 2>/dev/null || true)/@originrouter/cli"
 if [[ -L "$GLOBAL_PACKAGE_ROOT" ]]; then
   echo "A repository-linked OriginRouter installation was found at $GLOBAL_PACKAGE_ROOT." >&2
   echo "Run npm unlink --global @originrouter/cli before using the official installer." >&2
   exit 1
 fi
-if [[ -n "$EXISTING_COMMAND" && ( -z "$EXPECTED_COMMAND" || "$EXISTING_COMMAND" != "$EXPECTED_COMMAND" ) ]]; then
-  echo "An OriginRouter command outside the active npm global directory was found:" >&2
-  echo "  $EXISTING_COMMAND" >&2
-  echo "Resolve the PATH or installation conflict before continuing." >&2
-  exit 1
-fi
-if [[ -n "$EXISTING_COMMAND" ]] && ! npm list --global --depth=0 "$PACKAGE_NAME" >/dev/null 2>&1; then
-  echo "An OriginRouter command managed outside the global npm installation was found:" >&2
-  echo "  $EXISTING_COMMAND" >&2
-  echo "Remove the conflicting repository link or installation before continuing." >&2
-  exit 1
-fi
 
 PACKAGE_SPEC="${PACKAGE_NAME}@${RELEASE}"
 echo "==> Node.js $NODE_VERSION"
-echo "==> Installing $PACKAGE_SPEC from npm"
+echo "==> Installing $PACKAGE_SPEC into managed slot ($MANAGED_VERSIONS_DIR)"
 if [[ "$DRY_RUN" == true ]]; then
-  echo "Would run: npm install --global $PACKAGE_SPEC"
-  if [[ -n "$EXISTING_COMMAND" ]]; then
+  echo "Would stage $PACKAGE_SPEC under $MANAGED_VERSIONS_DIR and atomically link $MANAGED_BIN_DIR/originrouter"
+  if [[ -x "$MANAGED_BIN_DIR/originrouter" ]]; then
+    "$MANAGED_BIN_DIR/originrouter" setup "${SETUP_ARGS[@]}"
+  elif [[ -n "$EXISTING_COMMAND" ]]; then
     "$EXISTING_COMMAND" setup "${SETUP_ARGS[@]}"
   else
     echo "Would run: originrouter setup --dry-run"
@@ -321,8 +378,9 @@ run_npm_install_with_progress() {
   local npm_pid started_at elapsed latest_line exit_code=0
 
   : >"$log_file"
-  npm "$@" >"$log_file" 2>&1 &
+  env -u npm_config_prefix -u npm_config_omit -u NPM_CONFIG_OMIT npm_config_include=optional npm "$@" >"$log_file" 2>&1 &
   npm_pid=$!
+  ACTIVE_NPM_PID="$npm_pid"
   started_at=$SECONDS
 
   while kill -0 "$npm_pid" 2>/dev/null; do
@@ -339,49 +397,95 @@ run_npm_install_with_progress() {
   done
 
   wait "$npm_pid" || exit_code=$?
+  ACTIVE_NPM_PID=""
   printf '\r\033[K'
   return "$exit_code"
 }
 
-install_cli_from_npm() {
-  local install_log install_log_file
-  install_log_file="$(mktemp "${TMPDIR:-/tmp}/originrouter-npm-install.XXXXXX.log")"
-  if run_npm_install_with_progress "$install_log_file" install --global "$PACKAGE_SPEC"; then
-    rm -f "$install_log_file"
+ensure_managed_bin_on_path() {
+  export PATH="$MANAGED_BIN_DIR:$PATH"
+  local profile_file=""
+  case "${SHELL:-}" in
+    */zsh) profile_file="$HOME/.zshrc" ;;
+    */bash)
+      if [[ -f "$HOME/.bashrc" ]]; then
+        profile_file="$HOME/.bashrc"
+      elif [[ -f "$HOME/.bash_profile" ]]; then
+        profile_file="$HOME/.bash_profile"
+      else
+        profile_file="$HOME/.bashrc"
+      fi
+      ;;
+    *) profile_file="$HOME/.profile" ;;
+  esac
+  [[ -n "$profile_file" ]] || return 0
+  if [[ -f "$profile_file" ]] && grep -Fq "# >>> originrouter path >>>" "$profile_file" 2>/dev/null; then
     return 0
   fi
-  install_log="$(<"$install_log_file")"
-  # EACCES on the global prefix means the system-wide Node directory is not
-  # writable by this user. Switch to a user-level Node via nvm and retry;
-  # never use sudo to work around permissions.
-  if [[ "$install_log" == *"EACCES"* || "$install_log" == *"permission denied"* ]] \
-    && command -v nvm >/dev/null 2>&1; then
-    echo "==> The npm global directory is not writable by this user; switching to user-level Node via nvm."
-    nvm use "${NODE_MIN_MAJOR}" >/dev/null 2>&1 || nvm install "${NODE_MIN_MAJOR}" || return 1
-    if npm install --global "$PACKAGE_SPEC"; then
+  {
+    printf '\n# >>> originrouter path >>>\n'
+    printf 'export PATH="%s:$PATH"\n' "$MANAGED_BIN_DIR"
+    printf '# <<< originrouter path <<<\n'
+  } >>"$profile_file" 2>/dev/null || true
+}
+
+install_cli_from_npm() {
+  local install_log install_log_file staging_dir commit_script installed_version attempt=1 max_attempts=2
+  mkdir -p "$MANAGED_VERSIONS_DIR"
+  install_log_file="$(mktemp "${TMPDIR:-/tmp}/originrouter-npm-install.XXXXXX.log")"
+  ACTIVE_INSTALL_LOG="$install_log_file"
+
+  while [[ "$attempt" -le "$max_attempts" ]]; do
+    staging_dir="$MANAGED_VERSIONS_DIR/.staging-${RELEASE//[^0-9A-Za-z._-]/_}-$$-$(date +%s)-${attempt}"
+    mkdir -p "$staging_dir"
+    ACTIVE_STAGING_DIR="$staging_dir"
+    if run_npm_install_with_progress "$install_log_file" install --prefix "$staging_dir" --no-audit --no-fund --no-save --include=optional "$PACKAGE_SPEC"; then
+      rm -f "$install_log_file"
+      ACTIVE_INSTALL_LOG=""
+      commit_script="$staging_dir/node_modules/@originrouter/cli/src/update/commitManagedSlot.js"
+      if [[ ! -f "$commit_script" ]]; then
+        echo "Staged OriginRouter package is missing commitManagedSlot.js." >&2
+        cleanup_staging_dir
+        return 1
+      fi
+      if ! installed_version="$(node "$commit_script" --managed-root "$MANAGED_ROOT" --staging-dir "$staging_dir" --expected-version "$RELEASE")"; then
+        echo "Staged OriginRouter package failed pre-commit verification." >&2
+        cleanup_staging_dir
+        return 1
+      fi
+      ACTIVE_STAGING_DIR=""
+      echo "==> Activated OriginRouter CLI $installed_version"
       return 0
     fi
-  fi
+    cleanup_staging_dir
+    if [[ "$attempt" -lt "$max_attempts" ]]; then
+      echo "==> npm install attempt $attempt failed; retrying in 3s..." >&2
+      sleep 3
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  ACTIVE_INSTALL_LOG=""
+  install_log="$(<"$install_log_file")"
   echo "$install_log" >&2
   echo "npm installation log saved at: $install_log_file" >&2
   echo "OriginRouter CLI installation failed." >&2
-  echo "Verify that the npm global directory is writable and that the npm registry is reachable." >&2
+  echo "Verify that $MANAGED_ROOT is writable and that the npm registry is reachable." >&2
   echo "The installer does not use sudo or change npm permissions automatically." >&2
   return 1
 }
+
+ORIGINAL_CALLER_PATH="${PATH:-}"
 
 if ! install_cli_from_npm; then
   exit 1
 fi
 
+ensure_managed_bin_on_path
 hash -r
-CLI="$(command -v originrouter 2>/dev/null || true)"
-if [[ -z "$CLI" ]]; then
-  [[ -n "$NPM_PREFIX" && -x "$NPM_PREFIX/bin/originrouter" ]] && CLI="$NPM_PREFIX/bin/originrouter"
-fi
-if [[ -z "$CLI" || ! -x "$CLI" ]]; then
-  echo "OriginRouter was installed, but the command could not be found on PATH." >&2
-  echo "Add the npm global bin directory to PATH, open a new terminal, and run this installer again." >&2
+CLI="$MANAGED_BIN_DIR/originrouter"
+if [[ ! -x "$CLI" ]]; then
+  echo "OriginRouter was installed, but $CLI is not executable." >&2
   exit 1
 fi
 
@@ -396,4 +500,22 @@ else
   exit 1
 fi
 
+if [[ -n "$EXISTING_COMMAND" && "$EXISTING_COMMAND" != "$CLI" ]]; then
+  echo "==> Removing legacy global npm copy at $EXISTING_COMMAND"
+  if npm uninstall --global "$PACKAGE_NAME" >/dev/null 2>&1; then
+    echo "==> Removed legacy global npm copy of $PACKAGE_NAME"
+  else
+    echo "==> Note: an older OriginRouter command still exists at $EXISTING_COMMAND."
+    echo "    Your shell PATH now prioritizes $MANAGED_BIN_DIR; remove the old copy if desired:"
+    echo "    npm uninstall --global @originrouter/cli"
+  fi
+fi
+
 echo "==> OriginRouter installation complete"
+case ":$ORIGINAL_CALLER_PATH:" in
+  *":$MANAGED_BIN_DIR:"*) ;;
+  *)
+    echo "==> To use \`originrouter\` in this terminal right away, run:"
+    echo "    export PATH=\"$MANAGED_BIN_DIR:\$PATH\""
+    ;;
+esac

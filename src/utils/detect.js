@@ -1,4 +1,5 @@
 import { spawnCommand } from "./spawn.js";
+import { resolveClaudeSdkExecutable } from "./installIntegrity.js";
 
 export function runCapture(command, args = [], { timeoutMs = 5000 } = {}) {
   return new Promise((resolve) => {
@@ -62,12 +63,27 @@ export async function detectNodePtyAvailability() {
   }
 }
 
-export async function detectClaudeAgentSdkAvailability() {
+export async function detectClaudeAgentSdkAvailability(options = {}) {
   try {
     const sdk = await import("@anthropic-ai/claude-agent-sdk");
-    return { available: typeof sdk.query === "function" };
+    if (typeof sdk.query !== "function") {
+      return { available: false, source: "sdk_invalid", detail: "Claude Agent SDK query() is unavailable" };
+    }
+    const resolved = resolveClaudeSdkExecutable(options);
+    return {
+      available: resolved.ok,
+      source: resolved.source,
+      path: resolved.path,
+      sdkVersion: resolved.sdkVersion,
+      expectedPackageSpec: resolved.expectedPackageSpec,
+      detail: resolved.ok
+        ? (resolved.source === "bundled"
+          ? `${resolved.sdkVersion || "installed"} (${resolved.expectedPackage})`
+          : `fallback executable ${resolved.path} (${resolved.expectedPackage} missing)`)
+        : `missing native binary ${resolved.expectedPackageSpec}`,
+    };
   } catch {
-    return { available: false };
+    return { available: false, source: "sdk_missing", detail: "Claude Agent SDK is not installed" };
   }
 }
 

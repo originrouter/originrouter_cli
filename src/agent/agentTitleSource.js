@@ -14,21 +14,24 @@
 // Everything else — the catalog's own precedence, the server's guard — exists
 // to keep that order true when two writers meet.
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import Database from "better-sqlite3";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const MAX_TITLE_LENGTH = 191;
+const MAX_PREVIEW_LENGTH = 1024;
 
-// How much of a transcript to read when looking for the title. Claude Code
-// rewrites the title after each turn, so the newest one is near the end; the
-// tail is enough to find it without reading a 100MB conversation.
+// How much of a transcript to read when looking for the title or opening prompt.
+const HEAD_BYTES = 32 * 1024;
 const TAIL_BYTES = 128 * 1024;
 
 // A whole-file read is only worth it for a file small enough to be cheap.
 const FULL_READ_LIMIT = 4 * 1024 * 1024;
+const MAX_CLAUDE_CACHE_ENTRIES = 512;
+const NEGATIVE_PATH_TTL_MS = 60_000;
 const recentClaudeTitles = new Map();
+const resolvedClaudePaths = new Map();
 
 export function safeTitleText(value, maxLength = MAX_TITLE_LENGTH) {
   return String(value ?? "").trim().slice(0, maxLength);
@@ -88,16 +91,67 @@ export function looksLikePlaceholderTitle(title, agentType) {
 /// transcript and rewrites it as the conversation settles — so the *last* one
 /// is the current answer. It reads the tail rather than the whole file.
 export function readClaudeTranscriptTitle(transcriptPath) {
+  return readClaudeRecords(transcriptPath)?.title || "";
+}
+
+export function sanitizeFirstPromptPreview(value, maxLength = MAX_PREVIEW_LENGTH) {
+  let text = String(value ?? "");
+  if (!text) return "";
+  text = text
+    .replace(/<(?:ide_opened_file|ide_selection|system-reminder)>[\s\S]*?<\/(?:ide_opened_file|ide_selection|system-reminder)>/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+  if (/^<(?:local-command-caveat|command-name|command-message|command-args|local-command-stdout|task-notification|system-reminder)\b/i.test(text)) {
+    return "";
+  }
+  if (/^\/[a-z][a-z0-9_-]*$/i.test(text)) return "";
+  return text.slice(0, maxLength);
+}
+
+function extractUserMessageText(message) {
+  const content = message?.content ?? message;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      if (block.trim()) parts.push(block);
+    } else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+      parts.push(block.text);
+    }
+  }
+  return parts.join(" ");
+}
+
+function parseClaudeFirstPrompt(text) {
+  for (const line of String(text || "").split("\n")) {
+    if (!line.includes('"user"')) continue;
+    let raw = null;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.type !== "user" || raw.isMeta || raw.isSidechain || raw.isCompactSummary) continue;
+    const cleaned = sanitizeFirstPromptPreview(extractUserMessageText(raw.message));
+    if (cleaned) return cleaned;
+  }
+  return "";
+}
+
+function readClaudeRecords(transcriptPath) {
   const path = safeTitleText(transcriptPath, 4096);
-  if (!path) return "";
+  if (!path) return null;
   let fd;
   try {
     fd = openSync(path, "r");
     const { size, mtimeMs, ino } = fstatSync(fd);
     const cached = recentClaudeTitles.get(path);
-    if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino) return cached.title;
-    if (!size) return "";
+    if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.ino === ino) return cached;
     const readWindow = (start, length) => {
+      if (length <= 0) return "";
       const buffer = Buffer.allocUnsafe(length);
       let offset = 0;
       while (offset < length) {
@@ -107,22 +161,91 @@ export function readClaudeTranscriptTitle(transcriptPath) {
       }
       return buffer.subarray(0, offset).toString("utf8");
     };
-    // Small files can have an explicit name followed much later by an AI title.
-    // On large transcripts foreground polling stays bounded. The daemon uses
-    // the SDK's getSessionInfo for the authoritative manual name.
-    const start = size <= FULL_READ_LIMIT ? 0 : size - TAIL_BYTES;
-    const title = parseClaudeTitleRecords(readWindow(start, size - start));
+    const state = { aiTitle: "", customTitle: "", summary: "" };
+    let title = "";
+    let firstPrompt = "";
+    if (size > 0) {
+      if (size <= FULL_READ_LIMIT) {
+        const full = readWindow(0, size);
+        title = parseClaudeTitleRecords(full, state);
+        firstPrompt = parseClaudeFirstPrompt(full);
+      } else {
+        const head = readWindow(0, Math.min(HEAD_BYTES, size));
+        firstPrompt = parseClaudeFirstPrompt(head);
+        const tail = readWindow(Math.max(0, size - TAIL_BYTES), Math.min(TAIL_BYTES, size));
+        title = parseClaudeTitleRecords(tail, state);
+      }
+    }
+    const records = { size, mtimeMs, ino, title, summary: state.summary || "", firstPrompt };
     recentClaudeTitles.delete(path);
-    if (recentClaudeTitles.size >= 64) recentClaudeTitles.delete(recentClaudeTitles.keys().next().value);
-    recentClaudeTitles.set(path, { size, mtimeMs, ino, title });
-    return title;
+    if (recentClaudeTitles.size >= MAX_CLAUDE_CACHE_ENTRIES) {
+      recentClaudeTitles.delete(recentClaudeTitles.keys().next().value);
+    }
+    recentClaudeTitles.set(path, records);
+    return records;
   } catch {
-    return "";
+    return null;
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* The file is already closed. */ }
     }
   }
+}
+
+export function findClaudeTranscriptPath(nativeSessionId, canonicalPath = "", { claudeConfigDir } = {}) {
+  const id = safeTitleText(nativeSessionId, 191);
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) return "";
+  const configDir = safeTitleText(claudeConfigDir || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), 4096);
+  const projectsDir = join(configDir, "projects");
+  if (canonicalPath) {
+    const projectId = String(canonicalPath).replace(/[^a-zA-Z0-9-]/g, "-");
+    const direct = join(projectsDir, projectId, `${id}.jsonl`);
+    if (existsSync(direct)) return direct;
+  }
+  const cacheKey = `${projectsDir}\0${id}`;
+  const cached = resolvedClaudePaths.get(cacheKey);
+  const now = Date.now();
+  if (cached) {
+    if (cached.path && existsSync(cached.path)) return cached.path;
+    if (!cached.path && now - cached.checkedAt < NEGATIVE_PATH_TTL_MS) return "";
+  }
+  let found = "";
+  try {
+    for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = join(projectsDir, entry.name, `${id}.jsonl`);
+      if (existsSync(candidate)) {
+        found = candidate;
+        break;
+      }
+    }
+  } catch {
+    // Claude config directory may not exist yet.
+  }
+  resolvedClaudePaths.delete(cacheKey);
+  if (resolvedClaudePaths.size >= MAX_CLAUDE_CACHE_ENTRIES) {
+    resolvedClaudePaths.delete(resolvedClaudePaths.keys().next().value);
+  }
+  resolvedClaudePaths.set(cacheKey, { path: found, checkedAt: now });
+  return found;
+}
+
+export function readClaudeTranscriptMeta(transcriptPath, { nativeSessionId = "", canonicalPath = "", claudeConfigDir } = {}) {
+  let resolvedPath = safeTitleText(transcriptPath, 4096);
+  if (!resolvedPath || !existsSync(resolvedPath)) {
+    resolvedPath = findClaudeTranscriptPath(nativeSessionId, canonicalPath, { claudeConfigDir });
+  }
+  if (!resolvedPath) return { title: "", summary: "", firstPrompt: "", transcriptPath: "" };
+  const records = readClaudeRecords(resolvedPath);
+  if (!records) return { title: "", summary: "", firstPrompt: "", transcriptPath: "" };
+  const rawSummary = safeTitleText(records.summary, MAX_TITLE_LENGTH);
+  const summary = rawSummary && rawSummary !== nativeSessionId && rawSummary !== "(session)" ? rawSummary : "";
+  return {
+    title: records.title || "",
+    summary,
+    firstPrompt: records.firstPrompt || "",
+    transcriptPath: resolvedPath,
+  };
 }
 
 /// The title Codex gave the thread, if it has one.
@@ -195,7 +318,7 @@ export function readAgyConversationName(id, home = homedir(), { expected = "", a
   } catch { /* Older or new installations may not have the picker cache yet. */ }
   const cachedTitle = safeTitleText(cached?.Title);
   const title = cachedTitle && (cachedTitle === expected || !looksLikePlaceholderTitle(cachedTitle, "agy")) ? cachedTitle : "";
-  return { title, preview: safeTitleText(cached?.Preview || row?.preview, 1024) };
+  return { title, preview: safeTitleText(row?.preview, 1024) || safeTitleText(cached?.Preview, 1024) };
 }
 
 /// The title the agent produced for a session, whichever agent it is.
@@ -230,6 +353,7 @@ export function parseClaudeTitleRecords(text, state = { aiTitle: "", customTitle
       && !line.includes("ai-title")
       && !line.includes("customTitle")
       && !line.includes("custom-title")
+      && !line.includes('"summary"')
     ) continue;
     let raw = null;
     try {
@@ -240,6 +364,9 @@ export function parseClaudeTitleRecords(text, state = { aiTitle: "", customTitle
       continue;
     }
     if (!raw || typeof raw !== "object") continue;
+    if (raw.type === "summary" && typeof raw.summary === "string" && raw.summary.trim()) {
+      state.summary = safeTitleText(raw.summary, 1024);
+    }
     if (typeof raw.customTitle === "string" || (raw.type === "custom-title" && typeof raw.title === "string")) {
       const value = safeTitleText(typeof raw.customTitle === "string" ? raw.customTitle : raw.title);
       if (value) state.customTitle = value;

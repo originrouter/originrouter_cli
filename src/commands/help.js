@@ -8,7 +8,7 @@ Usage:
   originrouter "<objective>" [-c codex|claude] [--mode <mode>]
   originrouter --help
   originrouter --version
-  originrouter update [status|check|install] [--json]
+  originrouter update [status|check|install|repair|rollback] [--repair] [--json]
   originrouter completion bash|zsh|fish|powershell
   originrouter completion install [--shell <shell>] [--dry-run]
   originrouter completion uninstall [--shell <shell>] [--dry-run]

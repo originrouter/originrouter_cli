@@ -41,6 +41,7 @@ import {
 } from "../persistence/state.js";
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
+import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
 import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import {
@@ -61,6 +62,7 @@ import {
   resolveWithAutonomy,
 } from "./agentAutonomyPolicy.js";
 import { AsyncMessageQueue } from "./asyncMessageQueue.js";
+import { detectWindowsGitBash, resolveClaudeSdkExecutable } from "../utils/installIntegrity.js";
 import { inheritSystemProxyEnv } from "../utils/systemProxy.js";
 import {
   claudeEffortSettings,
@@ -682,6 +684,7 @@ export async function runClaudeSdkSession(rawArgs) {
   };
   let stopHeartbeat = () => {};
   const signalHandlers = new Map();
+  let conversationId = options.conversationId || sessionId;
   const syncCatalog = (status) => {
     // The agent may have named the conversation since the last sync. Reading
     // it here means every sync carries the newest name, however often it
@@ -691,7 +694,7 @@ export async function runClaudeSdkSession(rawArgs) {
     ? Promise.resolve({ ok: true, skipped: true })
     : reportAgentConversationMetadata(
       {
-        conversationId: options.conversationId || sessionId,
+        conversationId,
         agentType: "claude",
         nativeSessionId: claudeSessionId,
         title: sessionTitle(),
@@ -1189,7 +1192,7 @@ export async function runClaudeSdkSession(rawArgs) {
     sendResult:(event) => localAgentBridge?.sendDeviceToolApprovalResult(event) || Promise.resolve(false),
   });
 
-  const stopSession = async (signal = null, { exitProcess = false } = {}) => {
+  const stopSession = async (signal = null, { exitProcess = false, handover = null } = {}) => {
     if (stopped) return;
     stopped = true;
     outputSampler.reset();
@@ -1217,6 +1220,7 @@ export async function runClaudeSdkSession(rawArgs) {
       sessionId,
       code: 0,
       signal: signal ?? null,
+      ...(handover ? { handover } : {}),
     });
     await localAgentBridge?.close(signal ? "stopped" : "completed");
     localAgentBridge = null;
@@ -1297,12 +1301,21 @@ export async function runClaudeSdkSession(rawArgs) {
     // answers agent.task.completed at the other end.
     await emitSideEvent({ type: "agent.task.started", provider: "claude" });
     let response = "";
+    const sideEnv = inheritSystemProxyEnv({ ...process.env, ...providerResult.env });
+    if (process.platform === "win32" && !sideEnv.CLAUDE_CODE_GIT_BASH_PATH) {
+      const gitBash = detectWindowsGitBash({ env: sideEnv });
+      if (gitBash.available && gitBash.path) sideEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash.path;
+    }
+    const sideSdkBinary = resolveClaudeSdkExecutable({ env: sideEnv });
     try {
       const sideQuery = query({
         prompt: queue,
         options: {
           cwd,
-          env: inheritSystemProxyEnv({ ...process.env, ...providerResult.env }),
+          env: sideEnv,
+          ...(sideSdkBinary.source === "fallback" && sideSdkBinary.path
+            ? { pathToClaudeCodeExecutable: sideSdkBinary.path }
+            : {}),
           ...(options.nativeConfig === true ? { settingSources: ['user', 'project', 'local'] } : {}),
           canUseTool: denyAllTools,
           model,
@@ -1372,12 +1385,16 @@ export async function runClaudeSdkSession(rawArgs) {
   // slash commands. They ride the same queue as any message, and their
   // outcome comes back through the ordinary event stream
   // (`local_command_output`, compact boundaries, and so on).
+  // `/clear` is deliberately NOT in this set: clearing starts a brand-new
+  // conversation with its own session id and transcript rather than swapping
+  // `nativeSessionId` underneath an existing run.
   const CLAUDE_POST_TEXT_COMMANDS = new Set([
-    "compact", "clear", "init", "review", "security-review", "pr-comments",
+    "compact", "init", "review", "security-review", "pr-comments",
     "recap", "goal", "mcp", "add-dir", "autocompact", "reload-skills",
     "skill-doctor", "pause-memory",
   ]);
   let compactRequest = null;
+  let clearingSession = false;
 
   const injectCommandText = async (line, command) => {
     await sendAgentEvent({
@@ -1519,6 +1536,100 @@ export async function runClaudeSdkSession(rawArgs) {
         }));
         return true;
       }
+      case "clear": {
+        if (collaborationWorker) {
+          await sendAgentEvent(commandResult(command, {
+            accepted: false, reason: "unsupported",
+          }));
+          return false;
+        }
+        if (mainTurnActive || clearingSession || stopped) {
+          await sendAgentEvent(commandResult(command, {
+            accepted: false, reason: "turn_in_progress",
+          }));
+          return false;
+        }
+        if (!localAgentBridge) {
+          await sendAgentEvent(commandResult(command, {
+            accepted: false, reason: "bridge_unavailable",
+          }));
+          return false;
+        }
+        clearingSession = true;
+        const nextSessionId = `claude-${randomUUID().replaceAll("-", "")}`;
+        const launchId = `clear-${sessionId}-${command.requestId || randomUUID()}`.slice(0, 96);
+        const launchPayload = {
+          launchId,
+          sessionId: nextSessionId,
+          conversationId: nextSessionId,
+          runId: nextSessionId,
+          agentType: "claude",
+          workspaceId: options.workspaceId || "",
+          cwd,
+          title: "",
+          initialMessage: "",
+          startedBy: "app-clear",
+          permissionProfile: autonomyProfile,
+          nativeConfig: options.nativeConfig === true,
+          ...(autonomyProfile === "custom"
+            ? (approvalPolicy
+                ? {
+                    policyId: approvalPolicy.policy.id,
+                    policyRevision: approvalPolicy.revision,
+                  }
+                : { allowedScopes: autonomyAllowedScopes })
+            : {}),
+          ...(autonomyProfile === "ai_review" && aiReviewPolicy
+            ? { aiReviewPolicy }
+            : {}),
+          ...(options.telemetryOwner === "1" || options.telemetryOwner === "0"
+            ? { telemetryOwner: options.telemetryOwner === "1" }
+            : {}),
+        };
+        if (options.nativeConfig !== true) {
+          if (sessionModel?.launchProvider) {
+            const effectiveProvider = sessionModel.provider || sessionModel.launchProvider;
+            launchPayload.launchProvider = effectiveProvider;
+            launchPayload.provider = effectiveProvider;
+            if (sessionModel.model) launchPayload.model = sessionModel.model;
+          } else if (sessionModel?.provider) {
+            launchPayload.provider = sessionModel.provider;
+            if (sessionModel.model) launchPayload.model = sessionModel.model;
+            if (options.launchProvider && options.launchProvider === sessionModel.provider) {
+              launchPayload.launchProvider = options.launchProvider;
+            }
+          } else {
+            if (options.launchProvider) launchPayload.launchProvider = options.launchProvider;
+            if (options.provider) launchPayload.provider = options.provider;
+            if (options.model) launchPayload.model = options.model;
+          }
+          if (sessionEffort) launchPayload.effort = sessionEffort;
+        }
+        let launch;
+        try {
+          launch = await localAgentBridge.launchManagedSession(launchPayload);
+        } catch (error) {
+          clearingSession = false;
+          await sendAgentEvent(commandResult(command, {
+            accepted: false,
+            reason: String(error?.code || error?.message || "clear_failed").slice(0, 512),
+          }));
+          return false;
+        }
+        const launchedSessionId = String(launch?.sessionId || nextSessionId).trim();
+        const handover = {
+          nextSessionId: launchedSessionId,
+          reason: "clear",
+          mode: "fresh",
+        };
+        await sendAgentEvent(commandResult(command, {
+          accepted: true,
+          action: "session_cleared",
+          data: { nextSessionId: launchedSessionId },
+        }));
+        await stopSession(null, { exitProcess: true, handover });
+        return true;
+      }
       case "rename": {
         const nextTitle = String(command.args || "").trim().slice(0, 191);
         if (!nextTitle) {
@@ -1608,11 +1719,15 @@ export async function runClaudeSdkSession(rawArgs) {
           message: error.message,
         });
       }
+      const transcriptPending = !payload.beforeCursor
+        && !history.hasMore
+        && !hasRenderableHistoryMessages(history.messages);
       await send("agent.history.page", {
         requestId: payload.requestId,
         messages: history.messages,
         nextCursor: history.nextCursor,
         hasMore: history.hasMore,
+        ...(transcriptPending ? { transcriptPending: true } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,
       });
@@ -1876,6 +1991,7 @@ export async function runClaudeSdkSession(rawArgs) {
     process.on(signal, handler);
   }
 
+  let sdkStderrTail = "";
   try {
     // The level the launcher asked the run to open on, judged against the
     // same cascade the App drew its rows from: the reader's own declaration
@@ -1902,11 +2018,39 @@ export async function runClaudeSdkSession(rawArgs) {
       ? agentGatewayMcpConfig(sessionId, {stateDir})
       : null;
     const deviceMcp = agentGatewayMcpConfig(sessionId, {deviceTools:true,stateDir});
+    const sdkEnv = inheritSystemProxyEnv({ ...process.env, ...providerResult.env });
+    if (process.platform === "win32" && !sdkEnv.CLAUDE_CODE_GIT_BASH_PATH) {
+      const gitBash = detectWindowsGitBash({ env: sdkEnv });
+      if (gitBash.available && gitBash.path) sdkEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash.path;
+    }
+    const sdkBinary = resolveClaudeSdkExecutable({ env: sdkEnv });
+    if (!sdkBinary.ok) {
+      const missingSpec = sdkBinary.expectedPackageSpec || "@anthropic-ai/claude-agent-sdk";
+      const missingError = new Error(
+        `Claude Code runtime binary (${missingSpec}) is missing. Run \`originrouter update --repair\` or \`originrouter setup\` to restore it.`,
+      );
+      missingError.code = "CLAUDE_SDK_BINARY_MISSING";
+      throw missingError;
+    }
+    if (sdkBinary.source === "fallback" && sdkBinary.path) {
+      process.stderr.write(
+        `[originrouter] Bundled ${sdkBinary.expectedPackage} missing; using fallback Claude executable: ${sdkBinary.path}\n`,
+      );
+    }
+    const appendSdkStderr = (chunk) => {
+      const text = String(chunk || "");
+      if (!text) return;
+      sdkStderrTail = (sdkStderrTail + text).slice(-2048);
+    };
     queryRef = query({
       prompt: messageQueue,
       options: {
         cwd,
-        env: inheritSystemProxyEnv({ ...process.env, ...providerResult.env }),
+        env: sdkEnv,
+        ...(sdkBinary.source === "fallback" && sdkBinary.path
+          ? { pathToClaudeCodeExecutable: sdkBinary.path }
+          : {}),
+        stderr: appendSdkStderr,
         ...(options.nativeConfig === true ? { settingSources: ['user', 'project', 'local'] } : {}),
         abortController,
         canUseTool,
@@ -2108,6 +2252,7 @@ export async function runClaudeSdkSession(rawArgs) {
           compactRequest = null;
         }
         if (event.type === "agent.session_id" && event.sessionId) {
+          const previousNativeId = claudeSessionId;
           claudeSessionId = event.sessionId;
           model = model || event.model;
           if (options.nativeConfig === true) await reportSessionModel();
@@ -2117,6 +2262,17 @@ export async function runClaudeSdkSession(rawArgs) {
             transcriptPath,
             model,
           });
+          const resolved = String(localAgentBridge?.resolvedConversationId || "").trim();
+          if (resolved) conversationId = resolved;
+          if (previousNativeId && previousNativeId !== claudeSessionId) {
+            await sendAgentEvent({
+              type: "agent.conversation.changed",
+              provider: "claude",
+              conversationId,
+              nativeSessionId: claudeSessionId,
+              reason: "session_switched",
+            });
+          }
           await syncCatalog("running");
         }
         await sendAgentEvent(applyConfiguredPricing(event, {
@@ -2139,12 +2295,24 @@ export async function runClaudeSdkSession(rawArgs) {
   } catch (error) {
     if (stopped) return;
     deviceToolApproval.close();
+    const rawMessage = String(error?.message || error?.code || "claude_sdk_failed");
+    const stderrDetail = typeof sdkStderrTail === "string" ? sdkStderrTail.trim() : "";
+    let detailedMessage = stderrDetail && !rawMessage.includes(stderrDetail.slice(0, 80))
+      ? `${rawMessage}\n${stderrDetail}`
+      : rawMessage;
+    if (process.platform === "win32" && /git-bash/i.test(detailedMessage)) {
+      detailedMessage += "\nInstall Git for Windows (winget install --id Git.Git -e or https://git-scm.com/downloads/win) or set CLAUDE_CODE_GIT_BASH_PATH.";
+    }
+    detailedMessage = detailedMessage.slice(0, 2048);
+    if (detailedMessage && error instanceof Error && detailedMessage !== error.message) {
+      error.message = detailedMessage;
+    }
     await localAgentBridge?.sendEvent({
       type: "agent.task.failed",
-      error: String(error?.code || error?.message || "claude_sdk_failed").slice(0, 2048),
+      error: detailedMessage,
     });
-    await send("session.error", { message: error.message });
-    await report("session.error", { message: error.message });
+    await send("session.error", { message: detailedMessage });
+    await report("session.error", { message: detailedMessage });
     stopped = true;
     stopHeartbeat();
     messageQueue.close();

@@ -1,10 +1,8 @@
-import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { execCommandFile } from '../../utils/spawn.js';
 import { agyOption } from './nativeLaunch.js';
-import { promisify } from 'node:util';
-const exec = promisify(execFile);
 
 // The structured menus were exercised against 1.5.13 first. Later 1.5.x
 // builds keep the same menu grammar — a minor or major bump is what should
@@ -46,8 +44,8 @@ export function agyLaunchSelection(args, home = homedir(), cwd = process.cwd()) 
 
 export async function loadAgyCatalog(env, signal) {
   const [models, version] = await Promise.allSettled([
-    exec('agy', ['models'], { env, signal, killSignal: 'SIGKILL', timeout: 45000, maxBuffer: 256000, windowsHide: true }),
-    exec('agy', ['--version'], { env, signal, killSignal: 'SIGKILL', timeout: 5000, maxBuffer: 16000, windowsHide: true }),
+    execCommandFile('agy', ['models'], { env, signal, killSignal: 'SIGKILL', timeout: 45000, maxBuffer: 256000, windowsHide: true }),
+    execCommandFile('agy', ['--version'], { env, signal, killSignal: 'SIGKILL', timeout: 5000, maxBuffer: 16000, windowsHide: true }),
   ]);
   return { models: models.status === 'fulfilled' ? parseAgyModels(models.value.stdout) : [],
     version: version.status === 'fulfilled' ? version.value.stdout.match(/\b(\d+\.\d+\.\d+)\b/)?.[1] : null };

@@ -596,8 +596,9 @@ export async function reportAgentConversationMetadata(payload, {
   insertOnly = false,
   expectedAccountStateDir,
   accountSelectionRoot,
+  memoryConsent,
 } = {}) {
-  const body = buildAgentConversationMetadata(payload);
+  let body = buildAgentConversationMetadata(payload);
   if (body.agent_type === "agy" && !body.native_session_id) return { ok: true, skipped: true };
   if (!body.conversation_id) return { ok: false, error: "invalid_conversation_id" };
   const resolved = await resolveRelayAuth({
@@ -613,6 +614,17 @@ export async function reportAgentConversationMetadata(payload, {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const consent = memoryConsent ?? await fetchAgentMemoryConsent({
+      stateDir, fetchFn, readCodingAuthFn, ensureFreshAccessTokenFn, timeoutMs,
+      expectedAccountStateDir, accountSelectionRoot,
+    });
+    if (!relayAccountIsCurrent(expectedAccountStateDir, accountSelectionRoot)) {
+      return { ok: false, error: "account_changed" };
+    }
+    if (!catalogMemoryAllowed(consent, body.created_at, body.last_activity_at)) {
+      body = { ...body, title: "", title_is_custom: false, summary: "",
+        first_prompt_preview: "", last_message_preview: "" };
+    }
     const send = (candidate) => fetchFn(
       `${apiBase()}/cli/v1/agent/catalog/conversations${insertOnly ? "/backfill" : ""}`,
       {
@@ -718,6 +730,8 @@ export async function reconcileAgentCatalogPreview(change, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   expectedAccountStateDir,
   accountSelectionRoot,
+  memoryConsent,
+  conversationCreatedAt,
 } = {}) {
   const limits = { summary: 4096, first_prompt_preview: 1024, last_message_preview: 1024 };
   const field = change?.field;
@@ -730,6 +744,18 @@ export async function reconcileAgentCatalogPreview(change, {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const consent = memoryConsent ?? await fetchAgentMemoryConsent({
+      stateDir, fetchFn, readCodingAuthFn, ensureFreshAccessTokenFn, timeoutMs,
+      expectedAccountStateDir, accountSelectionRoot,
+    });
+    if (!consent.ok || !consent.enabled) return { ok: false, error: "memory_consent_unavailable" };
+    const latestResume = consent.pausedIntervals?.at(-1)?.[1];
+    if (latestResume !== undefined && (latestResume === null || !(Date.parse(conversationCreatedAt) >= latestResume))) {
+      return { ok: true, applied: false };
+    }
+    if (!relayAccountIsCurrent(expectedAccountStateDir, accountSelectionRoot)) {
+      return { ok: false, error: "account_changed" };
+    }
     // Catalog sync trims and truncates before the common redactor replaces
     // line breaks. Apply that same ordering to both sides of the comparison.
     const projected = (value) => redactAgentActivityText(String(value ?? "").trim().slice(0, limit), limit);
@@ -757,10 +783,74 @@ export async function reconcileAgentCatalogPreview(change, {
   }
 }
 
+export function catalogMemoryAllowed(consent, createdAt, lastActivityAt) {
+  if (!consent?.ok || !consent.enabled) return false;
+  const intervals = consent.pausedIntervals || [];
+  if (!intervals.length) return true;
+  const start = Date.parse(createdAt);
+  const end = Date.parse(lastActivityAt);
+  return start > 0 && end >= start && !intervals.some(
+    ([disabled, enabled]) => end >= disabled && (enabled === null || start < enabled),
+  );
+}
+
+export async function fetchAgentMemoryConsent({
+  stateDir = getStateDir(),
+  fetchFn = globalThis.fetch,
+  readCodingAuthFn = readCodingAuth,
+  ensureFreshAccessTokenFn = ensureFreshAccessToken,
+  timeoutMs = 10_000,
+  expectedAccountStateDir,
+  accountSelectionRoot,
+} = {}) {
+  const resolved = await resolveRelayAuth({ stateDir, readCodingAuthFn, ensureFreshAccessTokenFn,
+    expectedAccountStateDir, accountSelectionRoot });
+  if (resolved.error) return { ok: false, error: resolved.error };
+  if (typeof fetchFn !== "function") return { ok: false, error: "fetch_unavailable" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchFn(`${apiBase()}/cli/v1/agent/memory-consent`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${resolved.token}`,
+        "X-OriginRouter-Device-Id": resolved.credential.deviceId,
+      },
+      signal: controller.signal,
+    });
+    let payload = null;
+    try { payload = await response.json(); } catch {}
+    if (!relayAccountIsCurrent(expectedAccountStateDir, accountSelectionRoot)) return { ok: false, error: "account_changed" };
+    if (response.status === 404) {
+      return { ok: false, error: "memory_consent_unavailable", status: 404 };
+    }
+    const enabled = payload?.data?.enabled;
+    const pausedIntervals = payload?.data?.paused_intervals_ms;
+    const validIntervals = pausedIntervals === undefined || (Array.isArray(pausedIntervals)
+      && pausedIntervals.every((interval) => Array.isArray(interval) && interval.length === 2
+        && Number.isSafeInteger(interval[0]) && interval[0] >= 0
+        && (interval[1] === null || Number.isSafeInteger(interval[1]) && interval[1] > interval[0])));
+    return {
+      ok: response.ok && typeof enabled === "boolean" && validIntervals,
+      status: response.status,
+      enabled: typeof enabled === "boolean" ? enabled : undefined,
+      ...(Array.isArray(pausedIntervals) && validIntervals ? { pausedIntervals } : {}),
+      error: response.ok
+        ? (typeof enabled === "boolean" && validIntervals ? null : "invalid_consent_response")
+        : (typeof payload?.detail?.code === "string" ? payload.detail.code : `http_${response.status}`),
+    };
+  } catch {
+    return { ok: false, error: "request_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function reportAgentHistoryManifest(action, body, {
   stateDir = getStateDir(), fetchFn = globalThis.fetch, readCodingAuthFn = readCodingAuth,
   ensureFreshAccessTokenFn = ensureFreshAccessToken, timeoutMs = 30_000,
   expectedAccountStateDir, accountSelectionRoot,
+  memoryConsentRevision,
 } = {}) {
   if (!["start", "complete", "status"].includes(action)) return { ok: false, error: "invalid_manifest_action" };
   const resolved = await resolveRelayAuth({ stateDir, readCodingAuthFn, ensureFreshAccessTokenFn,
@@ -773,7 +863,7 @@ export async function reportAgentHistoryManifest(action, body, {
     const response = await fetchFn(`${apiBase()}/cli/v1/agent/history/manifests/${action}`, {
       method: "POST", headers: { "Content-Type": "application/json",
         Authorization: `Bearer ${resolved.token}`, "X-OriginRouter-Device-Id": resolved.credential.deviceId },
-      body: JSON.stringify(body), signal: controller.signal,
+      body: JSON.stringify({ ...body, memory_consent_revision: memoryConsentRevision }), signal: controller.signal,
     });
     let payload = null;
     try { payload = await response.json(); } catch {}
@@ -804,6 +894,7 @@ export async function reportAgentHistoryChunk(document, {
   timeoutMs = 30_000,
   expectedAccountStateDir,
   accountSelectionRoot,
+  memoryConsentRevision,
 } = {}) {
   if (!document || typeof document !== "object") {
     return { ok: false, error: "invalid_history_chunk" };
@@ -831,7 +922,7 @@ export async function reportAgentHistoryChunk(document, {
         Authorization: `Bearer ${token}`,
         "X-OriginRouter-Device-Id": auth.deviceId,
       },
-      body: JSON.stringify({ document }),
+      body: JSON.stringify({ document, memory_consent_revision: memoryConsentRevision }),
       signal: controller.signal,
     });
     let payload = null;

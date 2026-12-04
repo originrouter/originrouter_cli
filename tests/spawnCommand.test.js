@@ -126,18 +126,41 @@ import { buildSpawnOptions, spawnCommand, SPAWN_DEFAULTS } from "../src/utils/sp
 console.log("spawn command tests ok");
 
 // ---- Windows shim hardening (pure-function coverage) ----
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
+  execCommandFile,
   quoteWindowsArgument,
+  resolveChildProcessTarget,
+  resolveWindowsCmdExe,
   resolveWindowsCommand,
   spawnCommand as spawnCommandNamed,
 } from "../src/utils/spawn.js";
 
 {
-  // quoteWindowsArgument: plain tokens pass through, spaced/empty get quoted.
+  // quoteWindowsArgument: plain tokens pass through, spaced/empty/metacharacters get quoted.
   assert.equal(quoteWindowsArgument("--global"), "--global");
   assert.equal(quoteWindowsArgument(""), '""');
   assert.equal(quoteWindowsArgument("a b"), '"a b"');
   assert.equal(quoteWindowsArgument('he said "hi"'), '"he said \\"hi\\""');
+  assert.equal(quoteWindowsArgument("https://example.test/?a=1&b=2"), '"https://example.test/?a=1&b=2"');
+}
+
+{
+  // resolveWindowsCmdExe: absolute ComSpec wins, otherwise SystemRoot\System32\cmd.exe.
+  assert.equal(
+    resolveWindowsCmdExe({ ComSpec: "C:\\Windows\\System32\\cmd.exe" }),
+    "C:\\Windows\\System32\\cmd.exe",
+  );
+  assert.equal(
+    resolveWindowsCmdExe({ comspec: '"D:\\Custom\\cmd.exe"' }),
+    "D:\\Custom\\cmd.exe",
+  );
+  assert.equal(
+    resolveWindowsCmdExe({ ComSpec: "cmd.exe", SystemRoot: "E:\\Win" }),
+    "E:\\Win\\System32\\cmd.exe",
+  );
 }
 
 {
@@ -146,6 +169,59 @@ import {
   assert.equal(resolveWindowsCommand("C:\\tools\\x.cmd"), "C:\\tools\\x.cmd");
   assert.equal(resolveWindowsCommand("npm.cmd"), "npm.cmd");
   assert.equal(resolveWindowsCommand("definitely-not-a-real-command-xyz"), "definitely-not-a-real-command-xyz");
+}
+
+{
+  // resolveChildProcessTarget routes Windows .cmd shims (e.g. codex app-server, agy)
+  // through absolute cmd.exe with windowsVerbatimArguments: true using the caller's env.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "or-spawn-win-"));
+  try {
+    const codexShim = path.join(dir, "codex.cmd");
+    const agyShim = path.join(dir, "agy.cmd");
+    fs.writeFileSync(codexShim, "");
+    fs.writeFileSync(agyShim, "");
+    const env = {
+      Path: `"${dir}"`,
+      PATHEXT: ".EXE;.CMD",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    };
+
+    const codexTarget = resolveChildProcessTarget(
+      "codex",
+      ["app-server", "-c", 'model_provider="originrouter_1"', "--listen", "stdio://"],
+      { env },
+      { currentPlatform: "win32" },
+    );
+    assert.equal(codexTarget.command, "C:\\Windows\\System32\\cmd.exe");
+    assert.equal(codexTarget.options.windowsVerbatimArguments, true);
+    assert.equal(codexTarget.options.windowsHide, true);
+    assert.deepEqual(codexTarget.args, [
+      "/d",
+      "/s",
+      "/c",
+      `"${codexShim} app-server -c "model_provider=\\"originrouter_1\\"" --listen stdio://"`,
+    ]);
+
+    const agyTarget = resolveChildProcessTarget(
+      "agy",
+      ["models"],
+      { env },
+      { currentPlatform: "win32" },
+    );
+    assert.equal(agyTarget.command, "C:\\Windows\\System32\\cmd.exe");
+    assert.deepEqual(agyTarget.args, ["/d", "/s", "/c", `"${agyShim} models"`]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+{
+  // execCommandFile executes a real command cleanly and captures stdout.
+  const { stdout } = await execCommandFile(process.execPath, [
+    "-e",
+    "process.stdout.write('exec-ok')",
+  ]);
+  assert.equal(stdout, "exec-ok");
 }
 
 {

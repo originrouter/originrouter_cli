@@ -186,8 +186,9 @@ export class CodexAdapter extends TerminalAdapter {
           }
           onEventsReady?.();
         },
-        onThread: thread => {
+        onThread: (thread, meta = null) => {
           if (thread.ephemeral || thread.parentThreadId || thread.source?.subAgent || !thread.id) return;
+          const hadThread = Boolean(this.nativeThread);
           if (this.nativeThread?.id !== thread.id) {
             if (this.nativeThread) this.submission?.finish("native_delivery_uncertain");
             this.nativeCompact = null;
@@ -198,9 +199,19 @@ export class CodexAdapter extends TerminalAdapter {
           }
           this.nativeThread = thread;
           this.scanner.transcriptPath = thread.path || null;
+          const source = meta?.source === "clear"
+            ? "clear"
+            : meta?.method === "thread/fork"
+              ? "branch"
+              : meta?.method === "thread/resume"
+                ? "resume"
+                : meta?.method === "thread/start" && hadThread
+                  ? "new"
+                  : null;
           this.pendingEvents.push({
             type: "agent.session.start", provider: "codex", sessionId: thread.id,
             cwd: thread.cwd, transcriptPath: thread.path,
+            ...(source ? { source } : {}),
           });
           onEventsReady?.();
         },

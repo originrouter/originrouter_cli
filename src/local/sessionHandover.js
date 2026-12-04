@@ -43,10 +43,12 @@ export function originrouterBinPath() {
 // `argv` is the wrapper's own argument vector (`process.argv.slice(2)`), so
 // the replacement is the same invocation the reader typed, with one thing
 // changed.
-export function rewriteResumeArgv(argv, nativeSessionId, options) {
+export function rewriteResumeArgv(argv, nativeSessionId, options = {}) {
   const args = Array.isArray(argv) ? argv.map((arg) => String(arg)) : [];
+  const nextSessionId = String(options?.nextSessionId || "").trim();
+  const nextSessionFlags = nextSessionId ? ["--originrouter-session", nextSessionId] : [];
   if (args[0] === 'agy' || args[0] === 'agy-acp') {
-    return [args[0], ...agyHandoverArgs(args.slice(1), nativeSessionId, options)];
+    return [args[0], ...nextSessionFlags, ...agyHandoverArgs(args.slice(1), nativeSessionId, options)];
   }
   if (args[0] === "codex") {
     // A replacement must never replay the original prompt or image, and the
@@ -68,21 +70,48 @@ export function rewriteResumeArgv(argv, nativeSessionId, options) {
         if (key === arg && index + 1 < args.length) kept.push(args[++index]);
       }
     }
-    return nativeSessionId ? [...kept, "resume", String(nativeSessionId)] : kept;
+    return nativeSessionId
+      ? [...kept, ...nextSessionFlags, "resume", String(nativeSessionId)]
+      : [...kept, ...nextSessionFlags];
   }
+  const runFlags = new Set([
+    "--originrouter-session",
+    "--originrouter-run",
+    "--originrouter-conversation",
+    "--originrouter-title",
+    "--session-id",
+  ]);
+  const optionalValueResumeFlags = new Set([
+    "--resume",
+    "-r",
+    "--conversation",
+  ]);
   const kept = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === "--resume" || arg === '--conversation') {
-      // The value belongs to the flag; drop both.
-      index += 1;
+    if (arg === "--") {
+      kept.push(...args.slice(index));
+      break;
+    }
+    const eq = arg.indexOf("=");
+    const key = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (key === "--continue" || key === "-c") {
       continue;
     }
-    if (arg.startsWith("--resume=") || arg.startsWith('--conversation=')) continue;
+    if (optionalValueResumeFlags.has(key)) {
+      if (eq < 0 && index + 1 < args.length && !args[index + 1].startsWith("-")) {
+        index += 1;
+      }
+      continue;
+    }
+    if (runFlags.has(key)) {
+      if (eq < 0) index += 1;
+      continue;
+    }
     kept.push(arg);
   }
   const resume = nativeSessionId ? ['--resume', String(nativeSessionId)] : [];
-  return [kept[0] ?? "claude", ...resume, ...kept.slice(1)];
+  return [kept[0] ?? "claude", ...nextSessionFlags, ...resume, ...kept.slice(1)];
 }
 
 // The conversation the reader asked to open, if they named one.
@@ -94,11 +123,11 @@ export function parseResumeArgv(args) {
   const list = Array.isArray(args) ? args.map((arg) => String(arg)) : [];
   for (let index = 0; index < list.length; index += 1) {
     const arg = list[index];
-    if (arg.startsWith("--resume=") || arg.startsWith('--conversation=')) {
+    if (arg.startsWith("--resume=") || arg.startsWith("-r=") || arg.startsWith('--conversation=')) {
       const value = arg.slice(arg.indexOf('=') + 1).trim();
       return value || null;
     }
-    if (arg === "--resume" || arg === '--conversation') {
+    if (arg === "--resume" || arg === "-r" || arg === '--conversation') {
       const next = list[index + 1];
       if (!next || next.startsWith("-")) return null;
       return next.trim() || null;
@@ -120,6 +149,7 @@ export function resolveHandoverTarget({
   fromNativeSessionId = null,
   toNativeSessionId = null,
   transcriptPath = null,
+  source = null,
   cwd = process.cwd(),
   holder = null,
   transcriptPathFor = (nativeId) => claudeTranscriptPathForSession(cwd, nativeId),
@@ -127,15 +157,26 @@ export function resolveHandoverTarget({
   resumeWithoutTranscript = false,
 } = {}) {
   const blocked = Boolean(holder);
+  const normalizedSource = String(source || "").trim().toLowerCase();
+  const isClear = !blocked && (normalizedSource === "clear" || normalizedSource === "new");
   const target = blocked ? fromNativeSessionId : toNativeSessionId;
   const path = transcriptPathFor(target);
-  const resumable = target && (resumeWithoutTranscript || (path && transcriptSize(path) > 0));
+  const resumable = !isClear && Boolean(
+    target && (resumeWithoutTranscript || (path && transcriptSize(path) > 0)),
+  );
+  const reason = blocked
+    ? "target-open"
+    : isClear
+      ? "clear"
+      : (normalizedSource === "fork" || normalizedSource === "branch")
+        ? "branch"
+        : "switch";
 
   return {
     mode: resumable ? "resume" : "fresh",
     resumeNativeSessionId: resumable ? target : null,
     transcriptPath: path,
-    reason: blocked ? "target-open" : "switch",
+    reason,
     holder,
   };
 }

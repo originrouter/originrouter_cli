@@ -230,5 +230,106 @@ assert.deepEqual(rewriteResumeArgv(['agy', '--originrouter-session', 'old', '--o
   '--originrouter-conversation', 'old-conv', '--originrouter-title', 'old title', '-r', 'abc', '--continue',
   '-i', 'original prompt', '--originrouter-autonomy', 'unrestricted', '--settings', 'settings.json'], 'next',
 { managed: true }), ['agy', '--conversation', 'next', '--settings', 'settings.json']);
+assert.deepEqual(rewriteResumeArgv(['agy', '--originrouter-session', 'old', '--settings', 'settings.json'], 'next',
+{ managed: true, nextSessionId: 'agy-next-1' }), ['agy', '--originrouter-session', 'agy-next-1', '--conversation', 'next', '--settings', 'settings.json']);
 assert.equal(resolveHandoverTarget({ toNativeSessionId: 'empty-agy', transcriptPathFor: () => null,
   resumeWithoutTranscript: true }).resumeNativeSessionId, 'empty-agy');
+
+// --- Claude handover strips old run flags and injects nextSessionId --------
+
+assert.deepEqual(
+  rewriteResumeArgv(
+    [
+      "claude",
+      "--originrouter-session", "claude-old",
+      "--originrouter-run=run-old",
+      "--originrouter-conversation", "conv-old",
+      "--originrouter-title", "Old Title",
+      "--resume", "old-native",
+      "--verbose",
+    ],
+    null,
+    { nextSessionId: "claude-fresh-1" },
+  ),
+  ["claude", "--originrouter-session", "claude-fresh-1", "--verbose"],
+  "Claude handover must drop prior run identity flags and pin the pre-minted nextSessionId",
+);
+
+assert.deepEqual(
+  rewriteResumeArgv(
+    ["codex", "--originrouter-session", "codex-old", "--model", "gpt-5.4", "resume", "old-thread"],
+    null,
+    { nextSessionId: "codex-fresh-1" },
+  ),
+  ["codex", "--model", "gpt-5.4", "--originrouter-session", "codex-fresh-1"],
+  "Codex fresh /clear handover drops old session id and pins nextSessionId",
+);
+
+// --- explicit /clear and /branch handover sources --------------------------
+
+assert.deepEqual(
+  resolveHandoverTarget({
+    fromNativeSessionId: "from-id",
+    toNativeSessionId: "cleared-id",
+    source: "clear",
+    transcriptPathFor: () => "/tmp/cleared-id.jsonl",
+    transcriptSize: sizedTranscript(512),
+  }),
+  {
+    mode: "fresh",
+    resumeNativeSessionId: null,
+    transcriptPath: "/tmp/cleared-id.jsonl",
+    reason: "clear",
+    holder: null,
+  },
+  "explicit /clear opens a fresh session even if the agent already wrote a header line",
+);
+
+assert.deepEqual(
+  resolveHandoverTarget({
+    fromNativeSessionId: "from-id",
+    toNativeSessionId: "forked-id",
+    source: "fork",
+    transcriptPathFor: () => "/tmp/forked-id.jsonl",
+    transcriptSize: sizedTranscript(2048),
+  }),
+  {
+    mode: "resume",
+    resumeNativeSessionId: "forked-id",
+    transcriptPath: "/tmp/forked-id.jsonl",
+    reason: "branch",
+    holder: null,
+  },
+);
+
+// --- Claude short/continue/session-id flags on /clear handover -------------
+
+assert.equal(parseResumeArgv(["-r", "short-id"]), "short-id");
+assert.equal(parseResumeArgv(["-r=short-eq"]), "short-eq");
+assert.deepEqual(
+  rewriteResumeArgv(
+    ["claude", "--continue", "--verbose"],
+    null,
+    { nextSessionId: "claude-clear-c1" },
+  ),
+  ["claude", "--originrouter-session", "claude-clear-c1", "--verbose"],
+  "fresh /clear handover must strip --continue so the replacement does not reopen the old thread",
+);
+assert.deepEqual(
+  rewriteResumeArgv(
+    ["claude", "-c", "-r", "old-id", "--session-id", "fixed-uuid", "--verbose"],
+    null,
+    { nextSessionId: "claude-clear-c2" },
+  ),
+  ["claude", "--originrouter-session", "claude-clear-c2", "--verbose"],
+  "fresh /clear handover must strip -c, -r <id>, and --session-id <id>",
+);
+assert.deepEqual(
+  rewriteResumeArgv(
+    ["claude", "--resume", "--verbose"],
+    null,
+    { nextSessionId: "claude-clear-c3" },
+  ),
+  ["claude", "--originrouter-session", "claude-clear-c3", "--verbose"],
+  "bare --resume followed by another flag must not swallow that flag",
+);

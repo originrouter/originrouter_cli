@@ -1,4 +1,4 @@
-import { reportAgentConversationMetadata, reconcileAgentCatalogPreview } from "./bridgeReporter.js";
+import { fetchAgentMemoryConsent, reportAgentConversationMetadata, reconcileAgentCatalogPreview } from "./bridgeReporter.js";
 import { accountSelectionRoot } from "../persistence/accounts.js";
 
 // Bump the cursor namespace when the projected metadata contract changes so
@@ -139,7 +139,8 @@ async function syncPendingPreviews({ catalog, stateDir, reconcileFn }) {
       let result;
       try {
         result = await reconcileFn(change, { stateDir, expectedAccountStateDir: catalog.stateDir,
-          accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined });
+          accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined,
+          conversationCreatedAt: row.created_at });
       } catch {
         return;
       }
@@ -237,8 +238,9 @@ function readConversationPages(catalog) {
 export async function syncAgentActivityCatalog({
   catalog,
   stateDir,
-  reportFn = reportAgentConversationMetadata,
-  reconcileFn = reconcileAgentCatalogPreview,
+  reportFn,
+  reconcileFn,
+  consentFn = fetchAgentMemoryConsent,
 } = {}) {
   if (!catalog?.listConversations) {
     return { ok: false, error: "catalog_unavailable", scanned: 0, synced: 0 };
@@ -246,6 +248,12 @@ export async function syncAgentActivityCatalog({
   // Bind credentials to the catalog selected at construction, not a new
   // active account that may appear before the daemon's restart timer fires.
   stateDir = catalog.stateDir || stateDir;
+  if (!reportFn || !reconcileFn) {
+    const memoryConsent = await consentFn({ stateDir, expectedAccountStateDir: catalog.stateDir,
+      accountSelectionRoot: catalog.stateDir ? accountSelectionRoot(catalog.stateDir) : undefined });
+    reportFn ??= (body, options) => reportAgentConversationMetadata(body, { ...options, memoryConsent });
+    reconcileFn ??= (body, options) => reconcileAgentCatalogPreview(body, { ...options, memoryConsent });
+  }
   await catalog.refreshMissingNativeTitles?.();
   const previousCursor = readCursor(catalog);
   if (!previousCursor && !catalog?.getMeta?.(REPAIR_META_KEY)) {

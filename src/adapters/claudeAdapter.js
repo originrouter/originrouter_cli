@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compareSemver } from "../update/semver.js";
@@ -937,14 +937,19 @@ export class ClaudeAdapter extends TerminalAdapter {
         if (transcriptPath) {
           this.scanner.setTranscriptPath(transcriptPath, this.startedAt);
         }
+        const source = typeof payload.source === "string" && payload.source.trim()
+          ? payload.source.trim().slice(0, 32)
+          : null;
         this.pendingEvents.push({
           type: "agent.session.start",
           provider: "claude",
           sessionId,
           cwd: payload.cwd,
           transcriptPath,
+          ...(source ? { source } : {}),
         });
         this.observeMode(payload.permission_mode || payload.permissionMode);
+        this.onEventsReady?.();
       },
       onPermissionRequest: (callId, event, meta = {}) => {
         this.observeMode(event.permissionMode);
@@ -1161,7 +1166,23 @@ export class ClaudeAdapter extends TerminalAdapter {
         let directory;
         try {
           directory = mkdtempSync(join(dirname(this.hookSettingsPath), "turn-"));
-          cpSync(fileURLToPath(new URL("../../assets/claude-turn", import.meta.url)), directory, { recursive: true });
+          const sourceDir = fileURLToPath(new URL("../../assets/claude-turn", import.meta.url));
+          try {
+            cpSync(sourceDir, directory, { recursive: true });
+          } catch {
+            // Windows AV / NTFS filter drivers can fail CopyFileExW with EIO on
+            // newly created temp directories. Fall back to plain read/write copy.
+            const copyFallback = (src, dest) => {
+              mkdirSync(dest, { recursive: true });
+              for (const entry of readdirSync(src, { withFileTypes: true })) {
+                const srcPath = join(src, entry.name);
+                const destPath = join(dest, entry.name);
+                if (entry.isDirectory()) copyFallback(srcPath, destPath);
+                else if (entry.isFile()) writeFileSync(destPath, readFileSync(srcPath));
+              }
+            };
+            copyFallback(sourceDir, directory);
+          }
           this.turnPlugin = directory;
         } catch (error) {
           try { if (directory) rmSync(directory, { recursive: true, force: true }); } catch {}

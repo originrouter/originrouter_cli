@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, realpathSync, renameSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   defaultConversationTitle,
@@ -14,6 +14,9 @@ import {
   resolveConversationTitle,
   safeTitleText,
 } from "../src/agent/agentTitleSource.js";
+import { randomUUID } from "node:crypto";
+import { claudeTranscriptPathForSession } from "../src/runtime/claudeConversationHistory.js";
+import { nativeTitleProvider } from "../src/agent/nativeTitleProvider.js";
 import Database from "better-sqlite3";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
 import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
@@ -288,6 +291,8 @@ try {
     assert.deepEqual(readAgyConversationName("one", home), { title: "", preview: "Opening preview" });
     db.prepare("UPDATE conversation_summaries SET title = ?").run("agy session");
     assert.deepEqual(readAgyConversationName("one", home), { title: "", preview: "Opening preview" });
+    db.prepare("UPDATE conversation_summaries SET preview = ?").run("Newer database preview");
+    assert.equal(readAgyConversationName("one", home).preview, "Newer database preview");
     db.prepare("UPDATE conversation_summaries SET title = ?").run("Native name");
     assert.equal(readAgyConversationName("one", home).title, "Native name");
     db.close();
@@ -318,3 +323,88 @@ try {
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 console.log("agent title source tests ok");
+
+// Opening prompt fallback and transcript summary follow the native ID across
+// launches without tracking mutable last-prompt turns, while an explicit rename
+// (even to the same text) still waits for a real provider title record.
+{
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "or-picker-")));
+  const oldConfig = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
+  const cwd = join(dir, "work");
+  mkdirSync(cwd);
+  const catalog = new AgentCatalog({ stateDir: dir });
+  const registry = new ExternalAgentRegistry({ catalog });
+  try {
+    const id = randomUUID();
+    const path = claudeTranscriptPathForSession(cwd, id);
+    mkdirSync(dirname(path), { recursive: true });
+    const append = record => appendFileSync(path, JSON.stringify({ ...record, sessionId: id }) + "\n");
+    const launch = { agent: "claude", nativeSessionId: id, sessionId: "terminal", cwd, transcriptPath: path };
+    registry.register(launch);
+    await catalog.refreshMissingNativeTitles();
+    // Internal commands and slash commands must never pollute the opening prompt fallback.
+    append({ type: "user", isMeta: true, message: { role: "user", content: "<local-command-caveat>ignore</local-command-caveat>" } });
+    append({ type: "user", message: { role: "user", content: "<command-name>/clear</command-name>" } });
+    catalog.recordEvent("terminal", { type: "user.text", text: "/clear" });
+    append({ type: "user", parentUuid: null, isSidechain: false, uuid: randomUUID(), cwd, timestamp: new Date().toISOString(),
+      message: { role: "user", content: "hello" } });
+    catalog.recordEvent("terminal", { type: "agent.task.complete" });
+    await catalog.refreshMissingNativeTitles();
+    const row = catalog.getConversation("terminal");
+    assert.equal(row.first_prompt_preview, "hello");
+    assert.equal(row.title, "claude session");
+    assert.equal(row.title_is_custom, false);
+    assert.equal(row.title_revision, 0);
+    assert.equal(registry.list()[0].first_prompt_preview, "hello");
+
+    // Later prompts do not churn the opening prompt fallback.
+    append({ type: "last-prompt", lastPrompt: "Second prompt" });
+    catalog.recordEvent("terminal", { type: "user.text", text: "Second prompt" });
+    catalog.recordEvent("terminal", { type: "agent.task.complete" });
+    await catalog.refreshMissingNativeTitles();
+    assert.equal(catalog.getConversation("terminal").first_prompt_preview, "hello");
+    assert.equal(catalog.getConversation("terminal").title, "claude session");
+
+    // A Claude transcript summary promotes the automatic title and is searchable.
+    append({ type: "summary", summary: "Picker summary" });
+    append({ type: "last-prompt", lastPrompt: "Third prompt" });
+    catalog.recordEvent("terminal", { type: "agent.task.complete" });
+    await catalog.refreshMissingNativeTitles();
+    assert.equal(catalog.getConversation("terminal").title, "Picker summary");
+    assert.equal(catalog.getConversation("terminal").title_is_custom, false);
+    assert.equal(catalog.getConversation("terminal").first_prompt_preview, "hello");
+    assert.equal(catalog.listConversations({ search: "Picker summary" })[0].conversation_id, "terminal");
+
+    renameSync(path, path + ".unavailable");
+    catalog.recordEvent("terminal", { type: "agent.task.complete" });
+    await catalog.refreshMissingNativeTitles();
+    assert.equal(catalog.getConversation("terminal").title, "Picker summary");
+    assert.equal(catalog.getConversation("terminal").first_prompt_preview, "hello");
+    renameSync(path + ".unavailable", path);
+
+    const resumed = catalog.upsertSession({ ...launch, sessionId: "resumed", conversationId: "remote" });
+    assert.equal(resumed.title, "Picker summary");
+    assert.equal(resumed.first_prompt_preview, "hello");
+    const fresh = catalog.upsertSession({ ...launch, sessionId: "fresh", nativeSessionId: randomUUID(),
+      conversationId: "terminal", transcriptPath: "" });
+    assert.equal(fresh.first_prompt_preview, "");
+    assert.equal(fresh.title, "claude session");
+    assert.notEqual(fresh.conversation_id, resumed.conversation_id);
+
+    // Renaming to the same text as the fallback/summary still waits for an official provider title.
+    catalog.renameConversation(resumed.conversation_id, "Picker summary");
+    const pending = catalog.nativeTitleRowById(resumed.conversation_id);
+    assert.equal(pending.local_title_request, "Picker summary");
+    const provider = nativeTitleProvider();
+    assert.equal((await provider.read(pending)).title, "");
+    append({ type: "custom-title", customTitle: "Picker summary" });
+    assert.equal((await provider.read(pending)).title, "Picker summary");
+    provider.close();
+  } finally {
+    catalog.close();
+    if (oldConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = oldConfig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
