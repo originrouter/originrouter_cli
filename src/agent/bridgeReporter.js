@@ -397,10 +397,13 @@ export function createRuntimeEventReporter({
       taskActive = false;
       payload.summary = "Task interrupted";
       payload.current_step = payload.summary;
-    } else if (payload.event_type === "agent.ready") {
-      // A provider can recover to ready without emitting a separate task
-      // result (for example after a cancelled prompt). It is still a turn
-      // boundary and must clear the reporter's active-turn latch.
+    } else if (
+      payload.event_type === "agent.ready" ||
+      payload.event_type === "session_runtime_error"
+    ) {
+      // A provider can recover to ready or hit a runtime error without emitting
+      // a separate task result. Both end the active turn and must clear the
+      // reporter's active-turn latch.
       taskActive = false;
     } else if (
       eventType === "session.exited" &&
