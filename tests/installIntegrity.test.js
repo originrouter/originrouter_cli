@@ -29,6 +29,7 @@ import {
 } from "../src/update/managedSlots.js";
 import { ManagedAgentSupervisor } from "../src/daemon/managedAgentSupervisor.js";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
+import { VERSION } from "../src/constants.js";
 
 function makeFakeCliWithSdk(root, {
   sdkVersion = "0.3.333",
@@ -41,12 +42,12 @@ function makeFakeCliWithSdk(root, {
   mkdirSync(sdkRoot, { recursive: true });
   writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({
     name: "@originrouter/cli",
-    version: "0.7.1",
+    version: VERSION,
     dependencies: {
       "@anthropic-ai/claude-agent-sdk": "^0.3.161",
     },
   }));
-  writeFileSync(join(pkgRoot, "bin", "originrouter.js"), "console.log('0.7.1');\n");
+  writeFileSync(join(pkgRoot, "bin", "originrouter.js"), `console.log(${JSON.stringify(VERSION)});\n`);
   writeFileSync(join(sdkRoot, "package.json"), JSON.stringify({
     name: "@anthropic-ai/claude-agent-sdk",
     version: sdkVersion,
@@ -229,7 +230,7 @@ test("inspectClaudeSdkBinary and verifyPackageIntegrity reject mismatched platfo
 test("verifyPackageIntegrity and verifyStagedSlot reject missing optional SDK binary and report missing spec", () => {
   const root = mkdtempSync(join(tmpdir(), "or-integrity-slot-"));
   try {
-    const stagingDir = createStagingDir(root, "0.7.1");
+    const stagingDir = createStagingDir(root, VERSION);
     const pkgRoot = makeFakeCliWithSdk(stagingDir, { sdkVersion: "0.3.333" });
 
     const check = verifyPackageIntegrity(pkgRoot, {
@@ -243,11 +244,11 @@ test("verifyPackageIntegrity and verifyStagedSlot reject missing optional SDK bi
 
     assert.throws(
       () => verifyStagedSlot(stagingDir, {
-        expectedVersion: "0.7.1",
+        expectedVersion: VERSION,
         platformName: "win32",
         archName: "x64",
         loadNative: false,
-        smokeTestFn: () => ({ ok: true, version: "0.7.1" }),
+        smokeTestFn: () => ({ ok: true, version: VERSION }),
       }),
       (error) => error.code === "UPDATE_INTEGRITY_FAILED"
         && error.missingPackages?.includes("@anthropic-ai/claude-agent-sdk-win32-x64@0.3.333"),
@@ -363,7 +364,7 @@ test("installLatestVersion reports incomplete deps on already_current and repair
       automatic: false,
       currentPlatform: "win32",
       serviceInstalledFn: () => false,
-      readInstalledVersionFn: () => "0.7.1",
+      readInstalledVersionFn: () => VERSION,
       integrityCheckFn: (targetRoot, opts) => verifyPackageIntegrity(targetRoot, {
         ...opts,
         currentPlatform: "win32",

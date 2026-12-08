@@ -1596,6 +1596,9 @@ try {
       assert.equal(projected[0].managed_headless, true);
       assert.equal(projected[0].workspace_id, trustedWs.workspace_id);
       assert.equal(projected[0].pid, 43210);
+      // Simulate forceStopUpdateActivity stopping/unregistering the old run
+      // before the updated daemon reopens the conversation.
+      registry.unregister("sess_real_old", { status: "stopped" });
 
       const spawnedArgs = [];
       const supervisor = new ManagedAgentSupervisor({

@@ -3,6 +3,132 @@
 All notable changes to OriginRouter CLI will be documented here. The project
 uses Semantic Versioning and follows the Keep a Changelog structure.
 
+## 0.7.2 - 2026-12-08
+
+### Added
+
+- **A device can retire its own idle sessions.** `originrouter agent
+  lifecycle set --stop-after 3d --delete-after 14d` gives the daemon a
+  policy for sessions nobody is using: every five minutes an idle managed
+  session is asked to stop, then escalated to `SIGTERM` after fifteen
+  seconds and `SIGKILL` after a minute, and conversation records that have
+  been stopped for at least a day are cleaned up once they pass the delete
+  threshold. Local native agent files are never touched — only the
+  conversation records are. `show`, `set` and `reset` are available, with
+  `--json` for machine output, and a delete window shorter than the stop
+  window is refused rather than silently accepted.
+- **A device can declare its default agent.** `originrouter agent defaults
+  set --runtime claude|codex|agy --permission manual|guarded|unrestricted|custom
+  --policy <id>` records the runtime and the permission mode that sessions
+  launched without an explicit permission flag should use. When the named
+  policy cannot be loaded, the session falls back to `manual` and says so
+  rather than starting unguarded by accident. AI approval templates are
+  chosen in the App, so asking for one from the CLI is refused with a
+  pointer to where it belongs.
+- **An update can be forced past running work.** `originrouter update
+  --force` (and `update rollback --force`) stops the active Agent
+  sessions, pauses the collaboration runs, performs the update, and then
+  reopens the background sessions — resuming their original native session
+  rather than starting a fresh one. Afterwards the CLI says exactly what it
+  did: which background sessions it reopened, which it could not reopen and
+  why, which interactive terminal sessions it stopped and the command to
+  reopen them by hand, and which collaboration runs resumed.
+- **A deferred update says what is in the way.** The old
+  `Update deferred: active_managed_agent` is replaced by a sentence that
+  counts what is running — "Update paused: 3 managed Agent sessions are
+  currently running." — followed by one line per session with its name,
+  title, state and PID, and the exact command to run next. The same
+  treatment covers a service that did not answer in time, an unwritable
+  install directory and an install that came from somewhere npm does not
+  manage. `originrouter update --help` prints the usage, and an unrecognised
+  option is refused with the name of the flag rather than a bare usage
+  error.
+- **Antigravity's own confirmation dialogs can be approved from the App.**
+  "Run this command?", "Allow access to this file?", "Accept this file
+  edit?" and "Allow creation of this file?" are read off the live terminal
+  and surfaced as ordinary permission requests, so approving in OriginRouter
+  applies to the native prompt instead of leaving the reader to type into
+  a terminal they cannot see.
+- **`originrouter upgrade` is an alias for `originrouter update`.**
+- **The local API carries the new device policy.** `GET`/`PUT
+  /agent/defaults`, `GET`/`PUT /agent/lifecycle` and `POST
+  /sessions/:id/stop` are available to the control plane that drives the
+  App.
+
+### Changed
+
+- **Idle background sessions now stop on their own after three days.** The
+  default auto-stop window is 72 hours and auto-delete stays off, so a
+  device that has been left running does not accumulate sessions forever.
+  Only managed, headless sessions are affected — a terminal session the user
+  started themselves is never stopped — and collaboration runs and sessions
+  with a pending runtime task are exempt.
+- **Turn state carries a sequence number.** Sessions report a `turn_state`
+  alongside a strictly increasing `turn_seq`, so the App can order a live
+  stream, a snapshot and a list against each other and never regress to an
+  older turn. Heartbeats and telemetry no longer count as activity, so an
+  idle session is idle because nobody is working in it rather than because
+  the agent is still talking to the service.
+- **The agent commands run the update check before they start.** On a
+  terminal the prompt or the automatic update happens first, and an install
+  exits without starting the session. Piped and non-TTY launches get a
+  silent background check instead of a prompt. Unattended daemon launches —
+  `ORIGINROUTER_MANAGED_AGENT=1` or `--originrouter-session` — skip the
+  update logic entirely, because an auto-install there would end the
+  process before the session the App asked for had started.
+- **The commands speak in plain sentences.** `service status` reports
+  "Daemon status: connected (last updated …)" instead of a raw state code;
+  collaboration states read "in progress" and "awaiting confirmation";
+  `security status` says "Trust: pending approval in App"; `auth login`
+  says "Device proof (DPoP): enabled"; `compatibility update` says
+  "Compatibility patches are up to date (no changes available)"; and an
+  update failure is reported as "interrupted by user", "installer timed
+  out" or "dependency verification failed after install" rather than as the
+  internal code. An unknown Agent Workspace option now suggests the command
+  that was probably meant.
+
+### Fixed
+
+- A runtime error no longer leaves a session stuck on "running":
+  `session_runtime_error` clears the active-turn latch the way `agent.ready`
+  does, so the next turn is reported instead of being swallowed as a
+  duplicate.
+- Presence self-heals. After the machine sleeps, or after an outage longer
+  than two minutes, the cloud expires the live sessions and the App was left
+  showing "Session disconnected" for processes that were still running. The
+  daemon now re-publishes the attachment with its live status and current
+  step when it comes back.
+- A conversation cannot be resumed twice. Resuming a conversation that is
+  already running on this device is refused with "This conversation is
+  already running on this device." (HTTP 409, `CONVERSATION_ALREADY_ACTIVE`)
+  instead of starting a second writer into the same native transcript.
+- A clean exit is no longer reported as "Session disconnected": the catalog
+  sync and the exit report run concurrently, so `/exit` and Ctrl+C report
+  "completed".
+- Antigravity history tool calls pair with the tool call that produced
+  them within the same planner turn instead of matching across the whole
+  transcript, so the history no longer shows mismatched or duplicated
+  running rows.
+- The Windows ConPTY executor no longer leaks the handles of a finished
+  child, which had left hung processes and leaked threads behind in the
+  daemon.
+- An idle session stopped by the lifecycle policy keeps its conversation's
+  activity stamp, so it does not jump to the top of the history list or get
+  pushed out of the auto-delete window.
+
+### Upgrade notes
+
+- **Idle background sessions will stop after 72 hours.** A managed session
+  that nobody touches for three days is stopped automatically from this
+  release onwards. The history is kept, and a session the user started in a
+  terminal is not affected. `originrouter agent lifecycle set --stop-after
+  never` turns it off, and `--delete-after` opts into cleaning up stopped
+  conversations as well.
+- **The device default permission mode now applies.** A session started
+  without an explicit permission flag uses the mode set in `originrouter
+  agent defaults`, instead of the built-in default. Set it explicitly if
+  the previous behaviour matters to you.
+
 ## 0.7.1 - 2026-12-04
 
 ### Added
