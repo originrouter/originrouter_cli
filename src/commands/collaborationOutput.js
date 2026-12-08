@@ -63,12 +63,20 @@ function printPlan(run) {
   }
 }
 
+function formatStateLabel(state) {
+  return ({
+    awaiting_confirmation: "awaiting confirmation",
+    waiting_attention: "waiting for attention",
+    in_progress: "in progress",
+  })[state] || String(state || "unknown").replaceAll("_", " ");
+}
+
 export function printRun(run, { json = false } = {}) {
   if (json) {
     console.log(JSON.stringify(run, null, 2));
     return;
   }
-  console.log(`${run.run_id}  ${run.state}`);
+  console.log(`${run.run_id}  ${formatStateLabel(run.state)}`);
   console.log(`  ${run.objective || run.plan?.title || "Agent collaboration"}`);
   const tasks = (run.tasks || []).filter((task) => task.task_key !== "__planner__");
   if (tasks.length) {
@@ -100,7 +108,7 @@ export function printAttachSnapshot(snapshot, { participantId = "", taskId = "" 
     && (!taskId || entry.task_id === taskId)
   ));
   console.log(`\nAgent collaboration · ${run.plan?.title || run.objective || run.run_id}`);
-  console.log(`${run.state} · ${completed}/${tasks.length} tasks · ${compactNumber(snapshot.usage?.sampled_tokens)} tokens`);
+  console.log(`${formatStateLabel(run.state)} · ${completed}/${tasks.length} tasks · ${compactNumber(snapshot.usage?.sampled_tokens)} tokens`);
   if (attention.length) {
     console.log(`Needs attention: ${attention.length}`);
     for (const item of attention) {
@@ -117,7 +125,7 @@ export function printAttachSnapshot(snapshot, { participantId = "", taskId = "" 
         : task.state === "running" ? "●"
           : task.state === "failed" ? "×"
             : "○";
-      console.log(`  ${marker} ${task.title}  [${task.participant_id || "unassigned"}]  ${task.state}`);
+      console.log(`  ${marker} ${task.title}  [${task.participant_id || "unassigned"}]  ${formatStateLabel(task.state)}`);
     }
   }
 }
@@ -179,7 +187,7 @@ export function printFinalReport(report, { participantId = "", taskId = "" } = {
   }
   if (incompleteTasks.length) {
     console.log("\nNot completed");
-    for (const task of incompleteTasks) console.log(`  × ${task.title} (${task.state})`);
+    for (const task of incompleteTasks) console.log(`  × ${task.title} (${formatStateLabel(task.state)})`);
   }
   if (report.artifacts?.length) {
     console.log("\nArtifacts");

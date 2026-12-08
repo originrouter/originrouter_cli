@@ -2,6 +2,8 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 
 import { handleRemoteShareStatusPayload } from "./localApiRemoteShare.js";
 import { AGENT_DETAIL_PROFILES, agentDetailDefaultFromConfig } from "../runtime/agentDetailProfile.js";
+import { agentDefaultsSnapshotFromConfig } from "../runtime/agentDefaults.js";
+import { agentSessionLifecycleSnapshotFromConfig } from "../runtime/agentSessionLifecycle.js";
 import { cachedUpdateStatus } from "../update/checker.js";
 import { detectInstallContext } from "../update/installContext.js";
 import { getStateDir, readConfig, readProxyState } from "../persistence/state.js";
@@ -50,6 +52,8 @@ export async function handleLocalStatus(ctx) {
       profile: agentDetailDefaultFromConfig(readConfig()),
       availableProfiles: AGENT_DETAIL_PROFILES,
     },
+    agentDefaults: agentDefaultsSnapshotFromConfig(readConfig()),
+    sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(readConfig()),
     compatibility: ctx.sessionManager?.compatibilityStatus?.(),
     updates: cachedUpdateStatus({
       stateDir: ctx.stateDir || getStateDir(),

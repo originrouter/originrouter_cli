@@ -85,25 +85,66 @@ export function agyTranscriptRows(text) {
 export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '' } = {}) {
   const rows = agyTranscriptRows(text);
   const sortedRows = [...rows.values()].sort((a, b) => a.step_index - b.step_index);
-  // Pre-pair completed GENERIC result rows with their PLANNER_RESPONSE tool
-  // calls in FIFO order so history renders use the exact same deterministic
-  // `step-${step_index}` callId as live hooks and live scans.
-  const pairedCallIds = new Map();
+  // Pair each PLANNER_RESPONSE's tool calls locally against its own trailing
+  // GENERIC result rows (including RUNNING rows so in-progress steps never
+  // shift subsequent turns). Matching locally prevents an unexecuted/aborted
+  // tool call or RUNNING row from drifting FIFO pairing for the rest of the
+  // transcript, and keeps history callIds aligned with live `step-${stepIdx}`
+  // hooks even while a tool is still in flight at the active tail.
+  const pairedStartCallIds = new Map();
+  const pairedEndCallIds = new Map();
   if (includeToolStarts) {
-    const pendingSlots = [];
-    for (const row of sortedRows) {
+    const boundaryTypes = new Set(['PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT', 'ERROR_MESSAGE']);
+    for (let i = 0; i < sortedRows.length; i++) {
+      const row = sortedRows[i];
       if (row.status && !['DONE', 'ERROR'].includes(row.status)) continue;
-      if (row.type === 'PLANNER_RESPONSE') {
-        for (const [index] of (Array.isArray(row.tool_calls) ? row.tool_calls : []).entries()) {
-          pendingSlots.push(`${row.step_index}:${index}`);
+      if (row.type !== 'PLANNER_RESPONSE') continue;
+      const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+      if (!toolCalls.length) continue;
+      const localGenerics = [];
+      let hasFollowingBoundary = false;
+      for (let j = i + 1; j < sortedRows.length; j++) {
+        const next = sortedRows[j];
+        if (boundaryTypes.has(next.type)) {
+          hasFollowingBoundary = true;
+          break;
         }
-      } else if (row.type === 'GENERIC') {
-        const slot = pendingSlots.shift();
-        if (slot) pairedCallIds.set(slot, `step-${row.step_index}`);
+        if (next.type === 'GENERIC') localGenerics.push(next);
+      }
+      const claimedGenericSteps = new Set();
+      const matchedSlots = new Set();
+      // Pass 1: exact Antigravity trajectory step offset (`planner + 1 + idx`).
+      for (let idx = 0; idx < toolCalls.length; idx++) {
+        const expectedStep = row.step_index + 1 + idx;
+        const exact = localGenerics.find(g => g.step_index === expectedStep && !claimedGenericSteps.has(g.step_index));
+        if (!exact) continue;
+        const callId = `step-${exact.step_index}`;
+        claimedGenericSteps.add(exact.step_index);
+        matchedSlots.add(idx);
+        pairedStartCallIds.set(`${row.step_index}:${idx}`, callId);
+        pairedEndCallIds.set(exact.step_index, callId);
+      }
+      // Pass 2: local FIFO fallback within this planner's own GENERIC block.
+      const remainingGenerics = localGenerics.filter(g => !claimedGenericSteps.has(g.step_index));
+      for (let idx = 0; idx < toolCalls.length; idx++) {
+        if (matchedSlots.has(idx)) continue;
+        const generic = remainingGenerics.shift();
+        if (generic) {
+          const callId = `step-${generic.step_index}`;
+          claimedGenericSteps.add(generic.step_index);
+          matchedSlots.add(idx);
+          pairedStartCallIds.set(`${row.step_index}:${idx}`, callId);
+          pairedEndCallIds.set(generic.step_index, callId);
+        } else if (!hasFollowingBoundary && !rows.has(row.step_index + 1 + idx)) {
+          // Active-tail tool call not yet persisted as a GENERIC row: use the
+          // same deterministic `step-${stepIdx}` id live PreToolUse emits so
+          // history and live streams merge without duplicate running rows.
+          pairedStartCallIds.set(`${row.step_index}:${idx}`, `step-${row.step_index + 1 + idx}`);
+        }
       }
     }
   }
-  const items = [], tools = [];
+  const items = [];
   let sampledTokens = 0;
   let compactStep = null;
   for (const row of sortedRows) {
@@ -139,9 +180,8 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
       if (typeof row.thinking === 'string' && row.thinking) eventItem(':thinking', { type: 'agent.thinking', provider: 'agy', text: row.thinking.slice(0, 64000) });
       if (row.content) items.push({ ...base, role: 'assistant', text: String(row.content), model: row.model });
       for (const [index, tool] of (Array.isArray(row.tool_calls) ? row.tool_calls : []).entries()) {
-        const callId = (includeToolStarts && pairedCallIds.get(`${row.step_index}:${index}`))
+        const callId = (includeToolStarts && pairedStartCallIds.get(`${row.step_index}:${index}`))
           || tool.id || `${base.id}:tool-${index}`;
-        tools.push(callId);
         if (includeToolStarts) eventItem(`:tool-${index}`, { type: 'agent.tool_call.start', provider: 'agy', callId,
           tool: tool.name || 'Tool', input: displaySafeToolInput(tool.args) });
       }
@@ -153,15 +193,11 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
           tokenUsage: { inputTokens, outputTokens, cacheReadInputTokens: count(row.cache_read_tokens) }, amountMicros: null, costSource: 'unsupported' });
       }
     } else if (row.type === 'GENERIC') {
-      const fallbackId = tools.shift();
       if (row.status && !['DONE', 'ERROR'].includes(row.status)) continue;
-      // Live scans pair the end with the hook-emitted start, whose callId is
-      // `step-${stepIdx}` — and stepIdx is the trajectory step index of this
-      // very result row, verified against real hook payloads. History renders
-      // pair the end FIFO with this row's planner's generated start ids
-      // instead, since those starts carry `agy-step-*` ids, not `step-*`.
+      // Both live scans and history renders key completed GENERIC rows on
+      // `step-${row.step_index}` so history and live hooks merge cleanly.
       eventItem('', { type: 'agent.tool_call.end', provider: 'agy',
-        callId: includeToolStarts ? (fallbackId || base.id) : `step-${row.step_index}`,
+        callId: includeToolStarts ? (pairedEndCallIds.get(row.step_index) || `step-${row.step_index}`) : `step-${row.step_index}`,
         content: String(row.content || '').slice(0, 64000), isError: row.status === 'ERROR',
         ...(row.error ? { error: String(row.error) } : {}) });
     }

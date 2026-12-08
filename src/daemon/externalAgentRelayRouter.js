@@ -263,21 +263,53 @@ export class ExternalAgentRelayRouter {
    * either from the other. This is what keeps a session that stopped locally
    * from being resurrected by a later heartbeat.
    */
-  async forwardAttachment(notification, { attached, detachedAt = null } = {}) {
+  async forwardAttachment(
+    notification,
+    {
+      attached,
+      detachedAt = null,
+      status = null,
+      exitStatus = null,
+      currentStep = null,
+    } = {},
+  ) {
     const sessionId = String(notification?.sessionId || "").slice(0, 64);
     if (!sessionId) return false;
     if (this.isCollaborationSession?.(sessionId) === true) return false;
     const session = this.registry?.attachmentOf?.(sessionId)
       || notification?.payload?.session
-      || null;
+      || (attached === false ? { detachedAt: detachedAt || null } : null);
     if (!session) return false;
+    const isAttached = attached === true;
+    const activeStatuses = new Set([
+      "starting",
+      "running",
+      "waiting_approval",
+      "waiting_input",
+      "waiting_device",
+    ]);
+    const terminalStatuses = new Set(["completed", "stopped", "failed"]);
+    const normalizedStatus = String(status || session.status || "").trim().toLowerCase();
+    const normalizedExitStatus = String(exitStatus || "").trim().toLowerCase();
+    const normalizedStep = String(
+      currentStep || session.current_step || session.currentStep || "",
+    ).trim().slice(0, 255);
     const payload = withoutUndefined({
       sessionId,
-      attached: attached === true,
+      attached: isAttached,
       attachedAt: session.attached_at || session.attachedAt || null,
       detachedAt: detachedAt || session.detached_at || session.detachedAt || null,
       lastActivityAt:
         session.last_activity_at || session.lastActivityAt || null,
+      ...(isAttached && activeStatuses.has(normalizedStatus)
+        ? {
+            status: normalizedStatus,
+            ...(normalizedStep ? { currentStep: normalizedStep } : {}),
+          }
+        : {}),
+      ...(!isAttached && terminalStatuses.has(normalizedExitStatus)
+        ? { exitStatus: normalizedExitStatus }
+        : {}),
     });
     const targetDeviceId = String(
       this.targetDeviceForSession?.(sessionId) || "",
@@ -292,20 +324,34 @@ export class ExternalAgentRelayRouter {
   async forwardRegistryNotification(notification) {
     const notificationType = notification?.type;
     if (notificationType === "registered") {
-      return this.forwardAttachment(notification, { attached: true });
+      return this.forwardAttachment(notification, {
+        attached: true,
+        status: notification?.payload?.status || null,
+      });
     }
     if (notificationType === "unregistered") {
       const detachedAt = notification?.payload?.detachedAt
         || notification?.payload?.session?.detached_at
         || null;
-      return this.forwardAttachment(notification, { attached: false, detachedAt });
+      const exitStatus = notification?.payload?.status
+        || notification?.payload?.session?.status
+        || null;
+      return this.forwardAttachment(notification, {
+        attached: false,
+        detachedAt,
+        exitStatus,
+      });
     }
     if (notificationType === "updated") {
       // An `updated` notification carrying an explicit attach/detach flag is a
-      // lifecycle transition (e.g. stale expiry). Plain updates are turn
-      // telemetry and stay out of the presence channel unless they carry one.
+      // lifecycle transition (e.g. stale expiry or re-attach). Plain updates
+      // are turn telemetry and stay out of the presence channel unless they
+      // carry one.
       if (notification?.payload?.attached === true) {
-        return this.forwardAttachment(notification, { attached: true });
+        return this.forwardAttachment(notification, {
+          attached: true,
+          status: notification?.payload?.status || null,
+        });
       }
       if (notification?.payload?.attached === false) {
         const detachedAt = notification?.payload?.detachedAt || null;

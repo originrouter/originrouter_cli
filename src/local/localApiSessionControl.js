@@ -18,6 +18,8 @@ export async function handleSessionControl(ctx, res, sessionId, action, body) {
     payload = { type: "terminal.input", sessionId, data: body.data };
   } else if (action === "interrupt") {
     payload = { type: "terminal.interrupt", sessionId };
+  } else if (action === "stop") {
+    payload = { type: "session.stop", sessionId };
   } else if (action === "permission") {
     if (!body.callId || typeof body.callId !== "string") {
       return sendError(res, 400, "body.callId is required");

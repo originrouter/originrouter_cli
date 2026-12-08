@@ -7,8 +7,28 @@ import { readClaudeConversationHistory } from "../runtime/claudeConversationHist
 import { readCodexConversationHistory } from "../adapters/codex/jsonlScanner.js";
 import { readAgyConversationHistory } from '../adapters/agy/history.js';
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
+import {
+  canonicalTurnEventType,
+  isSessionActivityEvent,
+  normalizeTurnSeq,
+  normalizeTurnState,
+  turnStateForEvent,
+} from "./turnStateTracker.js";
 
 export { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
+export { canonicalTurnEventType, turnStateForEvent } from "./turnStateTracker.js";
+
+const MANAGED_HEADLESS_STARTED_BY = new Set([
+  "app-remote",
+  "app-resume",
+  "app-clear",
+  "scheduled-task",
+  "update-reopen",
+]);
+
+function isManagedHeadlessStartedBy(value) {
+  return MANAGED_HEADLESS_STARTED_BY.has(safeText(value, 64));
+}
 
 const MAX_EVENTS = 500;
 const MAX_COMMANDS = 200;
@@ -73,91 +93,16 @@ function safeText(value, maxLength) {
   return String(value || "").slice(0, maxLength);
 }
 
-export function canonicalTurnEventType(value) {
-  const type = safeText(value, 96).trim();
-  return ({
-    "agent.task.completed": "agent.task.complete",
-    task_complete: "agent.task.complete",
-    task_completed: "agent.task.complete",
-    task_result_ready: "agent.task.complete",
-    task_failed: "agent.task.failed",
-    turn_aborted: "agent.task.aborted",
-    task_aborted: "agent.task.aborted",
-    "agent.task.interrupted": "agent.task.aborted",
-    task_started: "agent.task.started",
-    "agent.task.start": "agent.task.started",
-  })[type] || type;
-}
-
-function turnStateForEvent(event, fallback = "unknown") {
-  const type = canonicalTurnEventType(event?.type);
-  if ([
-    "agent.interaction.requested",
-    "approval_requested",
-    "interaction_requested",
-  ].includes(type)) {
-    return safeText(event?.kind, 32) === "permission"
-      || safeText(event?.status, 32) === "waiting_approval"
-      ? "waiting_approval"
-      : "waiting_input";
+function applyAuthoritativeTurnState(session, payload) {
+  const incomingSeq = normalizeTurnSeq(payload?.turn_seq ?? payload?.turnSeq);
+  const incomingState = normalizeTurnState(payload?.turn_state ?? payload?.turnState);
+  if (incomingSeq <= 0 || !incomingState) return false;
+  const currentSeq = normalizeTurnSeq(session?.turnSeq);
+  if (incomingSeq > currentSeq) {
+    session.turnSeq = incomingSeq;
+    session.turnState = incomingState;
   }
-  if ([
-    "agent.task.started",
-    "agent.tool_call.start",
-    "tool_call",
-  ].includes(type)) return "running";
-  if ([
-    "agent.task.complete",
-    "agent.task.failed",
-    "agent.task.aborted",
-    "agent.ready",
-    "session_completed",
-    "session_failed",
-    "session_stopped",
-    "session_terminated",
-    // The process itself ended. The turn is over with it — there is nothing
-    // left to interrupt — and the App reads this projection to decide
-    // whether to show the stop button. Without these two the session kept
-    // saying `running` after its runtime was gone.
-    "session.exited",
-    "session.error",
-    "session_runtime_error",
-  ].includes(type)) return "idle";
-  if ([
-    "agent.interaction.applied",
-    "agent.interaction.expired",
-    "agent.interaction.canceled",
-    "agent.interaction.failed",
-    "agent.permission.resolved",
-    "agent.interaction.auto_resolved",
-    "approval_applied",
-    "approval_expired",
-    "approval_failed",
-    "interaction_applied",
-    "interaction_expired",
-    "interaction_canceled",
-    "interaction_failed",
-    "agent.interaction.result",
-    // `agent.thinking` may only LIFT an active turn, never open one. A thinking
-    // block is content inside an assistant message, not a turn boundary, and
-    // the SDK's result message can land before it, so a turn routinely looks
-    // like `agent.task.started → task_result_ready → agent.thinking →
-    // agent.text`. Reading that trailing thinking as a fresh turn start
-    // re-latched a finished turn to "running" and left the App showing a stop
-    // button for an idle Agent. Production agrees it never opens a turn: of 198
-    // `agent.thinking` rows, 0 lacked an earlier `agent.task.started` in the
-    // same session.
-    "agent.thinking",
-  ].includes(type)) {
-    if (type === "agent.interaction.result" &&
-        !["applied", "expired", "canceled", "failed", "not_found"].includes(event?.status)) {
-      return fallback;
-    }
-    // A delayed permission timeout/result must not restart a completed turn.
-    // Same rule for a trailing thinking block.
-    return fallback === "idle" ? "idle" : "running";
-  }
-  return fallback;
+  return true;
 }
 
 // Whether a run now holds a different conversation than it did.
@@ -217,6 +162,17 @@ function isInternalTelemetryActivity(event) {
     "settings_applied",
   ]).has(safeText(event?.activity, 64));
 }
+
+const USER_ACTIVITY_COMMAND_TYPES = new Set([
+  "agent.message",
+  "agent.command",
+  "terminal.input",
+  "agent.interaction.resolve",
+  "agent.mode.set",
+  "agent.model.set",
+  "agent.effort.set",
+  "agent.autonomy.set",
+]);
 
 function approvalPolicySummary(value) {
   if (!value || typeof value !== "object") return null;
@@ -348,6 +304,8 @@ export class ExternalAgentRegistry {
         deviceName: safeText(row.device_name, 191),
         cwd: safeText(row.workspace_path, 1024),
         pid: Number(row.pid) || null,
+        startedBy: safeText(row.started_by, 64),
+        managed: isManagedHeadlessStartedBy(row.started_by),
         status: live ? "running" : status || "stopped",
         conversationId: safeText(row.conversation_id, 96) || sessionId,
         conversationLabel: safeText(row.conversation_id, 96) || sessionId,
@@ -358,6 +316,8 @@ export class ExternalAgentRegistry {
         // running" from "it is running": it starts now, and the first
         // wrapper call re-attaches the row before `expireStale` retires it.
         lastSeenAtMs: live ? this.now() : exitedAtMs || startedAtMs || this.now(),
+        lastActivityAtMs: Date.parse(row.last_activity_at) || exitedAtMs || startedAtMs || this.now(),
+        idleStopRequestedAtMs: null,
         attached: false,
         attachedAtMs: startedAtMs || null,
         detachedAtMs: live ? null : exitedAtMs || startedAtMs || this.now(),
@@ -396,6 +356,7 @@ export class ExternalAgentRegistry {
         detailSource: "builtin_default",
         currentStep: "Stopped",
         turnState: "idle",
+        turnSeq: 0,
       });
     }
     this.evictDetachedOverflow();
@@ -457,13 +418,78 @@ export class ExternalAgentRegistry {
   attachmentOf(sessionId) {
     const session = this.sessions.get(String(sessionId || ""));
     if (!session) return null;
+    const status = this.publicStatus(session);
+    const currentStep = status === "waiting_approval"
+      ? "Waiting for approval"
+      : status === "waiting_input"
+        ? "Waiting for input"
+        : status === "running"
+          ? session.currentStep
+          : status === "starting"
+            ? "Starting"
+            : "Stopped";
     return {
       sessionId: session.sessionId,
       attached: session.attached !== false,
+      status,
+      current_step: currentStep,
       attachedAtMs: Number(session.attachedAtMs) || null,
       detachedAtMs: Number(session.detachedAtMs) || null,
       lastSeenAtMs: Number(session.lastSeenAtMs) || null,
+      attached_at: session.attachedAtMs
+        ? new Date(session.attachedAtMs).toISOString()
+        : null,
+      detached_at: session.detachedAtMs
+        ? new Date(session.detachedAtMs).toISOString()
+        : null,
+      last_activity_at: session.lastSeenAtMs
+        ? new Date(session.lastSeenAtMs).toISOString()
+        : null,
     };
+  }
+
+  /**
+   * Return an active, attached session currently owning the given conversation
+   * or provider native session, or null when none is live. Expires stale rows
+   * first so a dead process never falsely blocks a resume.
+   */
+  findActiveSessionByConversation({
+    conversationId = "",
+    agentType = "",
+    nativeSessionId = "",
+    excludeSessionId = "",
+  } = {}) {
+    this.expireStale();
+    const targetConversation = safeText(conversationId, 96);
+    const targetAgent = safeText(agentType, 32).toLowerCase();
+    const targetNative = safeText(nativeSessionId, 191);
+    const excluded = safeText(excludeSessionId, 64);
+    if (!targetConversation && !targetNative) return null;
+    for (const session of this.sessions.values()) {
+      if (excluded && session.sessionId === excluded) continue;
+      if (session.attached === false) continue;
+      const status = this.publicStatus(session);
+      if (!LIVE_STATUSES.has(status)) continue;
+      const matchesConversation = Boolean(
+        targetConversation && session.conversationId === targetConversation,
+      );
+      const matchesNative = Boolean(
+        targetNative
+        && session.nativeSessionId === targetNative
+        && (!targetAgent || session.agent === targetAgent),
+      );
+      if (!matchesConversation && !matchesNative) continue;
+      return {
+        sessionId: session.sessionId,
+        conversationId: session.conversationId,
+        agent: session.agent,
+        nativeSessionId: session.nativeSessionId,
+        status,
+        pid: session.pid || null,
+        managed: Boolean(session.managed),
+      };
+    }
+    return null;
   }
 
   registerLaunching(payload) {
@@ -513,6 +539,8 @@ export class ExternalAgentRegistry {
       deviceName: safeText(payload?.deviceName, 191),
       cwd: safeText(payload?.cwd, 1024),
       pid: Number(payload?.pid) || null,
+      startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || "app-remote",
+      managed: true,
       status: "starting",
       launching: true,
       conversationId,
@@ -521,6 +549,8 @@ export class ExternalAgentRegistry {
       transcriptPath: "",
       startedAt: nowIso(),
       lastSeenAtMs: nowMs,
+      lastActivityAtMs: nowMs,
+      idleStopRequestedAtMs: null,
       attached: true,
       attachedAtMs: nowMs,
       detachedAtMs: null,
@@ -563,6 +593,7 @@ export class ExternalAgentRegistry {
       detailSource: "builtin_default",
       currentStep: "Starting",
       turnState: "starting",
+      turnSeq: 0,
     };
     this.sessions.set(sessionId, session);
     const projected = this.project(session);
@@ -586,6 +617,35 @@ export class ExternalAgentRegistry {
         nativeSessionId: payload?.nativeSessionId,
       })
       : false;
+    const incomingTurnSeq = normalizeTurnSeq(payload?.turn_seq ?? payload?.turnSeq);
+    const incomingTurnState = normalizeTurnState(payload?.turn_state ?? payload?.turnState);
+    const existingTurnSeq = normalizeTurnSeq(existing?.turnSeq);
+    let initialTurnState = "idle";
+    let initialTurnSeq = existingTurnSeq;
+    if (conversationChanged) {
+      initialTurnState = "idle";
+      const maxSeq = Math.max(existingTurnSeq, incomingTurnSeq);
+      initialTurnSeq = maxSeq > 0
+        ? (incomingTurnSeq > existingTurnSeq && incomingTurnState === "idle"
+          ? incomingTurnSeq
+          : maxSeq + 1)
+        : 0;
+    } else if (incomingTurnSeq > 0 && incomingTurnState) {
+      if (incomingTurnSeq >= existingTurnSeq) {
+        initialTurnState = incomingTurnState;
+        initialTurnSeq = incomingTurnSeq;
+      } else {
+        initialTurnState = existing?.turnState || "idle";
+        initialTurnSeq = existingTurnSeq;
+      }
+    } else if (
+      !existing?.launching &&
+      ["running", "waiting_approval", "waiting_input"].includes(
+        safeText(payload?.turnState || payload?.turn_state, 32),
+      )
+    ) {
+      initialTurnState = "running";
+    }
     const session = {
       sessionId,
       sessionKind: existing?.sessionKind === "collaboration"
@@ -605,6 +665,10 @@ export class ExternalAgentRegistry {
       deviceName: safeText(payload?.deviceName, 191),
       cwd: safeText(payload?.cwd, 1024),
       pid: Number(payload?.pid) || null,
+      startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || existing?.startedBy || "",
+      managed: payload?.managed === true
+        || existing?.managed === true
+        || isManagedHeadlessStartedBy(payload?.startedBy || payload?.started_by),
       status: "running",
       conversationId:
         incomingConversationId ||
@@ -629,6 +693,14 @@ export class ExternalAgentRegistry {
       startedAt:
         safeText(payload?.startedAt, 64) || existing?.startedAt || nowIso(),
       lastSeenAtMs: this.now(),
+      lastActivityAtMs:
+        (!existing || conversationChanged || existing.launching || !LIVE_STATUSES.has(existing.status))
+          ? this.now()
+          : (Number(existing.lastActivityAtMs) || this.now()),
+      idleStopRequestedAtMs:
+        (!existing || conversationChanged || existing.launching || !LIVE_STATUSES.has(existing.status))
+          ? null
+          : (existing.idleStopRequestedAtMs || null),
       // Re-registration is a fresh attach. The previous detach (if any) is
       // cleared so the cloud projection flips back to attached on one fact
       // instead of inferring it from a later event.
@@ -762,12 +834,14 @@ export class ExternalAgentRegistry {
         ? "Running locally"
         : existing?.currentStep || "Running locally",
       launching: false,
-      // Registration means a freshly attached Agent process, so no turn can be
-      // in flight yet. Inheriting `running` here left a reconnected session
-      // showing a stop button until the next terminal event arrived — which
-      // never comes when the turn ended while the App was away. A genuinely
-      // running turn re-arms the latch on its next event.
-      turnState: "idle",
+      // Registration of a fresh process starts idle so a dead run never
+      // resurrects a stale stop button. A live wrapper reconnecting after a
+      // transient bridge drop or daemon restart reports its own latched turn
+      // state and monotonic `turnSeq` so an in-flight turn (e.g. a long command
+      // or native prompt) does not falsely flip to idle, and stale registrations
+      // can never regress a newer turn sequence.
+      turnState: initialTurnState,
+      turnSeq: initialTurnSeq,
     };
     this.sessions.set(sessionId, session);
     try {
@@ -839,7 +913,16 @@ export class ExternalAgentRegistry {
       session.pendingInteractionRequests = new Map();
       session.pendingInteractionKinds = new Map();
       session.currentStep = "Running locally";
+      const incomingSeq = normalizeTurnSeq(payload.turn_seq ?? payload.turnSeq);
+      const incomingState = normalizeTurnState(payload.turn_state ?? payload.turnState);
+      const currentSeq = normalizeTurnSeq(session.turnSeq);
+      const maxSeq = Math.max(currentSeq, incomingSeq);
       session.turnState = "idle";
+      session.turnSeq = maxSeq > 0
+        ? (incomingSeq > currentSeq && incomingState === "idle"
+          ? incomingSeq
+          : maxSeq + 1)
+        : 0;
     } else if (nextConversationId && nextConversationId !== session.conversationLabel) {
       session.conversationLabel = nextConversationId;
     }
@@ -867,8 +950,14 @@ export class ExternalAgentRegistry {
         session.title = incoming;
       }
     }
-    if (payload.turnState || payload.turn_state) {
-      session.turnState = safeText(payload.turnState || payload.turn_state, 32);
+    if (!applyAuthoritativeTurnState(session, payload) && (payload.turnState || payload.turn_state)) {
+      const nextTurn = safeText(payload.turnState || payload.turn_state, 32);
+      if (nextTurn !== session.turnState) {
+        session.turnState = nextTurn;
+        if (normalizeTurnSeq(session.turnSeq) > 0) {
+          session.turnSeq = normalizeTurnSeq(session.turnSeq) + 1;
+        }
+      }
     }
     session.lastSeenAtMs = this.now();
     try {
@@ -912,24 +1001,37 @@ export class ExternalAgentRegistry {
     session.title = conversationTitle;
   }
 
-  heartbeat(sessionId) {
+  heartbeat(sessionId, payload = null) {
     const session = this.require(sessionId);
     this.noteWrapperContact(sessionId);
+    if (payload && typeof payload === "object") {
+      applyAuthoritativeTurnState(session, payload);
+    }
     session.lastSeenAtMs = this.now();
     return this.project(session);
   }
 
-  unregister(sessionId, { status = "stopped" } = {}) {
+  unregister(sessionId, { status = "stopped", preserveActivityAt = false } = {}) {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+    const keepActivityAt = preserveActivityAt === true || Boolean(session.idleStopRequestedAtMs);
     session.status = safeText(status, 32) || "stopped";
     session.lastSeenAtMs = this.now();
+    session.idleStopRequestedAtMs = null;
     session.attached = false;
     session.detachedAtMs = this.now();
+    const currentSeq = normalizeTurnSeq(session.turnSeq);
+    if (session.turnState !== "idle" || currentSeq > 0) {
+      session.turnState = "idle";
+      if (currentSeq > 0) {
+        session.turnSeq = currentSeq + 1;
+      }
+    }
     try {
       this.catalog?.finishSession(sessionId, {
         status: session.status,
         exitedAt: new Date(this.now()).toISOString(),
+        preserveActivityAt: keepActivityAt,
       });
     } catch {}
     // The process is gone but the run is not: the row stays so its durable
@@ -983,6 +1085,10 @@ export class ExternalAgentRegistry {
     if (event?.type === 'agent.model.status') session.modelChangeStrategy = safeText(event.changeStrategy, 64);
     this.eventCursor += 1;
     session.lastSeenAtMs = this.now();
+    if (isSessionActivityEvent(event)) {
+      session.lastActivityAtMs = this.now();
+      session.idleStopRequestedAtMs = null;
+    }
     const storedEvent = {
       ...event,
       eventId: safeText(event?.eventId, 96) || `local_event_${randomUUID()}`,
@@ -1133,7 +1239,19 @@ export class ExternalAgentRegistry {
     if (event?.type === "agent.side.closed") {
       session.sideOpen = false;
     }
-    session.turnState = turnStateForEvent(event, session.turnState || "idle");
+    if (!applyAuthoritativeTurnState(session, event)) {
+      const previousTurn = session.turnState || "idle";
+      const nextTurn = turnStateForEvent(event, previousTurn);
+      session.turnState = nextTurn;
+      if (nextTurn !== previousTurn && normalizeTurnSeq(session.turnSeq) > 0) {
+        session.turnSeq = normalizeTurnSeq(session.turnSeq) + 1;
+      }
+    }
+    const resolvedSeq = normalizeTurnSeq(session.turnSeq);
+    if (resolvedSeq > 0) {
+      storedEvent.turn_state = resolveTurnState(session, this.publicStatus(session));
+      storedEvent.turn_seq = resolvedSeq;
+    }
     session.currentStep = session.turnState === "idle" &&
       (String(event?.type || "").startsWith("agent.interaction.") ||
         event?.type === "agent.permission.resolved")
@@ -1207,10 +1325,39 @@ export class ExternalAgentRegistry {
     if (session.commands.length > MAX_COMMANDS) {
       session.commands.splice(0, session.commands.length - MAX_COMMANDS);
     }
+    if (USER_ACTIVITY_COMMAND_TYPES.has(item.type)) {
+      session.lastActivityAtMs = this.now();
+      session.idleStopRequestedAtMs = null;
+    } else if (item.type === "session.stop" && item.reason === "idle_timeout") {
+      session.idleStopRequestedAtMs = this.now();
+    }
     // Watchers that act on a session need to know when someone told it to
     // stop: the runtime supervisor must never "recover" from an interrupt.
     this.notify("command", sessionId, item);
     return item;
+  }
+
+  lifecycleCandidates() {
+    const items = [];
+    for (const session of this.sessions.values()) {
+      const status = this.publicStatus(session);
+      if (!LIVE_STATUSES.has(status)) continue;
+      items.push({
+        sessionId: session.sessionId,
+        conversationId: session.conversationId || session.sessionId,
+        agent: session.agent,
+        sessionKind: session.sessionKind,
+        managed: session.managed === true,
+        pid: Number(session.pid) || null,
+        status,
+        turnState: resolveTurnState(session, status),
+        attached: session.attached !== false,
+        pendingInteractions: session.pendingInteractions.size,
+        lastActivityAtMs: Number(session.lastActivityAtMs) || Date.parse(session.startedAt) || this.now(),
+        idleStopRequestedAtMs: session.idleStopRequestedAtMs || null,
+      });
+    }
+    return items;
   }
 
   // The few facts a watcher needs about one session, without projecting the
@@ -1229,6 +1376,7 @@ export class ExternalAgentRegistry {
       cwd: session.cwd,
       status,
       turnState: resolveTurnState(session, status),
+      turnSeq: normalizeTurnSeq(session.turnSeq),
       attached: session.attached !== false,
       pendingInteractions: session.pendingInteractions.size,
     };
@@ -1317,6 +1465,7 @@ export class ExternalAgentRegistry {
       // here made the snapshot contradict the session projection, and the App
       // alternated between them on every refresh.
       turn_state: projected.turn_state,
+      turn_seq: projected.turn_seq,
       event_cursor: this.eventCursor,
       stream_id: this.eventStreamId,
       mode: session.mode,
@@ -1363,13 +1512,23 @@ export class ExternalAgentRegistry {
     const cutoff = this.now() - STALE_AFTER_MS;
     for (const session of this.sessions.values()) {
       if ((session.status === "running" || session.status === "starting") && session.lastSeenAtMs < cutoff) {
+        const keepActivityAt = Boolean(session.idleStopRequestedAtMs);
         session.status = "stopped";
+        session.idleStopRequestedAtMs = null;
         session.attached = false;
         session.detachedAtMs = this.now();
+        const currentSeq = normalizeTurnSeq(session.turnSeq);
+        if (session.turnState !== "idle" || currentSeq > 0) {
+          session.turnState = "idle";
+          if (currentSeq > 0) {
+            session.turnSeq = currentSeq + 1;
+          }
+        }
         try {
           this.catalog?.finishSession(session.sessionId, {
             status: "stopped",
             exitedAt: new Date(this.now()).toISOString(),
+            preserveActivityAt: keepActivityAt,
           });
         } catch {}
         // The detach is a fact the cloud must learn even though the local
@@ -1411,8 +1570,14 @@ export class ExternalAgentRegistry {
       summary: conversation?.summary || "",
       status,
       turn_state: turnState,
+      turn_seq: normalizeTurnSeq(session.turnSeq),
       device_id: session.deviceId,
       device_name: session.deviceName,
+      pid: session.pid || null,
+      runtime: session.runtime || "",
+      started_by: session.startedBy || "",
+      managed_headless: Boolean(session.managed),
+      workspace_id: conversation?.workspace_id || "",
       workspace_path: session.cwd,
       workspace_display_path: conversation?.workspace_display_path || workspaceDisplayPath(session.cwd),
       current_step: status === "waiting_approval"

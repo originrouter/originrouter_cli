@@ -315,7 +315,7 @@ export function attentionRequestContext(attention, runtime) {
         value: `${after.runtime} · ${after.device_id} · ${after.workspace_id || "default workspace"} · ${after.permission_profile || "guarded"}`,
       });
     }
-    if (attention.payload?.reason) lines.push({ label: "Reason", value: attention.payload.reason });
+    if (attention.payload?.reason) lines.push({ label: "Reason", value: attentionReasonLabel(attention.payload.reason) });
     return lines;
   }
   lines.push({ label: "Requested by", value: task ? `${participant} · ${task}` : participant });

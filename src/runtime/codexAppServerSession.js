@@ -24,6 +24,12 @@ import {
 } from "../adapters/codex/jsonlScanner.js";
 import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
 import {
+  acquireThreadLock,
+  releaseThreadLock,
+  releaseThreadLockOnExit,
+  threadLocksDir,
+} from "../local/threadLock.js";
+import {
   createRuntimeEventReporter,
   captureRelayAccountContext,
   reportAgentConversationMetadata,
@@ -73,6 +79,7 @@ import {
 } from "../proxy/snapshot.js";
 import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
+import { TurnStateTracker, isSessionActivityEvent } from "../local/turnStateTracker.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
 import { codexAgentGatewayConfigArgs } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
@@ -93,6 +100,7 @@ import {
 } from "./agentDetailProfile.js";
 import { AiApprovalReviewer } from "./aiApprovalReviewer.js";
 import { inheritedPermissionConfiguration, resolveAgentAutonomyConfiguration } from "./agentAutonomyConfiguration.js";
+import { resolveDefaultAgentAutonomy } from "./agentDefaults.js";
 import {
   aiReviewPolicyFromEnvironment,
 } from "./aiReviewPolicy.js";
@@ -318,10 +326,12 @@ export async function runCodexAppServerSession(rawArgs) {
     ),
   });
   const recentEvents = [];
+  const turnTracker = new TurnStateTracker();
   const runtimeReporter = createRuntimeEventReporter({
     enabled: !collaborationWorker,
     sessionId,
     agentType: "codex",
+    getTurnState: () => turnTracker.snapshot(),
     // The app-server's thread id, once `thread/start` returns it (line ~985).
     nativeSessionId: () => threadId || "",
     // Read lazily: Codex names the thread partway through the run, and every
@@ -352,6 +362,27 @@ export async function runCodexAppServerSession(rawArgs) {
     }),
   });
   let threadId = null;
+  let threadLock = null;
+  let lockedNativeSessionId = "";
+  const releaseManagedThreadLock = () => {
+    if (!threadLock) return;
+    releaseThreadLock(threadLock);
+    threadLock = null;
+    lockedNativeSessionId = "";
+  };
+  const claimManagedThreadLock = (nativeId) => {
+    const id = String(nativeId || "").trim();
+    if (!id || lockedNativeSessionId === id) return;
+    if (threadLock) releaseManagedThreadLock();
+    try {
+      const lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
+      if (lock.ok) {
+        threadLock = lock;
+        lockedNativeSessionId = id;
+        releaseThreadLockOnExit(lock);
+      }
+    } catch {}
+  };
   let transcriptPath = null;
   let currentTurnId = null;
   const nativeTurnState = new CodexTurnState();
@@ -470,21 +501,43 @@ export async function runCodexAppServerSession(rawArgs) {
     );
   }
   const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir });
-  let autonomyAllowedScopes = normalizeAutonomyScopes(
-    options.autonomyAllowedScopes,
+  const hasExplicitAutonomy = Boolean(
+    options.autonomyProfile
+    || (options.autonomyAllowedScopes || []).length
+    || options.approvalPolicyReference,
   );
-  let autonomyProfile = normalizeAutonomyProfile(
-    options.autonomyProfile ||
-      (autonomyAllowedScopes.length ? "custom" : "manual"),
-  );
+  const deviceDefaultPermission = !inheritedPermission && !hasExplicitAutonomy
+    ? resolveDefaultAgentAutonomy(config, {
+        stateDir,
+        deviceId: options.device || config?.deviceId || "",
+        cwd,
+        workspaceId: options.workspaceId || "",
+      })
+    : null;
+  if (deviceDefaultPermission?.warning) {
+    process.stderr.write(`[originrouter] ${deviceDefaultPermission.warning}\n`);
+  }
+  let autonomyAllowedScopes = deviceDefaultPermission
+    ? deviceDefaultPermission.allowedScopes
+    : normalizeAutonomyScopes(options.autonomyAllowedScopes);
+  let autonomyProfile = deviceDefaultPermission
+    ? deviceDefaultPermission.profile
+    : normalizeAutonomyProfile(
+        options.autonomyProfile ||
+          (autonomyAllowedScopes.length ? "custom" : "manual"),
+      );
   let approvalPolicy = inheritedPermission
     ? inheritedPermission.approvalPolicy
-    : autonomyProfile === "custom" && options.approvalPolicyReference
-      ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
-      : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.approvalPolicy
+      : autonomyProfile === "custom" && options.approvalPolicyReference
+        ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
+        : null;
   let aiReviewPolicy = inheritedPermission
     ? inheritedPermission.aiReviewPolicy
-    : autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.aiReviewPolicy
+      : autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
   if (inheritedPermission) {
     autonomyProfile = inheritedPermission.profile;
     autonomyAllowedScopes = inheritedPermission.allowedScopes;
@@ -498,7 +551,8 @@ export async function runCodexAppServerSession(rawArgs) {
   };
   let stopHeartbeat = () => {};
   const signalHandlers = new Map();
-  const syncCatalog = (status) => collaborationWorker
+  let activityLastAt = new Date().toISOString();
+  const syncCatalog = (status, { preserveActivityAt = false } = {}) => collaborationWorker
     ? Promise.resolve({ ok: true, skipped: true })
     : reportAgentConversationMetadata(
       {
@@ -518,7 +572,8 @@ export async function runCodexAppServerSession(rawArgs) {
         provider: providerResult.provider?.name,
         model,
         permissionProfile: autonomyProfile,
-      permissionRevision: permissionState.revision,
+        permissionRevision: permissionState.revision,
+        ...(preserveActivityAt ? { lastActivityAt: activityLastAt } : {}),
         ...activitySnapshot,
       },
       relayAccount,
@@ -563,7 +618,7 @@ export async function runCodexAppServerSession(rawArgs) {
   };
   const sendAgentEvent = async (event) => {
     await refreshTranscriptPath();
-    const transientEvent = {
+    const transientEvent = turnTracker.stampEvent({
       ...event,
       // "codex" identifies the runtime, not the routed model provider.
       // Preserve the actual route so collaboration telemetry can join cost,
@@ -575,7 +630,10 @@ export async function runCodexAppServerSession(rawArgs) {
       model: event.model || model || "",
       eventId: event.eventId || `ate_${randomUUID()}`,
       createdAt: event.createdAt || Math.floor(Date.now() / 1000),
-    };
+    });
+    if (isSessionActivityEvent(transientEvent)) {
+      activityLastAt = new Date().toISOString();
+    }
     updateAgentActivitySnapshot(activitySnapshot, transientEvent);
     recentEvents.push(transientEvent);
     if (recentEvents.length > 100)
@@ -629,24 +687,28 @@ export async function runCodexAppServerSession(rawArgs) {
   };
   const interactions = new PendingInteractionRegistry({
     onRequested: async (request) => {
+      const stampedRequest = turnTracker.stampEvent(request);
       await Promise.all([
-        send("agent.interaction.requested", request),
-        report("agent.event", { event: request }),
-        localAgentBridge?.sendEvent(request),
+        send("agent.interaction.requested", stampedRequest),
+        report("agent.event", { event: stampedRequest }),
+        localAgentBridge?.sendEvent(stampedRequest),
       ]);
     },
     onResult: async (result) => {
+      const stampedResult = turnTracker.stampEvent({
+        type: "agent.interaction.result",
+        ...result,
+      });
       await Promise.all([
-        send("agent.interaction.result", result),
-        localAgentBridge?.sendEvent({
-          type: "agent.interaction.result",
-          ...result,
-        }),
+        send("agent.interaction.result", stampedResult),
+        localAgentBridge?.sendEvent(stampedResult),
         report("agent.event", {
           event: {
             type: `agent.interaction.${result.status}`,
             interactionId: result.interactionId,
             reason: result.reason,
+            turn_state: stampedResult.turn_state,
+            turn_seq: stampedResult.turn_seq,
           },
         }),
       ]);
@@ -1491,9 +1553,10 @@ export async function runCodexAppServerSession(rawArgs) {
     return true;
   };
 
-  const stopSession = async (signal = null, code = 0, { exitProcess = false } = {}) => {
+  const stopSession = async (signal = null, code = 0, { exitProcess = false, reason = null } = {}) => {
     if (stopped) return;
     stopped = true;
+    const isIdleTimeout = reason === "idle_timeout";
     outputSampler.reset();
     deviceToolApproval.close();
     stopHeartbeat();
@@ -1506,11 +1569,17 @@ export async function runCodexAppServerSession(rawArgs) {
       sessionId,
       code: code ?? null,
       signal: signal ?? null,
+      ...(isIdleTimeout ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
     });
-    await localAgentBridge?.close(
-      signal ? "stopped" : code === 0 ? "completed" : "failed",
-    );
+    const terminalStatus = (isIdleTimeout || signal)
+      ? "stopped"
+      : code === 0
+        ? "completed"
+        : "failed";
+    await localAgentBridge?.close(terminalStatus);
     localAgentBridge = null;
+    releaseManagedThreadLock();
+    turnTracker.terminate();
     // The side thread is ephemeral: its turns are interrupted and the thread
     // is unsubscribed here, so nothing of it is left running after the session.
     if (sideThreadId) {
@@ -1537,8 +1606,14 @@ export async function runCodexAppServerSession(rawArgs) {
       });
     } catch {}
     await send("session.exited", { code, signal });
-    await report("session.exited", { code, signal });
-    await syncCatalog(signal ? "stopped" : code === 0 ? "completed" : "failed");
+    await report("session.exited", {
+      code,
+      signal,
+      ...(isIdleTimeout ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
+    });
+    await syncCatalog(terminalStatus, {
+      preserveActivityAt: isIdleTimeout,
+    });
     await runtimeReporter.flush();
     await telemetry.uploader.flush().catch(() => {});
     telemetry.queue.close();
@@ -1699,7 +1774,7 @@ export async function runCodexAppServerSession(rawArgs) {
       return true;
     }
     if (payload.type === "session.stop") {
-      await stopSession("SIGTERM", 0, { exitProcess: true });
+      await stopSession("SIGTERM", 0, { exitProcess: true, reason: payload.reason || null });
       return true;
     }
     return false;
@@ -1728,12 +1803,14 @@ export async function runCodexAppServerSession(rawArgs) {
     // resumed thread inherits whatever settings it was last written with, so
     // both paths send the full set rather than only the freshly started one.
     const threadOptions = withCodexThreadPermission({ cwd, model });
+    if (options.resume) claimManagedThreadLock(options.resume);
     const thread = options.resume
       ? await client.resumeThread(options.resume, threadOptions)
       : await client.startThread({ ...threadOptions, ephemeral: false });
     threadId = thread?.thread?.id;
     if (!threadId)
       throw new Error("Codex app-server did not return a thread id.");
+    claimManagedThreadLock(threadId);
     // A resumed thread already carries its name, and a fresh one may too.
     // The App-server answers `thread/start` and `thread/resume` with the
     // thread's own metadata, name included — so the title a conversation
@@ -1764,6 +1841,7 @@ export async function runCodexAppServerSession(rawArgs) {
     localAgentBridge = new LocalAgentBridgeClient({
       stateDir,
       sessionId,
+      turnTracker,
       onConnectionChange: (connected) => {
         relayViaDaemon = connected;
       },
@@ -1845,7 +1923,10 @@ export async function runCodexAppServerSession(rawArgs) {
       model,
       permissionProfile: "workspace-write:on-request",
       startedBy: collaborationWorker ? "collaboration-runtime"
-        : options.resume ? "app-resume" : "local-app-server",
+        : process.env.ORIGINROUTER_MANAGED_AGENT === "1"
+          ? (options.resume ? "app-resume" : "app-remote")
+          : "local-app-server",
+      managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
       mode: currentMode,
       modeControl: "supported",
       availableModes: CODEX_MODES,
@@ -1859,7 +1940,11 @@ export async function runCodexAppServerSession(rawArgs) {
     });
     stopHeartbeat = collaborationWorker
       ? () => {}
-      : startAgentSessionHeartbeat({ sessionId, ...relayAccount });
+      : startAgentSessionHeartbeat({
+          sessionId,
+          ...relayAccount,
+          getTurnState: () => turnTracker.snapshot(),
+        });
     await syncCatalog("running");
     appendSessionStart({
       sessionId,
@@ -1928,12 +2013,25 @@ export async function runCodexAppServerSession(rawArgs) {
     }
   } catch (error) {
     if (!stopped) {
-      await send("session.error", { message: error.message });
-      await report("session.error", { message: error.message });
+      const stampedError = turnTracker.stampEvent({
+        type: "session.error",
+        message: error.message,
+      });
+      await send("session.error", {
+        message: error.message,
+        turn_state: stampedError.turn_state,
+        turn_seq: stampedError.turn_seq,
+      });
+      await report("session.error", {
+        message: error.message,
+        turn_state: stampedError.turn_state,
+        turn_seq: stampedError.turn_seq,
+      });
       await stopSession(null, 1);
     }
     throw error;
   } finally {
+    releaseManagedThreadLock();
     await originrouterCodingProxy?.stop().catch(() => {});
     for (const [signal, handler] of signalHandlers)
       process.off(signal, handler);

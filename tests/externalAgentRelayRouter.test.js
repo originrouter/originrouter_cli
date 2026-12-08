@@ -838,3 +838,62 @@ test("every *.delivery reply the daemon emits is on the protected route", async 
     );
   }
 });
+
+test("presence forwarding preserves clean exitStatus on unregister, omits it on stale expire, and sends live status on attach", async () => {
+  const sent = [];
+  const registry = new ExternalAgentRegistry();
+  const router = new ExternalAgentRelayRouter({
+    registry,
+    relayClient: {
+      send: async (type, payload) => sent.push({ type, payload }),
+    },
+  });
+  registry.register({
+    sessionId: "presence-1",
+    conversationId: "conv-p1",
+    agent: "claude",
+    title: "Test",
+    deviceId: "dev-1",
+    deviceName: "Mac",
+    cwd: "/tmp",
+  });
+  await router.forwardRegistryNotification({
+    type: "registered",
+    sessionId: "presence-1",
+    payload: { status: "running" },
+  });
+  assert.equal(sent.at(-1).type, "agent.session.presence");
+  assert.equal(sent.at(-1).payload.attached, true);
+  assert.equal(sent.at(-1).payload.status, "running");
+  assert.ok(sent.at(-1).payload.attachedAt);
+
+  // Stale expire (`updated` with attached: false) must NOT carry exitStatus
+  // so the server marks it `Session disconnected`.
+  await router.forwardRegistryNotification({
+    type: "updated",
+    sessionId: "presence-1",
+    payload: { status: "stopped", attached: false, detachedAt: "2026-12-08T00:00:00.000Z" },
+  });
+  assert.equal(sent.at(-1).payload.attached, false);
+  assert.equal(sent.at(-1).payload.exitStatus, undefined);
+
+  // Clean unregister (`unregistered`) carries exitStatus so a fast WS detach
+  // records the clean terminal status instead of `Session disconnected`.
+  registry.unregister("presence-1", { status: "completed" });
+  await router.forwardRegistryNotification({
+    type: "unregistered",
+    sessionId: "presence-1",
+    payload: { status: "completed", attached: false, detachedAt: "2026-12-08T00:01:00.000Z" },
+  });
+  assert.equal(sent.at(-1).payload.attached, false);
+  assert.equal(sent.at(-1).payload.exitStatus, "completed");
+
+  // Catalog-only detach (session not in registry) still emits detach frame.
+  const sentCatalog = await router.forwardAttachment(
+    { sessionId: "evicted-sess-1" },
+    { attached: false, detachedAt: "2026-12-08T00:02:00.000Z" },
+  );
+  assert.equal(sentCatalog, true);
+  assert.equal(sent.at(-1).payload.sessionId, "evicted-sess-1");
+  assert.equal(sent.at(-1).payload.attached, false);
+});

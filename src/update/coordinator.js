@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readApiToken } from "../persistence/authToken.js";
@@ -33,6 +34,10 @@ import {
 
 const ACTIVE_RUN_STATES = new Set(["designing", "planning", "executing", "running"]);
 const TERMINAL_SESSION_STATES = new Set(["completed", "failed", "cancelled", "stopped", "exited"]);
+const REOPENABLE_AGENTS = new Set(["claude", "codex", "agy"]);
+const VALID_PERMISSION_PROFILES = new Set(["manual", "guarded", "ai_review", "custom", "unrestricted"]);
+const INTERACTIVE_STARTED_BY = new Set(["local-wrapper", "local-sdk", "local-app-server"]);
+const MANAGED_STARTED_BY = new Set(["app-remote", "app-resume", "app-clear", "scheduled-task", "update-reopen"]);
 const DEFAULT_INSTALLER_TIMEOUT_MS = 15 * 60_000;
 const TRANSIENT_INSTALL_RETRY_PATTERN = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|EPIPE|socket hang up|fetch failed|network timeout|network error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|ERR_SOCKET_TIMEOUT|TLS/i;
 
@@ -146,10 +151,125 @@ async function localApiJson(path, { fetchFn, state, token, signal }) {
   return payload?.data || payload;
 }
 
+async function localApiPostJson(path, body, { fetchFn, state, token, signal }) {
+  const baseUrl = localApiBaseUrl(state);
+  if (!baseUrl || !token) return null;
+  const response = await fetchFn(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body ?? {}),
+    signal,
+  });
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const payload = await response.json();
+      detail = payload?.error || payload?.message || "";
+    } catch {}
+    throw new Error(detail || `Local API returned ${response.status}`);
+  }
+  const payload = await response.json().catch(() => ({}));
+  return payload?.data || payload;
+}
+
+function summarizeActiveSession(item) {
+  return {
+    session_id: String(item?.session_id || item?.sessionId || item?.id || ""),
+    title: String(item?.title || item?.command || ""),
+    status: String(item?.status || "running"),
+    pid: Number(item?.pid) || null,
+    workspace_path: String(item?.workspace_path || item?.cwd || ""),
+  };
+}
+
+function summarizeActiveManagedAgent(item) {
+  const agentType = String(item?.agent_type || item?.agent || "").toLowerCase();
+  const status = String(item?.status || "running").toLowerCase();
+  const turnState = String(item?.turn_state || item?.turnState || "").toLowerCase();
+  const startedBy = String(item?.started_by || item?.startedBy || "");
+  const managedHeadless = typeof item?.managed_headless === "boolean"
+    ? item.managed_headless
+    : MANAGED_STARTED_BY.has(startedBy)
+      ? true
+      : INTERACTIVE_STARTED_BY.has(startedBy)
+        ? false
+        : null;
+  return {
+    session_id: String(item?.session_id || item?.sessionId || ""),
+    conversation_id: String(item?.conversation_id || item?.conversationId || ""),
+    native_session_id: String(item?.native_session_id || item?.nativeSessionId || ""),
+    agent_type: agentType || "agent",
+    title: String(item?.title || ""),
+    status,
+    turn_state: turnState || (status === "running" ? "running" : status),
+    idle: status === "running" && turnState === "idle",
+    pid: Number(item?.pid) || null,
+    runtime: String(item?.runtime || ""),
+    started_by: startedBy,
+    managed_headless: managedHeadless,
+    workspace_id: String(item?.workspace_id || item?.workspaceId || ""),
+    workspace_path: String(item?.workspace_path || item?.cwd || ""),
+    workspace_display_path: String(item?.workspace_display_path || item?.workspace_path || item?.cwd || ""),
+    model: item?.model || null,
+    model_provider: item?.model_provider || null,
+    model_source: item?.model_source || null,
+    effort: item?.effort || null,
+    autonomy_profile: String(item?.autonomy_profile || ""),
+  };
+}
+
+function summarizeActiveCollaboration(item) {
+  return {
+    run_id: String(item?.run_id || item?.id || ""),
+    title: String(item?.title || item?.objective || ""),
+    state: String(item?.state || "running"),
+  };
+}
+
+function buildManualReopenCommand(agent) {
+  const type = REOPENABLE_AGENTS.has(agent?.agent_type) ? agent.agent_type : "claude";
+  const nativeId = String(agent?.native_session_id || "").trim();
+  let cmd;
+  if (type === "codex") {
+    if (agent?.runtime === "codex-app-server") {
+      cmd = nativeId ? `originrouter codex-terminal --resume ${nativeId}` : "originrouter codex-terminal";
+    } else {
+      cmd = nativeId ? `originrouter codex resume ${nativeId}` : "originrouter codex";
+    }
+  } else {
+    cmd = nativeId ? `originrouter ${type} --resume ${nativeId}` : `originrouter ${type}`;
+  }
+  const dir = String(agent?.workspace_display_path || agent?.workspace_path || "").trim();
+  if (dir) {
+    const quoted = /\s/.test(dir) ? JSON.stringify(dir) : dir;
+    return `cd ${quoted} && ${cmd}`;
+  }
+  return cmd;
+}
+
+function defaultKillProcess(pid, signal) {
+  if (process.platform === "win32" && Number.isInteger(pid) && pid > 0) {
+    const args = ["/pid", String(pid), "/T"];
+    if (signal === "SIGKILL") args.push("/F");
+    const result = spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true });
+    if (result.status === 0 || result.status === 128) return true;
+  }
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
 export async function inspectUpdateActivity({
   stateDir = getStateDir(),
   fetchFn = globalThis.fetch,
   timeoutMs = 3_000,
+  includeDetails = false,
 } = {}) {
   const state = readDaemonState(stateDir);
   const token = readApiToken(stateDir);
@@ -164,29 +284,441 @@ export async function inspectUpdateActivity({
       localApiJson("/agent/local/sessions", { fetchFn, state, token, signal: controller.signal }),
       localApiJson("/collaboration/local/runs?limit=200", { fetchFn, state, token, signal: controller.signal }),
     ]);
-    const activeSession = (sessions?.sessions || []).find(
-      (item) => !TERMINAL_SESSION_STATES.has(String(item?.status || "").toLowerCase()),
-    );
-    if (activeSession) {
-      return { daemon_running: true, active: true, reason: "active_agent_session" };
+    const activeSessions = (sessions?.sessions || [])
+      .filter((item) => !TERMINAL_SESSION_STATES.has(String(item?.status || "").toLowerCase()))
+      .map(summarizeActiveSession);
+    const activeAgents = (agents?.sessions || [])
+      .filter((item) => !TERMINAL_SESSION_STATES.has(String(item?.status || "").toLowerCase()))
+      .map(summarizeActiveManagedAgent);
+    const activeRuns = (collaborations?.runs || [])
+      .filter((item) => ACTIVE_RUN_STATES.has(String(item?.state || "").toLowerCase()))
+      .map(summarizeActiveCollaboration);
+    const details = includeDetails
+      ? {
+          sessions: activeSessions,
+          managed_agents: activeAgents,
+          collaborations: activeRuns,
+        }
+      : null;
+    if (activeSessions.length > 0) {
+      return {
+        daemon_running: true,
+        active: true,
+        reason: "active_agent_session",
+        ...(details ? { details } : {}),
+      };
     }
-    const activeAgent = (agents?.sessions || []).find(
-      (item) => !TERMINAL_SESSION_STATES.has(String(item?.status || "").toLowerCase()),
-    );
-    if (activeAgent) {
-      return { daemon_running: true, active: true, reason: "active_managed_agent" };
+    if (activeAgents.length > 0) {
+      return {
+        daemon_running: true,
+        active: true,
+        reason: "active_managed_agent",
+        ...(details ? { details } : {}),
+      };
     }
-    const activeRun = (collaborations?.runs || []).find((item) =>
-      ACTIVE_RUN_STATES.has(String(item?.state || "").toLowerCase()));
-    if (activeRun) {
-      return { daemon_running: true, active: true, reason: "active_collaboration" };
+    if (activeRuns.length > 0) {
+      return {
+        daemon_running: true,
+        active: true,
+        reason: "active_collaboration",
+        ...(details ? { details } : {}),
+      };
     }
-    return { daemon_running: true, active: false, reason: null };
+    return {
+      daemon_running: true,
+      active: false,
+      reason: null,
+      ...(details ? { details } : {}),
+    };
   } catch {
-    return { daemon_running: true, active: true, reason: "daemon_activity_unknown" };
+    return {
+      daemon_running: true,
+      active: true,
+      reason: "daemon_activity_unknown",
+      ...(includeDetails ? { details: { sessions: [], managed_agents: [], collaborations: [] } } : {}),
+    };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export async function forceStopUpdateActivity({
+  stateDir = getStateDir(),
+  fetchFn = globalThis.fetch,
+  activity = null,
+  progressStream = process.stderr,
+  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  killFn = defaultKillProcess,
+  stopTimeoutMs = 5_000,
+  pollIntervalMs = 200,
+  requestTimeoutMs = 3_000,
+} = {}) {
+  const empty = {
+    stopped_agents: [],
+    stopped_sessions: [],
+    paused_collaborations: [],
+    remaining_agents: [],
+  };
+  const state = readDaemonState(stateDir);
+  const token = readApiToken(stateDir);
+  if (!localApiBaseUrl(state) || !token || !processIsAlive(Number(state?.pid))) {
+    return empty;
+  }
+  if (activity?.reason === "daemon_activity_unknown") {
+    safeWrite(
+      progressStream,
+      "Warning: could not query active sessions from the local service; continuing because --force was specified.\n",
+    );
+    return empty;
+  }
+  const details = activity?.details || (await inspectUpdateActivity({
+    stateDir,
+    fetchFn,
+    timeoutMs: requestTimeoutMs,
+    includeDetails: true,
+  })).details;
+  if (!details) return empty;
+
+  const withTimeout = async (fn) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const stoppedAgents = [];
+  for (const rawAgent of details.managed_agents || []) {
+    if (!rawAgent.session_id) continue;
+    let enriched = { ...rawAgent };
+    // Enrich missing metadata from the local catalog endpoint (covers older
+    // daemons such as 0.7.0 that omitted started_by/pid/managed_headless/workspace_id,
+    // and captures the latest native_session_id before stopping).
+    if (
+      enriched.conversation_id
+      && (enriched.managed_headless == null || !enriched.pid || !enriched.workspace_id || !enriched.native_session_id)
+    ) {
+      try {
+        const catalogPayload = await withTimeout((signal) => localApiJson(
+          `/agent/catalog/conversations/${encodeURIComponent(enriched.conversation_id)}`,
+          { fetchFn, state, token, signal },
+        ));
+        const conv = catalogPayload?.conversation;
+        const matchingRun = (conv?.runs || []).find(
+          (run) => run?.originrouter_session_id === enriched.session_id,
+        ) || conv?.runs?.[0];
+        if (conv) {
+          if (!enriched.workspace_id && conv.workspace_id) enriched.workspace_id = String(conv.workspace_id);
+          if (!enriched.native_session_id && conv.native_session_id) {
+            enriched.native_session_id = String(conv.native_session_id);
+          }
+        }
+        if (matchingRun) {
+          if (!enriched.started_by && matchingRun.started_by) enriched.started_by = String(matchingRun.started_by);
+          if (!enriched.pid && Number(matchingRun.pid) > 0) enriched.pid = Number(matchingRun.pid);
+          if (enriched.managed_headless == null) {
+            if (MANAGED_STARTED_BY.has(enriched.started_by)) enriched.managed_headless = true;
+            else if (INTERACTIVE_STARTED_BY.has(enriched.started_by)) enriched.managed_headless = false;
+          }
+          if (matchingRun.native_config === 1 || matchingRun.native_config === true) {
+            enriched.native_config = true;
+          }
+          if (!enriched.model_provider && matchingRun.provider) enriched.model_provider = matchingRun.provider;
+          if (!enriched.model && matchingRun.model) enriched.model = matchingRun.model;
+        }
+      } catch {}
+    }
+    const reopenable = Boolean(
+      enriched.managed_headless === true
+      && REOPENABLE_AGENTS.has(enriched.agent_type)
+      && (enriched.workspace_id || enriched.workspace_path),
+    );
+    enriched.reopenable = reopenable;
+    if (!reopenable) {
+      enriched.manual_reopen_command = buildManualReopenCommand(enriched);
+    }
+    try {
+      await withTimeout((signal) => localApiPostJson(
+        `/agent/local/sessions/${encodeURIComponent(enriched.session_id)}/stop`,
+        {},
+        { fetchFn, state, token, signal },
+      ));
+    } catch {}
+    stoppedAgents.push(enriched);
+  }
+
+  const stoppedSessions = [];
+  for (const session of details.sessions || []) {
+    if (!session.session_id) continue;
+    try {
+      await withTimeout((signal) => localApiPostJson(
+        `/sessions/${encodeURIComponent(session.session_id)}/stop`,
+        {},
+        { fetchFn, state, token, signal },
+      ));
+    } catch {
+      try {
+        await withTimeout((signal) => localApiPostJson(
+          `/sessions/${encodeURIComponent(session.session_id)}/interrupt`,
+          {},
+          { fetchFn, state, token, signal },
+        ));
+      } catch {}
+    }
+    stoppedSessions.push(session);
+  }
+
+  const pausedCollaborations = [];
+  for (const run of details.collaborations || []) {
+    if (!run.run_id) continue;
+    try {
+      await withTimeout((signal) => localApiPostJson(
+        `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/pause`,
+        {},
+        { fetchFn, state, token, signal },
+      ));
+      pausedCollaborations.push(run);
+    } catch {}
+  }
+
+  const targetIds = new Set(stoppedAgents.map((item) => item.session_id));
+  let remainingIds = new Set(targetIds);
+  if (targetIds.size > 0) {
+    safeWrite(
+      progressStream,
+      `Stopping ${targetIds.size} active Agent session${targetIds.size === 1 ? "" : "s"} before updating…\n`,
+    );
+    const deadline = Date.now() + Math.max(0, stopTimeoutMs);
+    while (remainingIds.size > 0 && Date.now() < deadline) {
+      if (pollIntervalMs > 0) await sleepFn(pollIntervalMs);
+      try {
+        const snapshot = await withTimeout((signal) => localApiJson(
+          "/agent/local/sessions",
+          { fetchFn, state, token, signal },
+        ));
+        const stillLive = new Set(
+          (snapshot?.sessions || [])
+            .filter((item) => !TERMINAL_SESSION_STATES.has(String(item?.status || "").toLowerCase()))
+            .map((item) => String(item?.session_id || item?.sessionId || "")),
+        );
+        remainingIds = new Set([...targetIds].filter((id) => stillLive.has(id)));
+      } catch {
+        break;
+      }
+    }
+    if (remainingIds.size > 0) {
+      for (const agent of stoppedAgents) {
+        if (!remainingIds.has(agent.session_id)) continue;
+        const pid = Number(agent.pid);
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+          killFn(pid, "SIGTERM");
+        }
+      }
+      if (pollIntervalMs > 0) await sleepFn(Math.min(1_500, Math.max(pollIntervalMs, 500)));
+      for (const agent of stoppedAgents) {
+        if (!remainingIds.has(agent.session_id)) continue;
+        const pid = Number(agent.pid);
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && processIsAlive(pid)) {
+          killFn(pid, "SIGKILL");
+        }
+        try {
+          await withTimeout((signal) => localApiPostJson(
+            `/agent/local/sessions/${encodeURIComponent(agent.session_id)}/unregister`,
+            { status: "stopped" },
+            { fetchFn, state, token, signal },
+          ));
+          remainingIds.delete(agent.session_id);
+        } catch {}
+      }
+    }
+  }
+
+  return {
+    stopped_agents: stoppedAgents,
+    stopped_sessions: stoppedSessions,
+    paused_collaborations: pausedCollaborations,
+    remaining_agents: [...remainingIds],
+  };
+}
+
+export async function reopenStoppedUpdateActivity({
+  stateDir = getStateDir(),
+  fetchFn = globalThis.fetch,
+  stopped = null,
+  progressStream = process.stderr,
+  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  readyTimeoutMs = 10_000,
+  pollIntervalMs = 250,
+  requestTimeoutMs = 5_000,
+  previousDaemonPid = null,
+  expectNewDaemon = false,
+} = {}) {
+  const allStopped = stopped?.stopped_agents || [];
+  const seenConversations = new Set();
+  const reopenCandidates = [];
+  for (const item of allStopped) {
+    if (!item.reopenable) continue;
+    const dedupeKey = item.conversation_id || item.session_id;
+    if (dedupeKey && seenConversations.has(dedupeKey)) continue;
+    if (dedupeKey) seenConversations.add(dedupeKey);
+    reopenCandidates.push(item);
+  }
+  const manualReopen = allStopped.filter((item) => !item.reopenable);
+  const pausedCollaborations = stopped?.paused_collaborations || [];
+  const summary = {
+    reopened_agents: [],
+    reopen_failed_agents: [],
+    manual_reopen_agents: manualReopen,
+    resumed_collaborations: [],
+    resume_failed_collaborations: [],
+  };
+  if (reopenCandidates.length === 0 && pausedCollaborations.length === 0) {
+    return summary;
+  }
+
+  const withTimeout = async (fn) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let readyState = null;
+  let readyToken = null;
+  const shouldWaitForPidChange = Boolean(
+    expectNewDaemon
+    && Number.isInteger(previousDaemonPid)
+    && previousDaemonPid > 0
+    && previousDaemonPid !== process.pid,
+  );
+  const deadline = Date.now() + Math.max(0, readyTimeoutMs);
+  while (true) {
+    const state = readDaemonState(stateDir);
+    const token = readApiToken(stateDir);
+    const currentPid = Number(state?.pid);
+    const pidMatchesExpected = !shouldWaitForPidChange || currentPid !== previousDaemonPid;
+    if (localApiBaseUrl(state) && token && pidMatchesExpected && processIsAlive(currentPid)) {
+      try {
+        await withTimeout((signal) => localApiJson("/agent/local/sessions", {
+          fetchFn,
+          state,
+          token,
+          signal,
+        }));
+        readyState = state;
+        readyToken = token;
+        break;
+      } catch {}
+    }
+    if (Date.now() >= deadline) break;
+    if (pollIntervalMs > 0) await sleepFn(pollIntervalMs);
+  }
+
+  if (!readyState || !readyToken) {
+    for (const agent of reopenCandidates) {
+      summary.reopen_failed_agents.push({
+        ...agent,
+        error: "Background service was not ready in time to reopen this session.",
+      });
+    }
+    for (const run of pausedCollaborations) {
+      summary.resume_failed_collaborations.push({
+        ...run,
+        error: "Background service was not ready in time to resume this collaboration.",
+      });
+    }
+    return summary;
+  }
+
+  if (reopenCandidates.length > 0) {
+    safeWrite(
+      progressStream,
+      `Reopening ${reopenCandidates.length} background Agent session${reopenCandidates.length === 1 ? "" : "s"}…\n`,
+    );
+  }
+
+  for (const agent of reopenCandidates) {
+    const sessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const hasResumeIdentity = Boolean(agent.conversation_id && agent.native_session_id);
+    const nativeConfig = agent.native_config === true
+      || agent.model_source === "native"
+      || agent.agent_type === "agy";
+    const launchBody = {
+      launchId: `update-reopen-${randomUUID()}`,
+      sessionId,
+      agentType: agent.agent_type,
+      ...(agent.workspace_id
+        ? { workspaceId: agent.workspace_id }
+        : { cwd: agent.workspace_path }),
+      title: agent.title || `${agent.agent_type} session`,
+      startedBy: "update-reopen",
+      ...(hasResumeIdentity
+        ? {
+            conversationId: agent.conversation_id,
+            resumeConversationId: agent.conversation_id,
+            nativeSessionId: agent.native_session_id,
+            inheritPermission: true,
+          }
+        : {
+            conversationId: sessionId,
+            permissionProfile: VALID_PERMISSION_PROFILES.has(agent.autonomy_profile)
+              ? agent.autonomy_profile
+              : "manual",
+          }),
+      ...(nativeConfig
+        ? { nativeConfig: true }
+        : hasResumeIdentity
+          // Resumed sessions inherit their persisted launchProvider/native_config
+          // from ManagedAgentSupervisor; sending `provider` here can conflict
+          // with native_config or a pinned launchProvider.
+          ? {}
+          : {
+              ...(agent.model_provider ? { provider: agent.model_provider } : {}),
+              ...(agent.model ? { model: agent.model } : {}),
+            }),
+      ...(agent.effort && !nativeConfig && agent.agent_type !== "agy" ? { effort: agent.effort } : {}),
+    };
+    try {
+      const result = await withTimeout((signal) => localApiPostJson(
+        "/agent/local/launch",
+        launchBody,
+        { fetchFn, state: readyState, token: readyToken, signal },
+      ));
+      summary.reopened_agents.push({
+        ...agent,
+        new_session_id: result?.launch?.sessionId || sessionId,
+        pid: result?.launch?.pid || null,
+      });
+    } catch (error) {
+      summary.reopen_failed_agents.push({
+        ...agent,
+        error: String(error?.message || error),
+      });
+    }
+  }
+
+  for (const run of pausedCollaborations) {
+    try {
+      await withTimeout((signal) => localApiPostJson(
+        `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/resume`,
+        {},
+        { fetchFn, state: readyState, token: readyToken, signal },
+      ));
+      summary.resumed_collaborations.push(run);
+    } catch (error) {
+      summary.resume_failed_collaborations.push({
+        ...run,
+        error: String(error?.message || error),
+      });
+    }
+  }
+
+  return summary;
 }
 
 function classifyUpdateFailure(error) {
@@ -753,6 +1285,9 @@ export async function installLatestVersion({
   forceCheck = true,
   automatic = false,
   repair = false,
+  force = false,
+  forceStopActivityFn = forceStopUpdateActivity,
+  reopenActivityFn = reopenStoppedUpdateActivity,
 } = {}) {
   const checked = forceCheck
     ? await checkForUpdate({ stateDir, config, fetchFn, force: true, installContext })
@@ -899,10 +1434,25 @@ export async function installLatestVersion({
   let serviceStoppedBeforeInstall = false;
   let stagingDir = null;
   let activity = { daemon_running: false, active: false, reason: null };
+  let forcedStop = null;
   try {
-    activity = await inspectUpdateActivity({ stateDir, fetchFn });
+    activity = await inspectUpdateActivity({ stateDir, fetchFn, includeDetails: true });
     if (activity.active) {
-      return { updated: false, reason: activity.reason, status: checked };
+      if (!force) {
+        return {
+          updated: false,
+          reason: activity.reason,
+          activity_details: activity.details || null,
+          status: checked,
+        };
+      }
+      lock.setPhase("stopping_agents");
+      forcedStop = await forceStopActivityFn({
+        stateDir,
+        fetchFn,
+        activity,
+        progressStream,
+      });
     }
     const serviceWasInstalled = serviceInstalledFn();
     // Decide whether the refreshed service should start BEFORE any pre-install
@@ -1063,6 +1613,7 @@ export async function installLatestVersion({
     let service_restarted = false;
     let service_refreshed = false;
     let service_restart_error = null;
+    const previousDaemonPid = Number(readDaemonState(stateDir)?.pid) || null;
     if (serviceWasInstalled) {
       lock.setPhase("refreshing_service");
       try {
@@ -1080,6 +1631,30 @@ export async function installLatestVersion({
         if (error?.keep_update_lock) releaseLock = false;
       }
     }
+    let reopened = null;
+    if (forcedStop && (service_restarted || (activity.daemon_running && !serviceWasInstalled))) {
+      lock.setPhase("reopening_agents");
+      reopened = await reopenActivityFn({
+        stateDir,
+        fetchFn,
+        stopped: forcedStop,
+        progressStream,
+        previousDaemonPid,
+        expectNewDaemon: service_restarted,
+      });
+    } else if (forcedStop) {
+      const reasonText = service_restart_error || "Background service is not running.";
+      reopened = {
+        reopened_agents: [],
+        reopen_failed_agents: (forcedStop.stopped_agents || [])
+          .filter((item) => item.reopenable)
+          .map((item) => ({ ...item, error: reasonText })),
+        manual_reopen_agents: (forcedStop.stopped_agents || []).filter((item) => !item.reopenable),
+        resumed_collaborations: [],
+        resume_failed_collaborations: (forcedStop.paused_collaborations || [])
+          .map((item) => ({ ...item, error: reasonText })),
+      };
+    }
     const state = writeUpdateState(stateDir, {
       latest_version: checked.latest_version,
       target_version: null,
@@ -1094,6 +1669,7 @@ export async function installLatestVersion({
     });
     return {
       updated: true,
+      forced: Boolean(force),
       repaired: effectiveRepair,
       integrity_repaired: integrityRepaired,
       from_version: VERSION,
@@ -1106,6 +1682,18 @@ export async function installLatestVersion({
       service_recovered: Boolean(!activity.daemon_running && service_restarted),
       service_refreshed,
       service_restart_error,
+      ...(forcedStop ? {
+        stopped_agents: forcedStop.stopped_agents || [],
+        stopped_sessions: forcedStop.stopped_sessions || [],
+        paused_collaborations: forcedStop.paused_collaborations || [],
+      } : {}),
+      ...(reopened ? {
+        reopened_agents: reopened.reopened_agents || [],
+        reopen_failed_agents: reopened.reopen_failed_agents || [],
+        manual_reopen_agents: reopened.manual_reopen_agents || [],
+        resumed_collaborations: reopened.resumed_collaborations || [],
+        resume_failed_collaborations: reopened.resume_failed_collaborations || [],
+      } : {}),
       restart_required: compareSemver(installedVersion, VERSION) > 0,
       status: cachedUpdateStatus({ stateDir, config, installContext }),
       state,
@@ -1121,6 +1709,12 @@ export async function installLatestVersion({
       // interrupted or failed install does not leave the daemon permanently off.
       try {
         await startServiceFn({ installContext, stateDir, spawnFn });
+      } catch {}
+    }
+    if (forcedStop && activity.daemon_running) {
+      // Best-effort reopen of background sessions we stopped before a failed update.
+      try {
+        await reopenActivityFn({ stateDir, fetchFn, stopped: forcedStop, progressStream });
       } catch {}
     }
     writeUpdateState(stateDir, {
@@ -1145,6 +1739,10 @@ export async function rollbackManagedUpdate({
   refreshServiceFn = refreshInstalledService,
   serviceInstalledFn = isServiceInstalled,
   currentPlatform = process.platform,
+  force = false,
+  progressStream = process.stderr,
+  forceStopActivityFn = forceStopUpdateActivity,
+  reopenActivityFn = reopenStoppedUpdateActivity,
 } = {}) {
   if (installContext?.method !== "managed" || !installContext?.managed_root) {
     const error = new Error(
@@ -1168,16 +1766,27 @@ export async function rollbackManagedUpdate({
     phase: "rolling_back",
   });
   let releaseLock = true;
+  let forcedStop = null;
   try {
-    const activity = await inspectUpdateActivity({ stateDir, fetchFn });
+    const activity = await inspectUpdateActivity({ stateDir, fetchFn, includeDetails: true });
     if (activity.active) {
-      return {
-        rolled_back: false,
-        reason: activity.reason,
-        from_version: fromVersion,
-        to_version: rollbackTarget,
-        status: cachedUpdateStatus({ stateDir, config, installContext }),
-      };
+      if (!force) {
+        return {
+          rolled_back: false,
+          reason: activity.reason,
+          activity_details: activity.details || null,
+          from_version: fromVersion,
+          to_version: rollbackTarget,
+          status: cachedUpdateStatus({ stateDir, config, installContext }),
+        };
+      }
+      lock.setPhase("stopping_agents");
+      forcedStop = await forceStopActivityFn({
+        stateDir,
+        fetchFn,
+        activity,
+        progressStream,
+      });
     }
     const switched = switchManagedSlot(managedRoot, rollbackTarget, { platformName: currentPlatform });
     const serviceWasInstalled = serviceInstalledFn();
@@ -1189,6 +1798,7 @@ export async function rollbackManagedUpdate({
     let service_restarted = false;
     let service_refreshed = false;
     let service_restart_error = null;
+    const previousDaemonPid = Number(readDaemonState(stateDir)?.pid) || null;
     if (serviceWasInstalled) {
       lock.setPhase("refreshing_service");
       try {
@@ -1206,6 +1816,30 @@ export async function rollbackManagedUpdate({
         if (error?.keep_update_lock) releaseLock = false;
       }
     }
+    let reopened = null;
+    if (forcedStop && (service_restarted || (activity.daemon_running && !serviceWasInstalled))) {
+      lock.setPhase("reopening_agents");
+      reopened = await reopenActivityFn({
+        stateDir,
+        fetchFn,
+        stopped: forcedStop,
+        progressStream,
+        previousDaemonPid,
+        expectNewDaemon: service_restarted,
+      });
+    } else if (forcedStop) {
+      const reasonText = service_restart_error || "Background service is not running.";
+      reopened = {
+        reopened_agents: [],
+        reopen_failed_agents: (forcedStop.stopped_agents || [])
+          .filter((item) => item.reopenable)
+          .map((item) => ({ ...item, error: reasonText })),
+        manual_reopen_agents: (forcedStop.stopped_agents || []).filter((item) => !item.reopenable),
+        resumed_collaborations: [],
+        resume_failed_collaborations: (forcedStop.paused_collaborations || [])
+          .map((item) => ({ ...item, error: reasonText })),
+      };
+    }
     const state = writeUpdateState(stateDir, {
       last_result: service_restart_error ? "service_refresh_failed" : "rolled_back",
       last_error: service_restart_error,
@@ -1217,6 +1851,7 @@ export async function rollbackManagedUpdate({
     });
     return {
       rolled_back: true,
+      forced: Boolean(force),
       from_version: fromVersion,
       to_version: switched.version,
       daemon_was_running: activity.daemon_running,
@@ -1224,6 +1859,18 @@ export async function rollbackManagedUpdate({
       service_recovered: Boolean(!activity.daemon_running && service_restarted),
       service_refreshed,
       service_restart_error,
+      ...(forcedStop ? {
+        stopped_agents: forcedStop.stopped_agents || [],
+        stopped_sessions: forcedStop.stopped_sessions || [],
+        paused_collaborations: forcedStop.paused_collaborations || [],
+      } : {}),
+      ...(reopened ? {
+        reopened_agents: reopened.reopened_agents || [],
+        reopen_failed_agents: reopened.reopen_failed_agents || [],
+        manual_reopen_agents: reopened.manual_reopen_agents || [],
+        resumed_collaborations: reopened.resumed_collaborations || [],
+        resume_failed_collaborations: reopened.resume_failed_collaborations || [],
+      } : {}),
       status: cachedUpdateStatus({ stateDir, config, installContext }),
       state,
     };

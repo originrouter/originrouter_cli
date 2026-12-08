@@ -22,6 +22,7 @@ import {
   sanitizeFirstPromptPreview,
 } from "../agent/agentTitleSource.js";
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
+import { isSessionActivityEvent } from "../local/turnStateTracker.js";
 import {
   preflightUnattendedWorkspaceAuthorization,
   requireUnattendedWorkspace,
@@ -1154,13 +1155,17 @@ export class AgentCatalog {
     // A conversation's activity stamp is a high-water mark: the catalog orders
     // its list by it. A late duplicate finish for an older run used to move it
     // backwards, which reordered the list and dragged the card's `status` onto
-    // the finished run that the picker then selected.
-    this.db.prepare(`
-      UPDATE agent_conversations SET last_activity_at = MAX(last_activity_at, ?)
-      WHERE conversation_id = (
-        SELECT conversation_id FROM agent_runs WHERE originrouter_session_id = ?
-      )
-    `).run(endedAt, id);
+    // the finished run that the picker then selected. Idle auto-stops pass
+    // `preserveActivityAt: true` so stopping a dormant session does not bump
+    // it back to the top of the list or push back auto-deletion.
+    if (payload.preserveActivityAt !== true) {
+      this.db.prepare(`
+        UPDATE agent_conversations SET last_activity_at = MAX(last_activity_at, ?)
+        WHERE conversation_id = (
+          SELECT conversation_id FROM agent_runs WHERE originrouter_session_id = ?
+        )
+      `).run(endedAt, id);
+    }
   }
 
   ensureSessionForPermissionState(metadata) {
@@ -1258,11 +1263,16 @@ export class AgentCatalog {
     if (["user.text", "agent.task.complete", "agent.session_id"].includes(type)) {
       (this.dirtyTitleRows ??= new Set()).add(conversationId);
     }
-    updates.push("last_activity_at = MAX(last_activity_at, ?)");
-    values.push(createdAt, conversationId);
-    this.db.prepare(
-      `UPDATE agent_conversations SET ${updates.join(", ")} WHERE conversation_id = ?`,
-    ).run(...values);
+    if (isSessionActivityEvent(event)) {
+      updates.push("last_activity_at = MAX(last_activity_at, ?)");
+      values.push(createdAt);
+    }
+    if (updates.length > 0) {
+      values.push(conversationId);
+      this.db.prepare(
+        `UPDATE agent_conversations SET ${updates.join(", ")} WHERE conversation_id = ?`,
+      ).run(...values);
+    }
 
     const workspace = this.db.prepare(`
       SELECT w.canonical_path FROM agent_conversations c
@@ -1392,6 +1402,7 @@ export class AgentCatalog {
              r.device_id, r.device_name, r.runtime, r.provider, r.model, r.native_config,
              r.started_by, r.pid, r.status, r.started_at, r.exited_at,
              c.agent_type, c.native_session_id, c.title, c.transcript_locator,
+             c.last_activity_at,
              w.canonical_path AS workspace_path
       FROM agent_runs r
       JOIN agent_conversations c ON c.conversation_id = r.conversation_id
@@ -1399,6 +1410,33 @@ export class AgentCatalog {
       ORDER BY r.started_at DESC, r.rowid DESC
       LIMIT @limit
     `).all(params);
+  }
+
+  listExpiredStoppedConversationIds({ cutoffIso, exitedBeforeIso = null, limit = 20 } = {}) {
+    const cutoff = iso(cutoffIso);
+    const exitedBefore = exitedBeforeIso ? iso(exitedBeforeIso) : "";
+    const boundedLimit = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || 20));
+    return this.db.prepare(`
+      SELECT c.conversation_id
+      FROM agent_conversations c
+      WHERE c.last_activity_at <= @cutoff
+        AND (c.restored_at IS NULL OR c.restored_at <= @cutoff)
+        AND substr(c.conversation_id, 1, 4) <> 'acr_'
+        AND substr(c.conversation_id, 1, 7) NOT IN ('collab-', 'remote-')
+        AND NOT EXISTS (
+          SELECT 1 FROM agent_runs r
+          WHERE r.conversation_id = c.conversation_id
+            AND (
+              r.status NOT IN ('stopped', 'completed', 'failed', 'exited', 'cancelled', 'canceled')
+              OR r.started_by IN ('collaboration-runtime', 'collaboration-remote')
+              OR substr(r.run_id, 1, 4) = 'acr_'
+              OR substr(COALESCE(r.originrouter_session_id, ''), 1, 7) IN ('collab-', 'remote-')
+              OR (@exitedBefore <> '' AND r.exited_at IS NOT NULL AND r.exited_at <> '' AND r.exited_at > @exitedBefore)
+            )
+        )
+      ORDER BY c.last_activity_at ASC, c.conversation_id ASC
+      LIMIT @limit
+    `).all({ cutoff, exitedBefore, limit: boundedLimit }).map((row) => row.conversation_id);
   }
 
   listConversationPage({

@@ -34,6 +34,16 @@ async function credential(stateDir) {
   return value;
 }
 
+function formatTrustStatus(status) {
+  return ({
+    trusted: "trusted",
+    pending: "pending approval in App",
+    pending_approval: "pending approval in App",
+    revoked: "revoked",
+    not_registered: "not registered",
+  })[status] || String(status || "not registered").replaceAll("_", " ");
+}
+
 async function status() {
   const stateDir = ensureStateDir();
   const device = ensureDevice();
@@ -53,7 +63,7 @@ async function status() {
       controlBaseUrl: controlBaseUrl(),
       accessToken: auth.accessTokens.control.token,
     });
-    console.log(`Trust:       ${remote.identity?.trust_status || "not registered"}`);
+    console.log(`Trust:       ${formatTrustStatus(remote.identity?.trust_status)}`);
     console.log(
       `New devices: ${remote.policy?.new_device_approval_required
         ? "require approval in the App"
@@ -64,7 +74,8 @@ async function status() {
       console.log("Run `originrouter security verify` to confirm it with a trusted App.");
     }
   } catch (error) {
-    console.log(`Remote status unavailable: ${error.code || error.message}`);
+    const detail = error?.message || (error?.code ? String(error.code).replaceAll("_", " ") : "service unreachable");
+    console.log(`Remote status unavailable: ${detail}`);
   }
 }
 
@@ -148,7 +159,7 @@ async function rotate() {
   console.log("Device encryption key rotated.");
   console.log(`Key ID:      ${registered.key_id}`);
   console.log(`Key version: ${registered.key_version}`);
-  console.log(`Trust:       ${registered.trust_status}`);
+  console.log(`Trust:       ${formatTrustStatus(registered.trust_status)}`);
   console.log("A running OriginRouter daemon will activate the new key automatically.");
 }
 

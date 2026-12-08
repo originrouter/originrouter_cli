@@ -85,7 +85,7 @@ test("codexAppServerSession tags initialMessage receipt for dedup and emits sess
     "stopSession must emit session.exited to localAgentBridge before closing it",
   );
   assert.ok(
-    source.includes('await stopSession("SIGTERM", 0, { exitProcess: true });'),
+    source.includes('await stopSession("SIGTERM", 0, { exitProcess: true'),
     "session.stop must pass exitProcess: true so stopped codex sessions exit cleanly",
   );
 });

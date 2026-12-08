@@ -41,6 +41,13 @@ import {
 } from "../persistence/state.js";
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
+import {
+  acquireThreadLock,
+  releaseThreadLock,
+  releaseThreadLockOnExit,
+  threadLocksDir,
+} from "../local/threadLock.js";
+import { TurnStateTracker, isSessionActivityEvent } from "../local/turnStateTracker.js";
 import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
 import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
@@ -106,6 +113,7 @@ import {
 } from "./agentDetailProfile.js";
 import { AiApprovalReviewer } from "./aiApprovalReviewer.js";
 import { inheritedPermissionConfiguration, resolveAgentAutonomyConfiguration } from "./agentAutonomyConfiguration.js";
+import { resolveDefaultAgentAutonomy } from "./agentDefaults.js";
 import {
   aiReviewPolicyFromEnvironment,
 } from "./aiReviewPolicy.js";
@@ -537,10 +545,12 @@ export async function runClaudeSdkSession(rawArgs) {
   const initialMessage = safeLaunchMessage(options.initialMessage);
   const recentEvents = [];
   const abortController = new AbortController();
+  const turnTracker = new TurnStateTracker();
   const runtimeReporter = createRuntimeEventReporter({
     enabled: !collaborationWorker,
     sessionId,
     agentType: "claude",
+    getTurnState: () => turnTracker.snapshot(),
     // Assigned on the first `agent.session.start` (line ~1143) — before that
     // the SDK has not named the conversation yet.
     nativeSessionId: () => claudeSessionId,
@@ -580,6 +590,28 @@ export async function runClaudeSdkSession(rawArgs) {
   });
   let claudeSessionId =
     typeof options.resume === "string" ? options.resume : null;
+  let threadLock = null;
+  let lockedNativeSessionId = "";
+  const releaseManagedThreadLock = () => {
+    if (!threadLock) return;
+    releaseThreadLock(threadLock);
+    threadLock = null;
+    lockedNativeSessionId = "";
+  };
+  const claimManagedThreadLock = (nativeId) => {
+    const id = String(nativeId || "").trim();
+    if (!id || lockedNativeSessionId === id) return;
+    if (threadLock) releaseManagedThreadLock();
+    try {
+      const lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
+      if (lock.ok) {
+        threadLock = lock;
+        lockedNativeSessionId = id;
+        releaseThreadLockOnExit(lock);
+      }
+    } catch {}
+  };
+  if (claudeSessionId) claimManagedThreadLock(claudeSessionId);
   let transcriptPath = claudeTranscriptPathForSession(cwd, claudeSessionId);
   // Claude Code names the session itself, and it does so *after* the first
   // turn: the name lands in the transcript as an `ai-title` record. Until
@@ -654,21 +686,43 @@ export async function runClaudeSdkSession(rawArgs) {
     );
   }
   const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir });
-  let autonomyAllowedScopes = normalizeAutonomyScopes(
-    options.autonomyAllowedScopes,
+  const hasExplicitAutonomy = Boolean(
+    options.autonomyProfile
+    || (options.autonomyAllowedScopes || []).length
+    || options.approvalPolicyReference,
   );
-  let autonomyProfile = normalizeAutonomyProfile(
-    options.autonomyProfile ||
-      (autonomyAllowedScopes.length ? "custom" : "manual"),
-  );
+  const deviceDefaultPermission = !inheritedPermission && !hasExplicitAutonomy
+    ? resolveDefaultAgentAutonomy(config, {
+        stateDir,
+        deviceId: options.device || config?.deviceId || "",
+        cwd,
+        workspaceId: options.workspaceId || "",
+      })
+    : null;
+  if (deviceDefaultPermission?.warning) {
+    process.stderr.write(`[originrouter] ${deviceDefaultPermission.warning}\n`);
+  }
+  let autonomyAllowedScopes = deviceDefaultPermission
+    ? deviceDefaultPermission.allowedScopes
+    : normalizeAutonomyScopes(options.autonomyAllowedScopes);
+  let autonomyProfile = deviceDefaultPermission
+    ? deviceDefaultPermission.profile
+    : normalizeAutonomyProfile(
+        options.autonomyProfile ||
+          (autonomyAllowedScopes.length ? "custom" : "manual"),
+      );
   let approvalPolicy = inheritedPermission
     ? inheritedPermission.approvalPolicy
-    : autonomyProfile === "custom" && options.approvalPolicyReference
-      ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
-      : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.approvalPolicy
+      : autonomyProfile === "custom" && options.approvalPolicyReference
+        ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
+        : null;
   let aiReviewPolicy = inheritedPermission
     ? inheritedPermission.aiReviewPolicy
-    : autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.aiReviewPolicy
+      : autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
   if (inheritedPermission) {
     autonomyProfile = inheritedPermission.profile;
     autonomyAllowedScopes = inheritedPermission.allowedScopes;
@@ -682,10 +736,11 @@ export async function runClaudeSdkSession(rawArgs) {
     firstPromptPreview: "",
     lastMessagePreview: "",
   };
+  let activityLastAt = new Date().toISOString();
   let stopHeartbeat = () => {};
   const signalHandlers = new Map();
   let conversationId = options.conversationId || sessionId;
-  const syncCatalog = (status) => {
+  const syncCatalog = (status, { preserveActivityAt = false } = {}) => {
     // The agent may have named the conversation since the last sync. Reading
     // it here means every sync carries the newest name, however often it
     // happens.
@@ -710,7 +765,8 @@ export async function runClaudeSdkSession(rawArgs) {
         provider: providerResult.provider?.name,
         model,
         permissionProfile: autonomyProfile,
-      permissionRevision: permissionState.revision,
+        permissionRevision: permissionState.revision,
+        ...(preserveActivityAt ? { lastActivityAt: activityLastAt } : {}),
         ...activitySnapshot,
       },
       relayAccount,
@@ -748,11 +804,14 @@ export async function runClaudeSdkSession(rawArgs) {
     if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
       mainTurnActive = false;
     }
-    const transientEvent = {
+    const transientEvent = turnTracker.stampEvent({
       ...event,
       eventId: event.eventId || `ate_${randomUUID()}`,
       createdAt: event.createdAt || Math.floor(Date.now() / 1000),
-    };
+    });
+    if (isSessionActivityEvent(transientEvent)) {
+      activityLastAt = new Date().toISOString();
+    }
     updateAgentActivitySnapshot(activitySnapshot, transientEvent);
     recentEvents.push(transientEvent);
     if (recentEvents.length > 100)
@@ -772,24 +831,28 @@ export async function runClaudeSdkSession(rawArgs) {
   });
   const interactions = new PendingInteractionRegistry({
     onRequested: async (request) => {
+      const stampedRequest = turnTracker.stampEvent(request);
       await Promise.all([
-        send("agent.interaction.requested", request),
-        report("agent.event", { event: request }),
-        localAgentBridge?.sendEvent(request),
+        send("agent.interaction.requested", stampedRequest),
+        report("agent.event", { event: stampedRequest }),
+        localAgentBridge?.sendEvent(stampedRequest),
       ]);
     },
     onResult: async (result) => {
+      const stampedResult = turnTracker.stampEvent({
+        type: "agent.interaction.result",
+        ...result,
+      });
       await Promise.all([
-        send("agent.interaction.result", result),
-        localAgentBridge?.sendEvent({
-          type: "agent.interaction.result",
-          ...result,
-        }),
+        send("agent.interaction.result", stampedResult),
+        localAgentBridge?.sendEvent(stampedResult),
         report("agent.event", {
           event: {
             type: `agent.interaction.${result.status}`,
             interactionId: result.interactionId,
             reason: result.reason,
+            turn_state: stampedResult.turn_state,
+            turn_seq: stampedResult.turn_seq,
           },
         }),
       ]);
@@ -1192,9 +1255,10 @@ export async function runClaudeSdkSession(rawArgs) {
     sendResult:(event) => localAgentBridge?.sendDeviceToolApprovalResult(event) || Promise.resolve(false),
   });
 
-  const stopSession = async (signal = null, { exitProcess = false, handover = null } = {}) => {
+  const stopSession = async (signal = null, { exitProcess = false, handover = null, reason = null } = {}) => {
     if (stopped) return;
     stopped = true;
+    const isIdleTimeout = reason === "idle_timeout";
     outputSampler.reset();
     // The side history dies with the session; a queued question must not fork
     // a session that is going away.
@@ -1220,15 +1284,25 @@ export async function runClaudeSdkSession(rawArgs) {
       sessionId,
       code: 0,
       signal: signal ?? null,
+      ...(isIdleTimeout ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
       ...(handover ? { handover } : {}),
     });
-    await localAgentBridge?.close(signal ? "stopped" : "completed");
+    const terminalStatus = (isIdleTimeout || signal) ? "stopped" : "completed";
+    await localAgentBridge?.close(terminalStatus);
     localAgentBridge = null;
+    releaseManagedThreadLock();
+    turnTracker.terminate();
     await originrouterCodingProxy?.stop().catch(() => {});
     originrouterCodingProxy = null;
     await send("session.exited", { code: 0, signal });
-    await report("session.exited", { code: 0, signal });
-    await syncCatalog(signal ? "stopped" : "completed");
+    await report("session.exited", {
+      code: 0,
+      signal,
+      ...(isIdleTimeout ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
+    });
+    await syncCatalog(terminalStatus, {
+      preserveActivityAt: isIdleTimeout,
+    });
     await runtimeReporter.flush();
     await telemetry.uploader.flush().catch(() => {});
     telemetry.queue.close();
@@ -1789,7 +1863,7 @@ export async function runClaudeSdkSession(rawArgs) {
       return true;
     }
     if (payload.type === "session.stop") {
-      await stopSession("SIGTERM", { exitProcess: true });
+      await stopSession("SIGTERM", { exitProcess: true, reason: payload.reason || null });
       return true;
     }
     return false;
@@ -1980,7 +2054,11 @@ export async function runClaudeSdkSession(rawArgs) {
   await report("session.started", { runtime: "claude-sdk", executor: "sdk" });
   stopHeartbeat = collaborationWorker
     ? () => {}
-    : startAgentSessionHeartbeat({ sessionId, ...relayAccount });
+    : startAgentSessionHeartbeat({
+        sessionId,
+        ...relayAccount,
+        getTurnState: () => turnTracker.snapshot(),
+      });
 
   for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
     const handler = () =>
@@ -2072,6 +2150,7 @@ export async function runClaudeSdkSession(rawArgs) {
     localAgentBridge = new LocalAgentBridgeClient({
       stateDir,
       sessionId,
+      turnTracker,
       onConnectionChange: (connected) => {
         relayViaDaemon = connected;
       },
@@ -2148,7 +2227,9 @@ export async function runClaudeSdkSession(rawArgs) {
       provider: providerResult.provider?.name,
       model,
       permissionProfile: currentMode,
-      startedBy: collaborationWorker ? "collaboration-runtime" : "local-sdk",
+      startedBy: collaborationWorker ? "collaboration-runtime"
+        : process.env.ORIGINROUTER_MANAGED_AGENT === "1" ? "app-remote" : "local-sdk",
+      managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
       mode: currentMode,
       modeControl: "supported",
       availableModes: CLAUDE_AVAILABLE_MODES,
@@ -2254,6 +2335,7 @@ export async function runClaudeSdkSession(rawArgs) {
         if (event.type === "agent.session_id" && event.sessionId) {
           const previousNativeId = claudeSessionId;
           claudeSessionId = event.sessionId;
+          claimManagedThreadLock(claudeSessionId);
           model = model || event.model;
           if (options.nativeConfig === true) await reportSessionModel();
           transcriptPath = claudeTranscriptPathForSession(cwd, claudeSessionId);
@@ -2311,14 +2393,28 @@ export async function runClaudeSdkSession(rawArgs) {
       type: "agent.task.failed",
       error: detailedMessage,
     });
-    await send("session.error", { message: detailedMessage });
-    await report("session.error", { message: detailedMessage });
+    const stampedError = turnTracker.stampEvent({
+      type: "session.error",
+      message: detailedMessage,
+    });
+    await send("session.error", {
+      message: detailedMessage,
+      turn_state: stampedError.turn_state,
+      turn_seq: stampedError.turn_seq,
+    });
+    await report("session.error", {
+      message: detailedMessage,
+      turn_state: stampedError.turn_state,
+      turn_seq: stampedError.turn_seq,
+    });
     stopped = true;
     stopHeartbeat();
     messageQueue.close();
     await interactions.cancelAll("session_error");
     await localAgentBridge?.close("failed");
     localAgentBridge = null;
+    releaseManagedThreadLock();
+    turnTracker.terminate();
     runtimeSettingsOverride?.cleanup();
     runtimeSettingsOverride = null;
     await originrouterCodingProxy?.stop().catch(() => {});

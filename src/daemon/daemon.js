@@ -48,6 +48,9 @@ import { SessionManager } from "./sessionManager.js";
 import { createRelayDispatch } from "./relayDispatch.js";
 import { createSupersedeBackoff } from "./supersedeBackoff.js";
 import { agentDetailDefaultFromConfig } from "../runtime/agentDetailProfile.js";
+import { agentDefaultsSnapshotFromConfig } from "../runtime/agentDefaults.js";
+import { agentSessionLifecycleSnapshotFromConfig } from "../runtime/agentSessionLifecycle.js";
+import { SessionLifecycleSweeper } from "./sessionLifecycleSweeper.js";
 import { remoteShareModelEntries } from "../config/providerModels.js";
 import { normalizeProviderForRead } from "../config/providers.js";
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
@@ -628,15 +631,36 @@ export async function startDaemon(args) {
   // outage cannot linger as "active" in the cloud.
   const reconcileAgentPresence = async () => {
     if (!relayConnected) return;
-    const attached = new Set(
-      externalAgentRegistry
-        .list()
-        // The registry retains a run after its process is gone so its
-        // durable facts stay answerable. Membership is knowledge, not
-        // presence: only a row still attached counts as live.
-        .filter((item) => item.attached !== false)
-        .map((item) => item.session_id),
-    );
+    const activeStatuses = new Set([
+      "running",
+      "starting",
+      "waiting_approval",
+      "waiting_input",
+      "waiting_device",
+    ]);
+    const liveAttached = externalAgentRegistry
+      .list({ includeCollaboration: false })
+      // The registry retains a run after its process is gone so its
+      // durable facts stay answerable. Membership is knowledge, not
+      // presence: only a row still attached counts as live.
+      .filter((item) => item.attached !== false);
+    const attached = new Set(liveAttached.map((item) => item.session_id));
+    // Re-publish attachment for still-live processes so a session expired by
+    // the cloud during sleep or a brief network outage (>120s) self-heals on
+    // reconnect instead of staying stuck on `Session disconnected`.
+    for (const item of liveAttached) {
+      if (!activeStatuses.has(String(item.status || ""))) continue;
+      await externalAgentRelayRouter
+        .forwardAttachment(
+          { sessionId: item.session_id, payload: { session: item } },
+          {
+            attached: true,
+            status: item.status,
+            currentStep: item.current_step || null,
+          },
+        )
+        .catch(() => {});
+    }
     try {
       const conversations = agentCatalog
         .listConversations({ limit: 50, includeArchived: false, includeProvisional: true });
@@ -648,7 +672,7 @@ export async function startDaemon(args) {
         ).slice(0, 64);
         if (!sessionId || attached.has(sessionId)) continue;
         const status = String(conversation.status || "");
-        if (!["running", "starting", "waiting_approval", "waiting_input", "waiting_device"].includes(status)) {
+        if (!activeStatuses.has(status)) {
           continue;
         }
         await externalAgentRelayRouter
@@ -848,10 +872,38 @@ export async function startDaemon(args) {
   let authContextTimer = null;
   let compatibilityUpdateTimer = null;
   let deviceNameTimer = null;
+  const sessionLifecycleSweeper = new SessionLifecycleSweeper({
+    registry: externalAgentRegistry,
+    catalog: agentCatalog,
+    runtimeTaskStore,
+    onConversationsDeleted: () => {
+      if (!relayConnected) return null;
+      return syncDeletions({ outgoingOnly: true }).catch((error) => {
+        console.error(`[agent-history] lifecycle deletion sync deferred: ${error.code || error.name}`);
+      });
+    },
+    onSessionForceStopped: (candidate) => {
+      if (!relayConnected) return null;
+      const envelope = buildRuntimeEventEnvelope({
+        sessionId: candidate.sessionId,
+        agentType: candidate.agent,
+        eventType: "session.exited",
+        event: {
+          code: 0,
+          signal: "SIGTERM",
+          reason: "idle_timeout",
+          preserveActivityAt: true,
+        },
+      });
+      if (!envelope) return null;
+      return reportRuntimeEvent(envelope, { stateDir }).catch(() => {});
+    },
+  });
   const shutdown = async (signal, { exitCode = 0 } = {}) => {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(agentDeletionSyncTimer);
+    sessionLifecycleSweeper.stop();
     console.log(`[daemon] received ${signal}, shutting down…`);
     runtimeSupervisor.stop();
     scheduledTaskScheduler.stop();
@@ -1006,6 +1058,8 @@ export async function startDaemon(args) {
         providers: localControlProviderSnapshot(config),
         routes: localControlRouteSnapshot(config),
         agentBudgets: agentBudgetStore.snapshot(),
+        agentDefaults: agentDefaultsSnapshotFromConfig(config),
+        sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
         compatibility: sessionManager.compatibilityStatus(),
       },
       { stateDir },
@@ -1162,6 +1216,7 @@ export async function startDaemon(args) {
     }
   }, 15_000);
   agentDeletionSyncTimer.unref?.();
+  sessionLifecycleSweeper.start();
   deviceE2eeRefreshTimer = setInterval(() => {
     if (!relayConnected) return;
     syncDeviceE2eeIdentity().catch((error) => {

@@ -18,6 +18,14 @@ function printRemoteShareStatus(value) {
   console.log(`  transport: ${value.e2eePolicy === "required" ? "trusted-device E2EE required" : "not configured"}`);
 }
 
+function formatWorkspaceReadinessStatus(status) {
+  return ({
+    ready: "ready",
+    requires_local_authorization: "requires local authorization",
+    blocked: "unavailable",
+  })[status] || String(status || "registered").replaceAll("_", " ");
+}
+
 function printRemoteWorkspaces() {
   const catalog = new AgentCatalog({ stateDir: ensureStateDir() });
   try {
@@ -28,7 +36,7 @@ function printRemoteWorkspaces() {
     }
     for (const workspace of workspaces) {
       const readiness = assessRegisteredWorkspaceForUnattended(workspace);
-      console.log(`${workspace.canonical_path} · ${readiness.status}`);
+      console.log(`${workspace.canonical_path} · ${formatWorkspaceReadinessStatus(readiness.status)}`);
       if (!readiness.remote_eligible) console.log(`  ${readiness.action}`);
     }
   } finally {
@@ -89,7 +97,7 @@ async function requestRemoteWorkspace(args) {
   updateCachedCollaborationWorkspace(deviceId, workspace);
   const readiness = workspace.unattended_execution || {};
   console.log(`Remote workspace registered on target: ${workspace.canonical_path || path}`);
-  console.log(`Unattended status: ${readiness.status || "registered"}`);
+  console.log(`Unattended status: ${formatWorkspaceReadinessStatus(readiness.status)}`);
   if (readiness.action) console.log(readiness.action);
 }
 

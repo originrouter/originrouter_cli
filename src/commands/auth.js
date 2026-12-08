@@ -451,16 +451,19 @@ export async function handleLogin(args, {
     console.log(`Device:  ${credential.deviceId}`);
     console.log(`Session: ${credential.sessionId}`);
     console.log(`E2EE key fingerprint: ${e2ee.public_identity.key_id}`);
+    const registrationDetail = registrationError?.message
+      || (registrationError?.code ? String(registrationError.code).replaceAll("_", " ") : "server unavailable");
     console.log(`E2EE:    ${registered
       ? registered.trust_status === "pending"
         ? "waiting for approval in the App"
         : "trusted"
-      : `identity saved locally; registration pending (${registrationError?.code || "server unavailable"})`}`);
-    console.log(`DPoP:    ${dpop.status === "active"
-      ? "key registered"
+      : `identity saved locally; registration pending (${registrationDetail})`}`);
+    const dpopDetail = dpop.status === "active"
+      ? "enabled"
       : dpop.status === "disabled"
-        ? "off"
-        : `not registered (${dpop.code || dpop.status})`}`);
+        ? "disabled"
+        : `not enabled (${String(dpop.code || dpop.status || "unavailable").replaceAll("_", " ")})`;
+    console.log(`Device proof (DPoP): ${dpopDetail}`);
     if (registered?.trust_status === "pending") {
       console.log("Compare this fingerprint with the pending-device entry in the App before approving it.");
     }
@@ -552,7 +555,8 @@ export async function handleLogout(args = []) {
     });
     signedOutThroughControl = true;
   } catch (error) {
-    console.warn(`logout: device registry update failed (${error.code || "unavailable"})`);
+    const detail = error?.message || (error?.code ? String(error.code).replaceAll("_", " ") : "server unreachable");
+    console.warn(`Warning: could not notify the server during sign-out (${detail}). Local credentials will still be cleared.`);
   }
   if (!signedOutThroughControl) {
     const latest = readCodingAuth(stateDir);
@@ -563,7 +567,8 @@ export async function handleLogout(args = []) {
         token: latestStored.refreshToken,
       });
     } catch (error) {
-      console.warn(`logout: remote revocation failed (${error.code || "unavailable"})`);
+      const detail = error?.message || (error?.code ? String(error.code).replaceAll("_", " ") : "server unreachable");
+      console.warn(`Warning: could not revoke the remote sign-in token (${detail}). Local credentials will still be cleared.`);
     }
   }
   discardPendingTelemetryForSession(stateDir, stored.sessionId, stored.accountScope);

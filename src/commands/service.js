@@ -884,8 +884,14 @@ function statusService({ dryRun = false } = {}) {
   const state = readDaemonState();
   if (state?.localApiPort) {
     const host = loopbackDialHost(state.localApiBindAddress || DEFAULT_BIND_ADDRESS);
+    const daemonStatus = ({
+      connected: "connected",
+      reconnecting: "reconnecting to relay",
+      "local-only": "local only (not connected to cloud relay)",
+      starting: "starting",
+    })[state.status] || String(state.status || "unknown").replaceAll("_", " ");
     console.log(`Local API: http://${host}:${state.localApiPort}`);
-    console.log(`Daemon state: ${state.status || "unknown"} updatedAt=${state.updatedAt || "unknown"}`);
+    console.log(`Daemon status: ${daemonStatus} (last updated ${state.updatedAt || "unknown"})`);
   }
 }
 

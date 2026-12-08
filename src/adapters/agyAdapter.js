@@ -13,7 +13,7 @@ import { agentInteractionTimeoutMsFromConfig } from '../config/agentInteractionT
 import { readConfig } from '../persistence/state.js';
 import { agyPermissionPayload } from './agy/permissionPayload.js';
 import { AgyNativeExecutor } from './agy/nativeExecutor.js';
-import { AgyNativeScreen, agyScreenState } from './agy/nativeScreen.js';
+import { AgyNativeScreen, agyNativeConfirmationPanel, agyScreenState } from './agy/nativeScreen.js';
 import { AgyConversationLog, agyConversationRoot, newAgyLogPath } from './agy/conversationLog.js';
 import { agyOption, agySessionArguments, replaceAgyFlags } from './agy/nativeLaunch.js';
 import { loadAgyCatalog, agyLaunchSelection, agyEffortVariants, agyFooterConfiguration, agyNativeMenusSupported } from './agy/nativeCatalog.js';
@@ -87,6 +87,9 @@ export class AgyAdapter extends TerminalAdapter {
     this.model = null; this.busy = false; this.mode = 'unknown'; this.fullyIdle = true;
     this.loadCatalog = loadCatalog; this.models = []; this.epoch = 0; this.messages = [];
     this.questions = new Map(); this.completedQuestions = new Set();
+    this.pendingHookTools = new Map(); this.approvedNativeTools = [];
+    this.nativeConfirmation = null; this.nativeConfirmSeq = 0;
+    this.failedNativeConfirmFingerprints = new Set();
     this.initialMessage = launch.initialMessage?.replace(/\r\n/g, '\n') ?? null;
     this.home = home;
     this.summaryDir = home && join(home, '.gemini', 'antigravity-cli');
@@ -105,6 +108,9 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.nativeSessionId) {
       this.switchTarget = id;
       this.hookServer?.cancelAll('conversation_switched');
+      this.pendingHookTools.clear();
+      this.approvedNativeTools = [];
+      this.clearNativeConfirmation('conversation_switched');
       this.pendingEvents.push({ type: 'agent.session.start', provider: 'agy', sessionId: id, transcriptPath: path });
       return;
     }
@@ -320,8 +326,23 @@ export class AgyAdapter extends TerminalAdapter {
         return epoch === this.epoch && !this.disposed && this.onHook(payload);
       },
       delegateTool: payload => payload.toolCall?.name === 'ask_question',
-      onPermission: (payload, id) => { if (epoch === this.epoch) this.permission(payload.toolCall || {}, id, this.timeoutMs); },
+      onPermission: (payload, id) => {
+        if (epoch !== this.epoch) return;
+        const tool = payload.toolCall || {};
+        const args = tool.args || tool.rawInput || {};
+        this.pendingHookTools.set(id, {
+          id,
+          stepIdx: Number.isInteger(payload.stepIdx) ? payload.stepIdx : null,
+          toolId: tool.id || null,
+          name: String(tool.name || ''),
+          command: String(args.CommandLine || args.command || ''),
+          path: String(args.Path || args.path || args.file_path || args.TargetFile || ''),
+          epoch,
+        });
+        this.permission(tool, id, this.timeoutMs);
+      },
       onCancel: (id, reason) => {
+        this.pendingHookTools.delete(id);
         this.pendingEvents.push({ type: 'agent.permission.resolved', provider: 'agy', callId: id, reason });
         this.updateLocalNotice();
       },
@@ -422,6 +443,11 @@ export class AgyAdapter extends TerminalAdapter {
       }
     }
     if (payload.hookEventName === 'PostToolUse') {
+      this.approvedNativeTools = this.approvedNativeTools.filter(item =>
+        !(item.epoch === this.epoch && (
+          (Number.isInteger(payload.stepIdx) && item.stepIdx === payload.stepIdx)
+          || (payload.toolCall?.id && item.toolId === payload.toolCall.id)
+        )));
       for (const entry of this.questions.values()) if (entry.step === payload.stepIdx && entry.toolId === payload.toolCall?.id) {
         entry.post = payload;
         if (payload.error) this.closeQuestion(entry, false, 'native_question_failed');
@@ -429,6 +455,7 @@ export class AgyAdapter extends TerminalAdapter {
     }
     if (payload.hookEventName === 'Stop') {
       this.busy = !payload.fullyIdle; this.fullyIdle = payload.fullyIdle === true;
+      if (this.fullyIdle) this.approvedNativeTools = [];
       if (payload.error) this.finishCompaction('failed');
       this.pendingEvents.push({ type: payload.error ? 'agent.task.failed' : 'agent.task.complete', provider: 'agy', fullyIdle: payload.fullyIdle,
         ...(payload.error ? { error: String(payload.error).slice(0, 4000) } : {}) });
@@ -471,7 +498,10 @@ export class AgyAdapter extends TerminalAdapter {
     }
     if (state === 'unknown' && this.inFlightMessage?.isCommand) this.inFlightMessage.nativeActivityObserved = true;
     if (state === 'idle' && previousState !== 'idle' && !this.hookServer?.pending.size && !this.questions.size && !this.inFlightMessage) {
-      this.busy = false;
+      if (this.busy) {
+        this.busy = false;
+        this.pendingEvents.push({ type: 'agent.ready', provider: 'agy' });
+      }
     }
     reconcileAgyLocalDraft(this, text);
     this.ready = state === 'idle' && !this.userTyping && !this.inputTransaction;
@@ -479,6 +509,7 @@ export class AgyAdapter extends TerminalAdapter {
         && text.replace(/\s/g, '').includes(this.cwd.replace(/\s/g, ''))) {
       this.trustSubmitted = true; this.executor?.write('\r');
     }
+    this.observeNativeConfirmation(text);
     const footer = agyFooterConfiguration(this.models, text);
     const header = text.split('\n').find(line => /^\s*▀{8}\s+/.test(line));
     const headerModel = header && (Array.isArray(this.models) ? this.models : []).find(m => header.trim().endsWith(m.displayName));
@@ -510,7 +541,7 @@ export class AgyAdapter extends TerminalAdapter {
     if (!nativeId || this.nativeSessionId !== nativeId || !title || /[\x00-\x1f\x7f-\x9f]/.test(title)
         || this.state !== 'idle' || !this.ready || this.busy || this.userTyping || this.disposed
         || this.viewingOtherConversation || this.switchTarget || this.reconfiguring || this.pendingConfiguration || this.inputTransaction
-        || this.inFlightMessage || this.messages.length || this.questions.size || this.hookServer?.pending.size
+        || this.inFlightMessage || this.messages.length || this.questions.size || this.nativeConfirmation || this.hookServer?.pending.size
         || !this.executor || !isCurrent()) return false;
     this.inputTransaction = true;
     try {
@@ -607,7 +638,7 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.ready && !this.models.length && this.catalogEnv && !this.refreshingCatalog && Date.now() - (this.catalogRefreshedAt || 0) > 30000) {
       this.refreshCatalog();
     }
-    if (!this.ready || this.busy || this.userTyping || this.inputTransaction || this.hookServer?.pending.size || this.questions.size) return;
+    if (!this.ready || this.busy || this.userTyping || this.inputTransaction || this.hookServer?.pending.size || this.questions.size || this.nativeConfirmation) return;
     this.pumping = true;
     try {
       if (this.pendingConfiguration && this.fullyIdle && !this.inFlightMessage) {
@@ -763,6 +794,9 @@ export class AgyAdapter extends TerminalAdapter {
     const wasBusy = this.busy;
     this.clearNoticeTimers();
     this.hookServer?.cancelAll();
+    this.pendingHookTools.clear();
+    this.approvedNativeTools = [];
+    this.clearNativeConfirmation('user_interrupted');
     for (const entry of this.questions.values()) {
       entry.done?.(false);
       this.pendingEvents.push({ type: 'agent.permission.resolved', provider: 'agy', callId: entry.id, reason: 'user_interrupted' });
@@ -780,10 +814,233 @@ export class AgyAdapter extends TerminalAdapter {
     const id = payload.interactionId || payload.callId;
     try {
       if (this.completedQuestions.delete(id)) return true;
+      if (this.nativeConfirmation && this.nativeConfirmation.id === id) {
+        const entry = this.nativeConfirmation;
+        const allow = payload.action === 'allow' || ['approved', 'approved_for_session'].includes(payload.decision);
+        return this.applyNativeConfirmation(entry.panel, allow ? 'allow' : 'deny', entry).then(ok => {
+          if (!ok && this.nativeConfirmation === entry) {
+            entry.id = null;
+            this.failedNativeConfirmFingerprints.add(entry.fingerprint);
+          }
+          return ok;
+        });
+      }
       const entry = this.questions.get(id);
       if (entry) return this.answerQuestion(entry, payload);
-      return this.hookServer?.resolve(id, payload.action || (['approved', 'approved_for_session'].includes(payload.decision) ? 'allow' : 'deny')) || false;
+      const action = payload.action || (['approved', 'approved_for_session'].includes(payload.decision) ? 'allow' : 'deny');
+      const toolMeta = this.pendingHookTools.get(id);
+      this.pendingHookTools.delete(id);
+      const resolved = this.hookServer?.resolve(id, action) || false;
+      if (resolved && action === 'allow' && toolMeta) {
+        this.approvedNativeTools.push({ ...toolMeta, approvedAt: Date.now(), consumed: false });
+        if (this.approvedNativeTools.length > 32) this.approvedNativeTools.splice(0, this.approvedNativeTools.length - 32);
+      }
+      return resolved;
     } finally { this.updateLocalNotice(); }
+  }
+  matchApprovedNativeTool(panel) {
+    const now = Date.now();
+    const compact = value => String(value || '').replace(/\s+/g, '');
+    const normalizePath = value => {
+      const trimmed = compact(value);
+      if (trimmed.startsWith('~/') && this.home) return compact(join(this.home, trimmed.slice(2)));
+      return trimmed.startsWith('~/') ? trimmed.slice(1) : trimmed;
+    };
+    const panelCmd = compact(panel.command);
+    const panelPath = normalizePath(panel.filePath);
+    const kindMatches = (name) => {
+      if (panel.kind === 'command') return name === 'run_command';
+      if (panel.kind === 'file_access') return ['read_file', 'write_file', 'edit_file'].includes(name);
+      if (panel.kind === 'file_edit') return ['edit_file', 'write_file'].includes(name);
+      if (panel.kind === 'file_create') return ['write_file', 'edit_file'].includes(name);
+      return true;
+    };
+    for (const entry of this.approvedNativeTools) {
+      if (entry.consumed || entry.epoch !== this.epoch || now - entry.approvedAt > 300_000) continue;
+      if (!kindMatches(entry.name)) continue;
+      if (panelPath) {
+        const entryPath = normalizePath(entry.path);
+        if (!entryPath) continue;
+        if (entryPath !== panelPath && !entryPath.endsWith(panelPath) && !panelPath.endsWith(entryPath)) continue;
+      }
+      if (panelCmd) {
+        const entryCmd = compact(entry.command);
+        if (!entryCmd) continue;
+        const probe = panelCmd.slice(0, 48);
+        const entryProbe = entryCmd.slice(0, 48);
+        if (!entryCmd.includes(probe) && !panelCmd.includes(entryProbe)) continue;
+      }
+      return entry;
+    }
+    return null;
+  }
+  clearNativeConfirmation(reason = 'native_panel_closed', { resolvedNatively = false } = {}) {
+    const current = this.nativeConfirmation;
+    if (!current) return;
+    clearTimeout(current.timer);
+    this.nativeConfirmation = null;
+    if (!current.id) return;
+    if (resolvedNatively) {
+      this.completedQuestions.add(current.id);
+      this.resolveInteraction?.({
+        interactionId: current.id,
+        responseId: `native-${current.id}`,
+        action: 'cancel',
+        decisionSource: 'native_terminal',
+      });
+    }
+    this.pendingEvents.push({ type: 'agent.permission.resolved', provider: 'agy', callId: current.id, reason });
+  }
+  bridgeNativeConfirmation(panel) {
+    if (!this.sessionId || !this.executor || this.disposed) return;
+    const id = `${this.nativeSessionId || this.sessionId}:${this.epoch}:native-confirm-${++this.nativeConfirmSeq}`;
+    const tool = panel.kind === 'command'
+      ? { name: 'run_command', args: { CommandLine: panel.command || panel.body } }
+      : panel.kind === 'file_access'
+        ? { name: 'read_file', args: { Path: panel.filePath } }
+        : panel.kind === 'file_edit'
+          ? { name: 'edit_file', args: { Path: panel.filePath } }
+          : panel.kind === 'file_create'
+            ? { name: 'write_file', args: { Path: panel.filePath } }
+            : { name: 'native_confirmation', args: { prompt: panel.prompt, detail: panel.body } };
+    this.nativeConfirmation = { id, fingerprint: panel.fingerprint, panel, auto: false, applying: false, epoch: this.epoch, timer: null };
+    this.pendingEvents.push(buildInteractionRequest({
+      provider: 'agy',
+      runtime: this.describe().runtime,
+      sessionId: this.sessionId,
+      interactionId: id,
+      source: INTERACTION_SOURCES.PTY,
+      kind: INTERACTION_KINDS.PERMISSION,
+      title: panel.prompt,
+      prompt: panel.reason || panel.filePath || panel.command || 'Review this Antigravity action before continuing.',
+      payload: agyPermissionPayload(tool, this.cwd),
+      containsSecret: toolInputContainsSecret(tool.args || {}),
+      expiresAt: this.timeoutMs > 0 ? Math.floor((Date.now() + this.timeoutMs) / 1000) : null,
+    }));
+  }
+  observeNativeConfirmation(text) {
+    const panel = agyNativeConfirmationPanel(text);
+    if (!panel) {
+      this.failedNativeConfirmFingerprints.clear();
+      if (this.nativeConfirmation && !this.nativeConfirmation.applying) {
+        this.clearNativeConfirmation('answered_on_terminal', { resolvedNatively: true });
+      }
+      return;
+    }
+    if (!this.ownsTerminalInput() || this.reconfiguring || this.disposed || !this.executor) return;
+    if (this.nativeConfirmation?.fingerprint === panel.fingerprint) {
+      this.nativeConfirmation.panel = panel;
+      return;
+    }
+    // Multi-chunk PTY repaints can refine wrapped command/path text during the
+    // 40ms settle window before auto-confirm runs; update in place instead of
+    // cancelling and burning the pending approval match.
+    if (this.nativeConfirmation?.auto && !this.nativeConfirmation.applying && this.nativeConfirmation.panel?.kind === panel.kind) {
+      this.nativeConfirmation.panel = panel;
+      this.nativeConfirmation.fingerprint = panel.fingerprint;
+      return;
+    }
+    if (this.nativeConfirmation) {
+      this.clearNativeConfirmation('native_panel_changed', { resolvedNatively: true });
+    }
+    if (this.failedNativeConfirmFingerprints.has(panel.fingerprint)) return;
+    const matched = this.matchApprovedNativeTool(panel);
+    if (matched) {
+      const entry = { id: null, fingerprint: panel.fingerprint, panel, auto: true, applying: false, epoch: this.epoch, timer: null, retries: 0, matched };
+      this.nativeConfirmation = entry;
+      entry.timer = setTimeout(() => { void this.autoConfirmNativePanel(entry); }, 40);
+      entry.timer.unref?.();
+      return;
+    }
+    this.bridgeNativeConfirmation(panel);
+  }
+  async autoConfirmNativePanel(entry) {
+    if (this.disposed || this.nativeConfirmation !== entry || entry.epoch !== this.epoch || !this.ownsTerminalInput()) return;
+    if (this.inputTransaction || this.reconfiguring) {
+      if (entry.retries < 15) {
+        entry.retries++;
+        entry.timer = setTimeout(() => { void this.autoConfirmNativePanel(entry); }, 100);
+        entry.timer.unref?.();
+        return;
+      }
+      this.nativeConfirmation = null;
+      this.bridgeNativeConfirmation(entry.panel);
+      return;
+    }
+    const current = agyNativeConfirmationPanel(this.screenText);
+    if (!current || current.fingerprint !== entry.fingerprint) {
+      if (this.nativeConfirmation === entry) this.nativeConfirmation = null;
+      return;
+    }
+    // Re-verify the settled modal still matches an unconsumed OriginRouter approval.
+    const matched = this.matchApprovedNativeTool(current);
+    if (!matched) {
+      this.nativeConfirmation = null;
+      this.bridgeNativeConfirmation(current);
+      return;
+    }
+    // If the user already moved the native cursor off option 1 locally, respect
+    // their manual selection instead of overriding it.
+    if (current.options.some(o => o.cursor) && !current.yesOption.cursor) {
+      this.nativeConfirmation = null;
+      this.bridgeNativeConfirmation(current);
+      return;
+    }
+    const ok = await this.applyNativeConfirmation(current, 'allow', entry);
+    if (ok) {
+      matched.consumed = true;
+    } else if (this.nativeConfirmation === entry) {
+      const stillOpen = agyNativeConfirmationPanel(this.screenText);
+      this.nativeConfirmation = null;
+      if (stillOpen && stillOpen.fingerprint === entry.fingerprint) {
+        this.failedNativeConfirmFingerprints.add(entry.fingerprint);
+        this.bridgeNativeConfirmation(stillOpen);
+      }
+    }
+  }
+  async applyNativeConfirmation(initialPanel, action, entry) {
+    if (!this.ownsTerminalInput() || this.inputTransaction || this.reconfiguring || !this.executor || entry.epoch !== this.epoch) return false;
+    const fingerprint = initialPanel.fingerprint;
+    const active = () => !this.disposed && entry.epoch === this.epoch && this.nativeConfirmation === entry && this.ownsTerminalInput();
+    const wait = (test, ms) => this.waitFor(test, ms, active);
+    const write = key => {
+      if (!active()) throw new Error('native_confirmation_no_longer_pending');
+      this.executor.write(key);
+    };
+    this.inputTransaction = true;
+    entry.applying = true;
+    try {
+      const panel = agyNativeConfirmationPanel(this.screenText);
+      if (!panel || panel.fingerprint !== fingerprint) return true;
+      const target = action === 'allow' ? panel.yesOption : panel.noOption;
+      if (!target) return false;
+      const cursor = panel.options.find(o => o.cursor)?.index;
+      if (target.index !== 0 && !Number.isInteger(cursor)) return false;
+      if (Number.isInteger(cursor) && cursor !== target.index) {
+        const key = target.index < cursor ? '\x1b[A' : '\x1b[B';
+        for (let n = 0; n < Math.abs(target.index - cursor); n++) {
+          write(key);
+          const expected = cursor + (target.index < cursor ? -1 : 1) * (n + 1);
+          if (!await wait(() => {
+            const next = agyNativeConfirmationPanel(this.screenText);
+            return next && next.fingerprint === fingerprint && next.options.find(o => o.cursor)?.index === expected;
+          }, 2000)) return false;
+        }
+      }
+      write('\r');
+      const cleared = await wait(() => agyNativeConfirmationPanel(this.screenText)?.fingerprint !== fingerprint, 5000);
+      if (cleared && this.nativeConfirmation === entry) {
+        clearTimeout(entry.timer);
+        this.nativeConfirmation = null;
+      }
+      return cleared;
+    } catch { return false; }
+    finally {
+      entry.applying = false;
+      this.inputTransaction = false;
+      this.flushTransactionTail();
+      if (!this.disposed) this.observeScreen(this.screenText);
+    }
   }
   onInteractionRegistered(request) {
     if (this.completedQuestions.has(request.interactionId)) this.resolveInteraction?.({ interactionId: request.interactionId,
@@ -936,7 +1193,11 @@ export class AgyAdapter extends TerminalAdapter {
   async reconfigure(change) {
     this.reconfiguring = true;
     try {
-      this.hookServer.close(); await this.openBroker();
+      this.hookServer.close();
+      this.pendingHookTools.clear();
+      this.approvedNativeTools = [];
+      this.clearNativeConfirmation('reconfigured');
+      await this.openBroker();
       // Only pass a model id back to the CLI. A footer can carry a display
       // name before the catalog arrives, and a worker id is never a selection.
       const targetModel = change.model || (this.footerSelection ? this.footerSelection.model : this.model);

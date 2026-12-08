@@ -72,9 +72,15 @@ export async function handleCompatibility(args) {
       installed: result.installed === true,
       reason: result.reason || null,
     }, status: compatibilityStatus(stateDir) });
+    const reasonLabels = {
+      not_modified: "no changes available",
+      not_newer: "already on the latest revision",
+      unchanged: "no changes available",
+    };
+    const reasonText = result.reason ? (reasonLabels[result.reason] || String(result.reason).replaceAll("_", " ")) : "";
     console.log(result.installed
       ? `Installed ${result.pack.bundle_id || result.pack.pack_id} revision ${result.pack.revision}. Running gateways reload it automatically.`
-      : `Compatibility patches are current (${result.reason || "unchanged"}).`);
+      : `Compatibility patches are up to date${reasonText ? ` (${reasonText})` : ""}.`);
     return;
   }
   if (action === "rollback") {

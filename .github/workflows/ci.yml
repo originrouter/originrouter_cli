@@ -46,6 +46,7 @@ jobs:
     # Pin Visual Studio 2022 so node-gyp can build native dependencies such
     # as better-sqlite3 when a prebuilt binary is unavailable.
     runs-on: windows-2022
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,6 +61,7 @@ jobs:
       - run: npm run test:update
       - run: node ./tests/spawnCommand.test.js
       - run: node --test ./tests/ptyExecutorWindowsSpawn.test.js
+        timeout-minutes: 5
       - run: npm pack
       - shell: pwsh
         run: npm install --global (Get-ChildItem originrouter-*.tgz | Select-Object -First 1).FullName

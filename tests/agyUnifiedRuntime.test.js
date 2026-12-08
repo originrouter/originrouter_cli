@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync } from 'node:child_process';
 import { agyManagedCommand, agySessionArguments, replaceAgyFlags } from '../src/adapters/agy/nativeLaunch.js';
-import { AgyNativeScreen, agyScreenState } from '../src/adapters/agy/nativeScreen.js';
+import { AgyNativeScreen, agyNativeConfirmationPanel, agyScreenState } from '../src/adapters/agy/nativeScreen.js';
 import { AgyNativeExecutor } from '../src/adapters/agy/nativeExecutor.js';
 import { agyQuestions, questionSelection } from '../src/adapters/agy/nativeQuestions.js';
 import { agyEffortVariants, parseAgyModels, agyFooterConfiguration, agyNativeMenusSupported } from '../src/adapters/agy/nativeCatalog.js';
@@ -118,13 +118,45 @@ test('running transcript rows are not final tool results and ends key on the ste
   const items = agyTranscriptItems(JSON.stringify({ ...row, status: 'DONE', content: 'actual result' }), { includeToolStarts: false });
   assert.equal(items[0].event.callId, 'step-4'); assert.equal(items[0].event.content, 'actual result');
   // Completed planner + result rows share the deterministic step id across
-  // history and live modes; an unmatched tool call keeps its planner id.
+  // history and live modes; an active-tail in-flight tool also carries its
+  // deterministic `step-${planner + 1 + idx}` id so history and live PreToolUse
+  // hooks merge without duplicate running rows, while a superseded unexecuted
+  // tool keeps its planner id and never shifts later turns.
   const planner = { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: {} }, { name: 'edit_file', args: {} }] };
   const history = agyTranscriptItems([planner, { ...row, status: 'DONE', content: 'x' }].map(JSON.stringify).join('\n'));
   const starts = history.filter(i => i.event?.type === 'agent.tool_call.start');
   const end = history.find(i => i.event?.type === 'agent.tool_call.end');
   assert.equal(starts[0].event.callId, 'step-4'); assert.equal(end.event.callId, 'step-4');
-  assert.equal(starts[1].event.callId, 'agy-step-3:tool-1');
+  assert.equal(starts[1].event.callId, 'step-5');
+  const superseded = agyTranscriptItems([
+    planner,
+    { ...row, status: 'DONE', content: 'x' },
+    { step_index: 5, type: 'USER_INPUT', content: '<USER_REQUEST>next</USER_REQUEST>' },
+    { step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] },
+    { step_index: 7, type: 'GENERIC', status: 'DONE', content: 'ok' },
+  ].map(JSON.stringify).join('\n'));
+  const supersededStarts = superseded.filter(i => i.event?.type === 'agent.tool_call.start');
+  const supersededEnds = superseded.filter(i => i.event?.type === 'agent.tool_call.end');
+  assert.deepEqual(supersededStarts.map(i => i.event.callId), ['step-4', 'agy-step-3:tool-1', 'step-7']);
+  assert.deepEqual(supersededEnds.map(i => i.event.callId), ['step-4', 'step-7']);
+});
+
+test('RUNNING generic rows never drift subsequent planner tool callId pairing', () => {
+  const rows = [
+    { step_index: 10, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 99' } }] },
+    { step_index: 11, type: 'GENERIC', status: 'RUNNING', content: '' },
+    { step_index: 12, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'curl health' } }] },
+    { step_index: 13, type: 'GENERIC', status: 'DONE', content: 'HTTP 200' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+      { name: 'run_command', args: { CommandLine: 'curl -X POST' } },
+      { name: 'run_command', args: { CommandLine: 'grep .env' } },
+    ] },
+  ];
+  const items = agyTranscriptItems(rows.map(JSON.stringify).join('\n'));
+  const starts = items.filter(i => i.event?.type === 'agent.tool_call.start').map(i => i.event.callId);
+  const ends = items.filter(i => i.event?.type === 'agent.tool_call.end').map(i => i.event.callId);
+  assert.deepEqual(starts, ['step-11', 'step-13', 'step-15', 'step-16']);
+  assert.deepEqual(ends, ['step-13']);
 });
 
 test('a resumed adapter re-emits nothing, then ends carry the deterministic step id', () => {
@@ -680,4 +712,257 @@ test('readAgyConversationHistory compacts oversized tool outputs and refreshes c
     const refreshed = readAgyConversationHistory(path);
     assert.equal(refreshed.messages.at(-1)?.text, 'follow up');
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('agyNativeConfirmationPanel parses command and file access modals and ignores idle/menu screens', () => {
+  const cmdScreen = [
+    'Command',
+    '────────────────────────────────────────────────────',
+    '',
+    'Reason: Sending HTTP POST requests to remote endpoints can mutate server state.',
+    'Requesting permission for:',
+    '   curl -sS -X POST https://server.example.com/pay/internal/coupon/try-apply',
+    '-H "Content-Type: application/json" -d \'{}\'',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    '  2. Yes, and always allow in this conversation',
+    '  3. Yes, and always allow (Persist to settings.json)',
+    '  4. No, cancel',
+    '',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command · ctrl+r Review',
+    'esc to cancel',
+  ].join('\n');
+  assert.equal(agyScreenState(cmdScreen), 'native_panel');
+  const cmdPanel = agyNativeConfirmationPanel(cmdScreen);
+  assert.ok(cmdPanel);
+  assert.equal(cmdPanel.kind, 'command');
+  assert.equal(cmdPanel.prompt, 'Run this command?');
+  assert.ok(cmdPanel.command.includes('curl -sS -X POST'));
+  assert.equal(cmdPanel.yesOption.number, 1);
+  assert.equal(cmdPanel.yesOption.cursor, true);
+  assert.equal(cmdPanel.noOption.number, 4);
+
+  const fileScreen = [
+    'File access',
+    '────────────────────────────────────────────────────',
+    '',
+    'Read: /Users/dev/.gemini/config/hooks.json',
+    '',
+    'Allow access to this file?',
+    '> 1. Yes, allow access',
+    '  2. No, deny access',
+    '',
+    '  ↑/↓ Navigate · ctrl+r Review',
+    'esc to cancel',
+  ].join('\n');
+  assert.equal(agyScreenState(fileScreen), 'native_panel');
+  const filePanel = agyNativeConfirmationPanel(fileScreen);
+  assert.ok(filePanel);
+  assert.equal(filePanel.kind, 'file_access');
+  assert.equal(filePanel.filePath, '/Users/dev/.gemini/config/hooks.json');
+  assert.equal(filePanel.yesOption.index, 0);
+  assert.equal(filePanel.noOption.index, 1);
+
+  assert.equal(agyNativeConfirmationPanel('>\n────────────\n? for shortcuts'), null);
+  assert.equal(agyNativeConfirmationPanel('Switch Model\n> 1. Gemini'), null);
+  assert.equal(agyNativeConfirmationPanel('Question 1/1: Proceed?\n> 1. Yes\n  2. No'), null);
+});
+
+test('OriginRouter-approved PreToolUse auto-confirms secondary agy native command and file modals with one-shot Yes', async () => {
+  const home = fixture();
+  const a = new AgyAdapter({ home });
+  const writes = [];
+  a.sessionId = 'wrapper';
+  a.nativeSessionId = 'main';
+  a.timeoutMs = 3000;
+  let screenCleared = false;
+  a.executor = {
+    write(key) {
+      writes.push(key);
+      if (key === '\r') {
+        screenCleared = true;
+        a.observeScreen('● Running command...');
+      }
+    },
+  };
+  try {
+    recordAgyConversation(home, 'main');
+    await a.openBroker();
+    const hookReq = fetch(a.hookServer.env.ORIGINROUTER_AGY_HOOK_URL, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + a.hookServer.env.ORIGINROUTER_AGY_HOOK_TOKEN },
+      body: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'main',
+        stepIdx: 280,
+        toolCall: {
+          id: 'tc-280',
+          name: 'run_command',
+          args: { BypassSandbox: true, CommandLine: 'curl -sS -X POST https://server.example.com/pay/internal/coupon/try-apply -d "{}"' },
+        },
+      }),
+    }).then(r => r.json());
+    assert.ok(await a.waitFor(() => a.hookServer.pending.has('main:tc-280')));
+    assert.equal(a.resolvePermission({ interactionId: 'main:tc-280', action: 'allow' }), true);
+    assert.equal((await hookReq).decision, 'auto_approve');
+    // Drain the hook interaction events before simulating the secondary native TUI modal.
+    a.scanStructuredEvents();
+
+    const secondaryModal = [
+      'Command',
+      '────────────────────────────────────────────────────',
+      'Reason: Sending HTTP POST requests can mutate remote state.',
+      'Requesting permission for:',
+      '   curl -sS -X POST https://server.example.com/pay/internal/coupon/try-apply',
+      '-d "{}"',
+      '',
+      'Run this command?',
+      '> 1. Yes, run command',
+      '  2. Yes, and always allow in this conversation',
+      '  3. Yes, and always allow (Persist to settings.json)',
+      '  4. No, cancel',
+      'esc to cancel',
+    ].join('\n');
+    a.observeScreen(secondaryModal);
+    assert.ok(await a.waitFor(() => screenCleared, 2000));
+    // Must only press Enter on option 1 (one-shot Yes), never arrow down to 2/3.
+    assert.deepEqual(writes, ['\r']);
+    assert.equal(a.nativeConfirmation, null);
+    assert.equal(a.scanStructuredEvents().some(e => e.type === 'agent.interaction.requested'), false);
+  } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test('unmatched native confirmation modal bridges to App and supports App deny and local terminal resolution', async () => {
+  const a = new AgyAdapter();
+  const writes = [];
+  const resolvedLocal = [];
+  a.sessionId = 'wrapper';
+  a.nativeSessionId = 'main';
+  a.epoch = 1;
+  a.timeoutMs = 3000;
+  a.resolveInteraction = payload => resolvedLocal.push(payload);
+  let cursor = 0;
+  const renderFileModal = () => [
+    'File access',
+    '────────────────────────────────────────────────────',
+    'Read: /Users/dev/.gemini/config/hooks.json',
+    '',
+    'Allow access to this file?',
+    `${cursor === 0 ? '>' : ' '} 1. Yes, allow access`,
+    `${cursor === 1 ? '>' : ' '} 2. No, deny access`,
+    'esc to cancel',
+  ].join('\n');
+  a.executor = {
+    write(key) {
+      writes.push(key);
+      if (key === '\x1b[B') { cursor = Math.min(1, cursor + 1); a.observeScreen(renderFileModal()); }
+      else if (key === '\x1b[A') { cursor = Math.max(0, cursor - 1); a.observeScreen(renderFileModal()); }
+      else if (key === '\r') { a.observeScreen('● Denied file access'); }
+    },
+  };
+  try {
+    a.observeScreen(renderFileModal());
+    const card = a.scanStructuredEvents().find(e => e.type === 'agent.interaction.requested');
+    assert.ok(card);
+    assert.equal(card.source, 'pty');
+    assert.equal(card.kind, 'permission');
+    assert.equal(card.title, 'Allow access to this file?');
+    assert.equal(card.payload.tool, 'Read');
+    assert.equal(card.payload.tool_input.file_path, '/Users/dev/.gemini/config/hooks.json');
+
+    // Denying from App moves cursor from option 1 to option 2 (No) and presses Enter.
+    assert.equal(await a.resolvePermission({ interactionId: card.interactionId, action: 'deny' }), true);
+    assert.deepEqual(writes, ['\x1b[B', '\r']);
+    assert.equal(a.nativeConfirmation, null);
+
+    // If answered directly on the local terminal instead, the bridged App card closes cleanly.
+    cursor = 0;
+    a.observeScreen(renderFileModal());
+    const card2 = a.scanStructuredEvents().find(e => e.type === 'agent.interaction.requested');
+    assert.ok(card2);
+    a.observeScreen('● Continuing...');
+    assert.equal(a.nativeConfirmation, null);
+    assert.ok(resolvedLocal.some(r => r.interactionId === card2.interactionId && r.decisionSource === 'native_terminal'));
+  } finally { a.cleanup(); }
+});
+
+test('multi-chunk PTY repaints and tilde/wrapped file paths do not burn OriginRouter approval or fall back to duplicate App cards', async () => {
+  const home = fixture();
+  const a = new AgyAdapter({ home });
+  const writes = [];
+  a.sessionId = 'wrapper';
+  a.nativeSessionId = 'main';
+  a.timeoutMs = 3000;
+  let cleared = false;
+  a.executor = {
+    write(key) {
+      writes.push(key);
+      if (key === '\r') {
+        cleared = true;
+        a.observeScreen('● Reading file...');
+      }
+    },
+  };
+  try {
+    recordAgyConversation(home, 'main');
+    await a.openBroker();
+    const fullPath = join(home, '.gemini', 'config', 'hooks.json');
+    const hookReq = fetch(a.hookServer.env.ORIGINROUTER_AGY_HOOK_URL, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + a.hookServer.env.ORIGINROUTER_AGY_HOOK_TOKEN },
+      body: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'main',
+        stepIdx: 12,
+        toolCall: { id: 'tc-12', name: 'read_file', args: { Path: fullPath } },
+      }),
+    }).then(r => r.json());
+    assert.ok(await a.waitFor(() => a.hookServer.pending.has('main:tc-12')));
+    assert.equal(a.resolvePermission({ interactionId: 'main:tc-12', action: 'allow' }), true);
+    assert.equal((await hookReq).decision, 'auto_approve');
+    a.scanStructuredEvents();
+
+    // Chunk 1: abbreviated tilde path; Chunk 2 (5ms later): wrapped path repaint.
+    a.observeScreen([
+      'File access',
+      '────────────────────────────────────',
+      'Read: ~/.gemini/config/hooks.json',
+      '',
+      'Allow access to this file?',
+      '> 1. Yes, allow access',
+      '  2. No, deny access',
+    ].join('\n'));
+    await delay(5);
+    a.observeScreen([
+      'File access',
+      '────────────────────────────────────',
+      `Read: ${fullPath.slice(0, 20)}`,
+      `  ${fullPath.slice(20)}`,
+      '',
+      'Allow access to this file?',
+      '> 1. Yes, allow access',
+      '  2. No, deny access',
+      'esc to cancel',
+    ].join('\n'));
+    assert.ok(await a.waitFor(() => cleared, 2000));
+    assert.deepEqual(writes, ['\r']);
+    assert.equal(a.scanStructuredEvents().some(e => e.type === 'agent.interaction.requested'), false);
+
+    // Code diff content containing `Path: foo` must not hijack filePath on Accept this file edit?
+    const diffScreen = [
+      'Edit file: src/config.js',
+      '────────────────────────────────────',
+      '  10   // Path: unrelated-comment',
+      '+ 11   const ok = true;',
+      '',
+      'Accept this file edit?',
+      '> 1. Yes, accept this change',
+      '  2. No, reject this change',
+    ].join('\n');
+    const diffPanel = agyNativeConfirmationPanel(diffScreen);
+    assert.ok(diffPanel);
+    assert.equal(diffPanel.kind, 'file_edit');
+    assert.equal(diffPanel.filePath, '');
+  } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
 });

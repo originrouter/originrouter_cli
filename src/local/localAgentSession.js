@@ -87,6 +87,7 @@ import {
 } from "../runtime/agentAutonomyPolicy.js";
 import { AiApprovalReviewer } from "../runtime/aiApprovalReviewer.js";
 import { inheritedPermissionConfiguration, resolveAgentAutonomyConfiguration, resumedPermissionConfiguration } from "../runtime/agentAutonomyConfiguration.js";
+import { agentDefaultsFromConfig, resolveDefaultAgentAutonomy } from "../runtime/agentDefaults.js";
 import {
   aiReviewPolicyFromEnvironment,
 } from "../runtime/aiReviewPolicy.js";
@@ -100,6 +101,7 @@ import {
   resolveAgentDetailProfile,
 } from "../runtime/agentDetailProfile.js";
 import { LocalAgentBridgeClient } from "./localAgentBridgeClient.js";
+import { TurnStateTracker, isSessionActivityEvent } from "./turnStateTracker.js";
 import { createTerminalOutputPump } from "./terminalOutputPump.js";
 import {
   conversationAlreadyOpenMessage,
@@ -397,14 +399,34 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     ? resumedPermissionConfiguration(agent, requestedResumeId, { stateDir })
     : null;
   const adoptedPermission = inheritedPermission || resumePermission;
+  const hasExplicitAutonomy = Boolean(
+    options.autonomyProfile
+    || (options.autonomyAllowedScopes || []).length
+    || options.approvalPolicyReference,
+  );
+  const deviceDefaultPermission = autonomySupported && !adoptedPermission && !hasExplicitAutonomy
+    ? resolveDefaultAgentAutonomy(localConfig, {
+        stateDir,
+        deviceId: options.device || localConfig?.deviceId || "",
+        cwd,
+        workspaceId: options.workspaceId || "",
+      })
+    : null;
+  if (deviceDefaultPermission?.warning) {
+    process.stderr.write(`[originrouter] ${deviceDefaultPermission.warning}\n`);
+  }
   let autonomyAllowedScopes = autonomySupported
-    ? normalizeAutonomyScopes(options.autonomyAllowedScopes)
+    ? (deviceDefaultPermission
+        ? deviceDefaultPermission.allowedScopes
+        : normalizeAutonomyScopes(options.autonomyAllowedScopes))
     : [];
   let autonomyProfile = autonomySupported
-    ? normalizeAutonomyProfile(
-        options.autonomyProfile ||
-          (autonomyAllowedScopes.length ? "custom" : "manual"),
-      )
+    ? (deviceDefaultPermission
+        ? deviceDefaultPermission.profile
+        : normalizeAutonomyProfile(
+            options.autonomyProfile ||
+              (autonomyAllowedScopes.length ? "custom" : "manual"),
+          ))
     : "manual";
   // The session's model is a snapshot pinned at birth, not a pointer at the
   // device route: a session with none yet — a fresh one, or a stored session
@@ -417,12 +439,16 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   });
   let approvalPolicy = adoptedPermission
     ? adoptedPermission.approvalPolicy
-    : autonomySupported && autonomyProfile === "custom" && options.approvalPolicyReference
-      ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
-      : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.approvalPolicy
+      : autonomySupported && autonomyProfile === "custom" && options.approvalPolicyReference
+        ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
+        : null;
   let aiReviewPolicy = adoptedPermission
     ? adoptedPermission.aiReviewPolicy
-    : autonomySupported && autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
+    : deviceDefaultPermission
+      ? deviceDefaultPermission.aiReviewPolicy
+      : autonomySupported && autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
   if (adoptedPermission) {
     autonomyProfile = adoptedPermission.profile;
     autonomyAllowedScopes = adoptedPermission.allowedScopes;
@@ -436,6 +462,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       "warning: native Codex uses its native approval policy; " +
         "unattended settings are ignored. Use `originrouter codex-terminal`.\n",
     );
+  } else if (!autonomySupported && !adoptedPermission) {
+    const configuredDefault = agentDefaultsFromConfig(localConfig).permissionProfile;
+    if (configuredDefault && configuredDefault !== "manual") {
+      process.stderr.write(
+        `[originrouter] note: native Codex uses its own approval policy; device default '${configuredDefault}' applies to \`originrouter codex-terminal\` or App launches.\n`,
+      );
+    }
   }
   const signalHandlers = new Map();
 
@@ -481,7 +514,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   let permissionEdited = false;
   const tryAdoptPermissionForConversation = (nativeId) => {
     if (permissionEdited || adoptedPermission || options.autonomyProfile
-        || (options.autonomyAllowedScopes || []).length || !autonomySupported) return;
+        || (options.autonomyAllowedScopes || []).length
+        || options.approvalPolicyReference || !autonomySupported) return;
     const saved = resumedPermissionConfiguration(agent, nativeId, { stateDir: relayAccount.stateDir });
     if (!saved) return;
     autonomyProfile = saved.profile;
@@ -598,9 +632,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     agentTitle = found;
     return agentTitle;
   };
+  const turnTracker = new TurnStateTracker();
   const runtimeReporter = createRuntimeEventReporter({
     sessionId,
     agentType: agent,
+    getTurnState: () => turnTracker.snapshot(),
     // Read lazily: `nativeSessionId` is filled in later (the CLI's own session
     // frame, or an `agent.session.start` from the provider), and every report
     // after that should carry it.
@@ -663,6 +699,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     lastAgentPreview: "",
   };
   let activityLastAt = sessionStartedAt;
+  let idleTimeoutStop = false;
   let catalogSyncTail = Promise.resolve({ ok: true, skipped: true });
   let syncCatalog = () => Promise.resolve({ ok: false, skipped: true });
   const sendTransientEvent = async (event) => {
@@ -674,11 +711,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         resolvedProvider?.model,
       source: providerSource,
     });
-    const transientEvent = {
+    const transientEvent = turnTracker.stampEvent({
       ...event,
       eventId: event.eventId || `ate_${randomUUID()}`,
       createdAt: event.createdAt || Math.floor(Date.now() / 1000),
-    };
+    });
     if (transientEvent.type === "agent.session_id" && transientEvent.sessionId) {
       // The transcript scanner reports the conversation id it is reading.
       // After a `/resume` that is the new conversation, so it goes through
@@ -690,7 +727,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         return;
       }
     }
-    activityLastAt = transientEvent.createdAt || activityLastAt;
+    if (isSessionActivityEvent(transientEvent)) {
+      activityLastAt = transientEvent.createdAt || activityLastAt;
+    }
     updateAgentActivitySnapshot(activitySnapshot, transientEvent);
     recentEvents.push(transientEvent);
     if (recentEvents.length > 100) {
@@ -713,25 +752,28 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const interactions = new PendingInteractionRegistry({
     onRequested: async (request) => {
       adapter.onInteractionRegistered?.(request);
+      const stampedRequest = turnTracker.stampEvent(request);
       await Promise.all([
-        send("agent.interaction.requested", request),
-        report("agent.event", { event: request }),
-        localAgentBridge?.sendEvent(request),
+        send("agent.interaction.requested", stampedRequest),
+        report("agent.event", { event: stampedRequest }),
+        localAgentBridge?.sendEvent(stampedRequest),
       ]);
     },
     onResult: async (result) => {
-      const event = {
+      const event = turnTracker.stampEvent({
         type: "agent.interaction.result",
         ...result,
-      };
+      });
       await Promise.all([
-        send("agent.interaction.result", result),
+        send("agent.interaction.result", event),
         localAgentBridge?.sendEvent(event),
         report("agent.event", {
           event: {
             type: `agent.interaction.${result.status}`,
             interactionId: result.interactionId,
             reason: result.reason,
+            turn_state: event.turn_state,
+            turn_seq: event.turn_seq,
           },
         }),
       ]);
@@ -1191,11 +1233,12 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       clearTimeout(signalFallbackTimer);
       signalFallbackTimer = null;
     }
+    const terminalStatus = (idleTimeoutStop || signal) ? "stopped" : code === 0 ? "completed" : "failed";
     // Official agy already persisted its transcript. Detach its control
     // channel before cloud reporting can spend the process-exit budget;
     // otherwise the App can retain an attached row for a dead ACP process.
     if (nativeCatalog) {
-      nativeCatalog.finishSession(sessionId, { status: signal ? 'stopped' : code === 0 ? 'completed' : 'failed',
+      nativeCatalog.finishSession(sessionId, { status: terminalStatus,
         exitCode: code, exitSignal: signal });
     }
     if (agent === 'agy' && !handoverStarted) await drainStructuredEvents().catch(() => {});
@@ -1205,8 +1248,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       const bridge = localAgentBridge;
       await bridge.sendEvent({ type: 'session.exited', provider: agent,
         runtime: requestedRuntime || 'agy-pty', sessionId, code: code ?? null, signal: signal ?? null,
+        ...(idleTimeoutStop ? { reason: 'idle_timeout', preserveActivityAt: true } : {}),
         ...(handover ? { handover } : {}) });
-      await bridge.close(signal ? 'stopped' : code === 0 ? 'completed' : 'failed');
+      await bridge.close(terminalStatus);
       localAgentBridge = null;
     }
     // Publish the terminal conversation status FIRST, before the cleanup
@@ -1230,14 +1274,28 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     // timeout each, so an unreachable relay would let the terminal sync
     // outlive the 1.5 s exit race and get killed anyway. Cap it well inside
     // that budget: a late "running" row is worse than no retry.
-    await Promise.race([
-      syncCatalog(signal ? "stopped" : code === 0 ? "completed" : "failed"),
+    // Start the bounded catalog sync right away without blocking local bridge
+    // delivery or the runtime `session.exited` report: previously `syncCatalog`
+    // ran sequentially for up to 1.2s before `report("session.exited")` inside
+    // a 1.5s exit timer, starving the exit report so clean `/exit` / Ctrl+C
+    // runs fell back to `Session disconnected` in the cloud.
+    const catalogSyncPromise = Promise.race([
+      syncCatalog(terminalStatus),
       new Promise((resolve) => setTimeout(resolve, 1200)),
     ]).catch(() => ({ ok: false }));
 
     await drainStructuredEvents().catch(() => {});
     await interactions.cancelAll("session_stopped");
     cleanup();
+    turnTracker.terminate();
+    const reportExitPromise = Promise.race([
+      report("session.exited", {
+        code,
+        signal,
+        ...(idleTimeoutStop ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
+      }),
+      new Promise((resolve) => setTimeout(resolve, 1200)),
+    ]).catch(() => ({ ok: false }));
     // The process's own end, told to the device's event tail.
     //
     // The App's transcript reads the tail, and the tail used to stop at the
@@ -1258,9 +1316,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       sessionId,
       code: code ?? null,
       signal: signal ?? null,
+      ...(idleTimeoutStop ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
       ...(handover ? { handover } : {}),
     });
-    await localAgentBridge?.close(signal ? "stopped" : "completed");
+    await localAgentBridge?.close(terminalStatus);
     localAgentBridge = null;
     const exitedAt = new Date().toISOString();
     try {
@@ -1270,10 +1329,12 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       console.error(`[session-log] ${error.message}`);
     }
     send("session.exited", { code, signal });
-    await report("session.exited", { code, signal });
+    await Promise.allSettled([catalogSyncPromise, reportExitPromise]);
     await telemetry.uploader?.flush().catch(() => {});
     telemetry.queue.close();
-    activityLastAt = exitedAt;
+    if (!idleTimeoutStop) {
+      activityLastAt = exitedAt;
+    }
   };
 
   // Refuse to open a conversation that is already running.
@@ -1601,19 +1662,28 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       else finishChildExit(result);
     },
     onError: (error) => {
-      send("session.error", { message: error.message });
-      report("session.error", { message: error.message });
-      // The same fact, into the tail the App reads. The relay frame and the
-      // server's report both go to the cloud; the App's transcript reads the
-      // device's own tail, and without this the runtime's death was a thing
-      // the cloud knew and the transcript did not.
-      void localAgentBridge?.sendEvent({
+      const stampedError = turnTracker.stampEvent({
         type: "session.error",
         provider: agent,
         runtime: metadata?.runtime ?? null,
         sessionId,
         message: error.message,
       });
+      send("session.error", {
+        message: error.message,
+        turn_state: stampedError.turn_state,
+        turn_seq: stampedError.turn_seq,
+      });
+      report("session.error", {
+        message: error.message,
+        turn_state: stampedError.turn_state,
+        turn_seq: stampedError.turn_seq,
+      });
+      // The same fact, into the tail the App reads. The relay frame and the
+      // server's report both go to the cloud; the App's transcript reads the
+      // device's own tail, and without this the runtime's death was a thing
+      // the cloud knew and the transcript did not.
+      void localAgentBridge?.sendEvent(stampedError);
       // Same ordering rule as the adapter notices: the pump may still hold a
       // TUI frame, so flush before a raw stderr line reaches the same screen.
       writeLocalErrorLine(error.message);
@@ -1650,7 +1720,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     nativeConfig: useNativeConfig,
     executor: started.executor,
     pid: started.pid,
-    startedBy: "local-wrapper",
+    startedBy: process.env.ORIGINROUTER_MANAGED_AGENT === "1" ? "app-remote" : "local-wrapper",
+    managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
   });
   // A resumed session already carries a name — the agent wrote it into its
   // transcript the last time it ran — so the row that announces the session
@@ -1674,6 +1745,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   localAgentBridge = new LocalAgentBridgeClient({
     stateDir,
     sessionId,
+    turnTracker,
     onConnectionChange: (connected) => {
       relayViaDaemon = connected;
     },
@@ -1683,6 +1755,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       }
       if (payload?.type === 'agent.device_tool.approval') return deviceToolApproval?.start(payload) ?? false;
       if (payload?.type === 'agent.device_tool.cancel') return deviceToolApproval?.cancel(payload.requestId) ?? false;
+      if (payload?.type === 'session.stop' && payload?.reason === 'idle_timeout') {
+        idleTimeoutStop = true;
+      }
       if (['terminal.interrupt', 'session.stop'].includes(payload?.type)) deviceToolApproval?.close();
       let applied;
       let agentCommandCtx = null;
@@ -1811,7 +1886,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     } : {}),
     permissionProfile: autonomyProfile,
     permissionRevision: permissionState.revision,
-    startedBy: "local-wrapper",
+    startedBy: process.env.ORIGINROUTER_MANAGED_AGENT === "1" ? "app-remote" : "local-wrapper",
+    managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
     mode: initialModeStatus.mode,
     modeControl: initialModeStatus.modeControl,
     availableModes: modeList,
@@ -1864,6 +1940,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   stopSessionHeartbeat = startAgentSessionHeartbeat({
     sessionId,
     ...relayAccount,
+    getTurnState: () => turnTracker.snapshot(),
   });
 
   const requestSignalShutdown = (signal) => {
@@ -1928,7 +2005,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       // derived runtime tag — "codex-app-server" for Codex app-server
       // sessions, null otherwise. Existing schema field.
       runtime,
-      startedBy: "local-wrapper",
+      startedBy: process.env.ORIGINROUTER_MANAGED_AGENT === "1" ? "app-remote" : "local-wrapper",
+      managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
       startedAt: sessionStartedAt,
       status: "running",
     });

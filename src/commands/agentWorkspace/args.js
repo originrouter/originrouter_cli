@@ -2,6 +2,7 @@ import {
   normalizeCoordinator,
   normalizeWorkspaceMode,
 } from "../../collaboration/workspaceModes.js";
+import { findCommand } from "../commandCatalog.js";
 
 const FORWARDED_FLAGS = new Set([
   "--detach",
@@ -54,7 +55,17 @@ export function parseAgentWorkspaceArgs(argv = []) {
       index += 1;
       continue;
     }
-    if (item.startsWith("-")) throw new Error(`Unknown Agent Workspace option '${item}'.`);
+    if (item.startsWith("-")) {
+      const candidate = item.replace(/^-+/, "").split("=")[0];
+      if (candidate && findCommand(candidate)) {
+        throw new Error(
+          `Unknown option '${item}'. Did you mean \`originrouter ${candidate}\`? Run \`originrouter --help\` to see available commands.`,
+        );
+      }
+      throw new Error(
+        `Unknown option '${item}'. Run \`originrouter --help\` to see available commands and options.`,
+      );
+    }
     objective.push(item);
     index += 1;
   }

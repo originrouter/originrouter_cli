@@ -1,4 +1,5 @@
 import { permissionStateForResume, resolvePersistedPermissionConfiguration } from "../runtime/agentAutonomyConfiguration.js";
+import { agentDefaultsFromConfig } from "../runtime/agentDefaults.js";
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +14,9 @@ import { isCodexAppServerAvailable } from "../adapters/codex/appServerClient.js"
 import { detectClaudeAgentSdkAvailability, detectCliAvailability } from "../utils/detect.js";
 import { normalizeAgentEffort } from "../runtime/agentEffort.js";
 import { agyManagedCommand } from '../adapters/agy/nativeLaunch.js';
+import { findLiveAgySession } from '../adapters/agy/conversationLog.js';
+import { findLiveClaudeSession } from '../local/claudeLiveSessions.js';
+import { liveThreadLockHolder } from '../local/threadLock.js';
 import {
   deployApprovalPolicyBundle,
   readApprovalPolicy,
@@ -55,6 +59,7 @@ export class ManagedAgentSupervisor {
     reportLaunchingFn = null,
     agentBudgetStore = null,
     spawnFn = spawn,
+    findLiveConversationHolderFn = null,
     nodePath = process.execPath,
     binPath = fileURLToPath(new URL("../../bin/originrouter.js", import.meta.url)),
   }) {
@@ -66,12 +71,41 @@ export class ManagedAgentSupervisor {
     this.reportLaunchingFn = reportLaunchingFn;
     this.agentBudgetStore = agentBudgetStore;
     this.spawnFn = spawnFn;
+    this.findLiveConversationHolderFn = findLiveConversationHolderFn;
     this.nodePath = nodePath;
     this.binPath = binPath;
     this.launches = new Map();
     this.pendingLaunches = new Map();
     this.capabilityRead = null;
     this.capabilityReadExpiresAt = 0;
+  }
+
+  _findLiveConversationHolder({ conversationId = "", agentType = "", nativeSessionId = "" } = {}) {
+    if (typeof this.findLiveConversationHolderFn === "function") {
+      return this.findLiveConversationHolderFn({ conversationId, agentType, nativeSessionId });
+    }
+    const registryHolder = this.registry?.findActiveSessionByConversation?.({
+      conversationId,
+      agentType,
+      nativeSessionId,
+    });
+    if (registryHolder) return registryHolder;
+    const nativeId = safeText(nativeSessionId, 191);
+    if (!nativeId) return null;
+    try {
+      const lockHolder = liveThreadLockHolder(nativeId);
+      if (lockHolder) return lockHolder;
+    } catch {}
+    try {
+      if (agentType === "claude") {
+        const claudeHolder = findLiveClaudeSession(nativeId);
+        if (claudeHolder) return claudeHolder;
+      } else if (agentType === "agy") {
+        const agyHolder = findLiveAgySession(nativeId);
+        if (agyHolder) return agyHolder;
+      }
+    } catch {}
+    return null;
   }
 
   launchCapabilities() {
@@ -182,8 +216,11 @@ export class ManagedAgentSupervisor {
       try {
         const bundle = payload.policyBundle || payload.policy_bundle;
         const policyId = safeText(payload.policyId || payload.policy_id, 64);
+        const bundledId = safeText(bundle?.id || bundle?.content?.id || "", 64);
         approvalPolicy = savedPermission?.policyBundle
           ? resolvePersistedPermissionConfiguration(savedPermission).approvalPolicy
+          : (policyId === "protected" || bundledId === "protected")
+            ? readApprovalPolicy("protected", { stateDir: ensureStateDir() })
           : bundle
           ? deployApprovalPolicyBundle(bundle, { stateDir: ensureStateDir() })
           : policyId
@@ -208,7 +245,17 @@ export class ManagedAgentSupervisor {
       }
     }
     if (permissionProfile === "ai_review") {
-      aiReviewPolicy = aiReviewPolicyFromPayload(payload, { required: true });
+      const inlinePolicy = aiReviewPolicyFromPayload(payload, { required: false });
+      if (inlinePolicy) {
+        aiReviewPolicy = inlinePolicy;
+      } else {
+        const deviceDefaults = agentDefaultsFromConfig(readConfig());
+        if (deviceDefaults.permissionProfile === "ai_review" && deviceDefaults.aiReviewPolicy) {
+          aiReviewPolicy = deviceDefaults.aiReviewPolicy;
+        } else {
+          aiReviewPolicy = aiReviewPolicyFromPayload(payload, { required: true });
+        }
+      }
     }
     if (!workspaceReference) {
       throw launchError("WORKSPACE_REQUIRED", "A trusted workspace is required.");
@@ -337,6 +384,23 @@ export class ManagedAgentSupervisor {
           "RESUME_WORKSPACE_MISMATCH",
           "The requested conversation belongs to a different workspace.",
         );
+      }
+      // Single-writer guard: never spawn a duplicate `--resume` process while
+      // a live TUI or managed run already holds this conversation/native thread
+      // on this device (otherwise two writers interleave into the same native
+      // transcript file).
+      const activeHolder = this._findLiveConversationHolder({
+        conversationId: resumeConversationId,
+        agentType: agent,
+        nativeSessionId,
+      });
+      if (activeHolder) {
+        const error = launchError(
+          "CONVERSATION_ALREADY_ACTIVE",
+          "This conversation is already running on this device.",
+        );
+        if (activeHolder.sessionId) error.activeSessionId = activeHolder.sessionId;
+        throw error;
       }
       conversationId = resumeConversationId;
       nativeConfig ||= resumeConversation.runs?.[0]?.native_config === 1;

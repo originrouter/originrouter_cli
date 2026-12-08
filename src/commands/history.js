@@ -129,8 +129,11 @@ function renderEvidence(item, index) {
     .filter(Boolean).join(" · ");
   console.log(`\n${index + 1}. ${item.title || "Agent conversation"}  ${confidenceLabel(item)}`);
   if (identity) console.log(`   ${identity}`);
-  console.log(`   ${dateTime(item.occurred_at)}${metadata.status ? ` · ${metadata.status}` : ""}`);
-  if (reasons.length) console.log(`   Match: ${reasons.join(", ")}`);
+  const statusLabel = metadata.status ? String(metadata.status).replaceAll("_", " ") : "";
+  console.log(`   ${dateTime(item.occurred_at)}${statusLabel ? ` · ${statusLabel}` : ""}`);
+  if (reasons.length) {
+    console.log(`   Match: ${reasons.map((item) => String(item).replaceAll("_", " ")).join(", ")}`);
+  }
   if (excerpt) console.log(`   “${String(excerpt).replace(/\s+/g, " ").slice(0, 300)}”`);
   console.log(`   ID: ${locator.conversation_id || item.source_id}`);
 }

@@ -348,25 +348,33 @@ function projectRuntimeEvent({ eventType, event, summary, riskLevel }) {
   }
   if (eventType === "session.exited") {
     const signal = String(event?.signal ?? "").trim().toUpperCase();
+    const stoppedByIdleTimeout = String(event?.reason ?? "").trim() === "idle_timeout";
     const stoppedBySignal = ["SIGHUP", "SIGINT", "SIGTERM", "1", "2", "15"]
       .includes(signal);
-    const succeeded = Number(event?.code ?? 0) === 0 && !event?.signal;
+    const stopped = stoppedByIdleTimeout || stoppedBySignal;
+    const succeeded = !stopped && Number(event?.code ?? 0) === 0 && !event?.signal;
     return {
       // A process ending is a session lifecycle fact, not evidence that a
       // user-requested task produced a result. Task completion is projected
       // below from the structured Agent event and is the only completion that
       // may become a user notification.
       eventType: "session_terminated",
-      status: stoppedBySignal ? "stopped" : succeeded ? "completed" : "failed",
-      summary: stoppedBySignal
-        ? "Agent session stopped"
-        : succeeded
-          ? "Agent session completed"
-          : "Agent session exited with an error",
-      detail: event?.signal
-        ? `signal=${compactText(event.signal, 32)}`
-        : `exit_code=${Number(event?.code ?? 1)}`,
-      currentStep: stoppedBySignal ? "Stopped" : succeeded ? "Completed" : "Failed",
+      status: stopped ? "stopped" : succeeded ? "completed" : "failed",
+      summary: stoppedByIdleTimeout
+        ? "Agent session stopped due to inactivity"
+        : stoppedBySignal
+          ? "Agent session stopped"
+          : succeeded
+            ? "Agent session completed"
+            : "Agent session exited with an error",
+      detail: stoppedByIdleTimeout
+        ? (event?.signal
+          ? `reason=idle_timeout, signal=${compactText(event.signal, 32)}`
+          : "reason=idle_timeout")
+        : event?.signal
+          ? `signal=${compactText(event.signal, 32)}`
+          : `exit_code=${Number(event?.code ?? 1)}`,
+      currentStep: stopped ? "Stopped" : succeeded ? "Completed" : "Failed",
     };
   }
   if (eventType === "session.error") {

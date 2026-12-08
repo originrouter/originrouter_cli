@@ -130,6 +130,58 @@ export function formatPtySpawnError(error, { command, targetCommand, platform = 
   return error;
 }
 
+// Work around an upstream node-pty@1.1.0 Windows ConPTY handle leak:
+// When a ConPTY child exits naturally, WindowsPtyAgent._cleanUpProcess()
+// destroys `_outSocket` (emitting `exit`) but never disposes
+// `_conoutSocketWorker` (a worker_threads.Worker holding an open named-pipe
+// net.Server) and never destroys `_inSocket`. Both stay ref'd on the event
+// loop, hanging non-process.exit() callers (like `node --test`) and leaking
+// threads/fds in long-running daemons.
+export function disposeWindowsConptyResources(terminal) {
+  const agent = terminal?._agent;
+  if (!agent) return false;
+
+  let cleaned = false;
+
+  if (agent._closeTimeout) {
+    clearTimeout(agent._closeTimeout);
+    agent._closeTimeout = null;
+    cleaned = true;
+  }
+
+  const conout = agent._conoutSocketWorker;
+  if (conout) {
+    if (conout._drainTimeout) {
+      clearTimeout(conout._drainTimeout);
+      conout._drainTimeout = null;
+    }
+    conout._isDisposed = true;
+    const worker = conout._worker;
+    if (worker && typeof worker.terminate === "function") {
+      try { worker.unref?.(); } catch {}
+      try { Promise.resolve(worker.terminate()).catch(() => {}); } catch {}
+      cleaned = true;
+    } else if (typeof conout.dispose === "function") {
+      try { conout.dispose(); } catch {}
+      cleaned = true;
+    }
+  }
+
+  for (const socket of [agent._inSocket, agent._outSocket]) {
+    if (socket && typeof socket.destroy === "function" && !socket.destroyed) {
+      try {
+        if (typeof socket.on === "function" && socket.listenerCount?.("error") === 0) {
+          socket.on("error", () => {});
+        }
+        socket.destroy();
+      } catch {}
+      cleaned = true;
+    }
+  }
+
+  return cleaned;
+}
+
 export class PtyExecutor {
   constructor({ forceKillMs } = {}) {
     this.terminal = null;
@@ -190,14 +242,16 @@ export class PtyExecutor {
       disableNestedPtyOutputPostprocessing(this.terminal);
     }
 
-    this.terminal.onData((data) => onOutput(data));
-    this.terminal.onExit((event) => {
+    const terminal = this.terminal;
+    terminal.onData((data) => onOutput(data));
+    terminal.onExit((event) => {
       this._exited = true;
       this._inputGeneration += 1;
       if (this._stopTimer) { clearTimeout(this._stopTimer); this._stopTimer = null; }
+      disposeWindowsConptyResources(terminal);
       onExit?.({ code: event.exitCode, signal: event.signal });
     });
-    this.terminal.on("error", (error) => onError?.(error));
+    terminal.on("error", (error) => onError?.(error));
 
     return {
       pid: this.terminal.pid,
@@ -234,8 +288,15 @@ export class PtyExecutor {
   stop() {
     this._inputGeneration += 1;
     const terminal = this.terminal;
+    if (this._exited) {
+      disposeWindowsConptyResources(terminal);
+      return;
+    }
     const pid = terminal?.pid;
-    if (!terminal || !Number.isInteger(pid) || pid <= 0) return;
+    if (!terminal || !Number.isInteger(pid) || pid <= 0) {
+      disposeWindowsConptyResources(terminal);
+      return;
+    }
 
     if (this._stopTimer) { clearTimeout(this._stopTimer); this._stopTimer = null; }
 

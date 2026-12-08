@@ -8,9 +8,11 @@ import { fileURLToPath } from "node:url";
 
 import { cachedUpdateStatus, checkForUpdate, resolveNpmLatestUrl, updateCheckIsDue } from "../src/update/checker.js";
 import {
+  forceStopUpdateActivity,
   inspectUpdateActivity,
   installLatestVersion,
   refreshInstalledService,
+  reopenStoppedUpdateActivity,
   rollbackManagedUpdate,
   runInstaller,
   stopInstalledService,
@@ -37,7 +39,17 @@ import {
   updateLockPath,
   writeUpdateState,
 } from "../src/update/state.js";
-import { handleStartupUpdate, handleUpdateCommand, refreshCompletionAfterUpdate } from "../src/commands/update.js";
+import {
+  formatDeferredUpdateLines,
+  handleStartupUpdate,
+  handleUpdateCommand,
+  isUnattendedSessionLaunch,
+  refreshCompletionAfterUpdate,
+} from "../src/commands/update.js";
+import { parseAgentWorkspaceArgs } from "../src/commands/agentWorkspace/args.js";
+import { AgentCatalog } from "../src/persistence/agentCatalog.js";
+import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
+import { ManagedAgentSupervisor } from "../src/daemon/managedAgentSupervisor.js";
 import { VERSION } from "../src/constants.js";
 
 const root = mkdtempSync(join(tmpdir(), "originrouter-update-test-"));
@@ -174,6 +186,48 @@ try {
   }
   assert.equal(failedStartup.continue, true);
   assert.match(failedStartup.error.message, /simulated install failure/);
+
+  // Sessions the daemon spawns for the App must never run update logic — an
+  // auto-mode install would end the process before the session even starts.
+  assert.equal(isUnattendedSessionLaunch({
+    argv: ["node", "originrouter.js", "claude-sdk"],
+    env: { ORIGINROUTER_MANAGED_AGENT: "1" },
+  }), true);
+  assert.equal(isUnattendedSessionLaunch({
+    argv: ["node", "originrouter.js", "codex-app-server", "--originrouter-session", "abc"],
+    env: {},
+  }), true);
+  assert.equal(isUnattendedSessionLaunch({
+    argv: ["node", "originrouter.js", "claude"],
+    env: {},
+  }), false);
+
+  const unattendedDir = join(root, "unattended-startup");
+  writeUpdateState(unattendedDir, {
+    latest_version: "9.9.9",
+    last_checked_at: checkedAt.toISOString(),
+  });
+  const oldManagedEnv = process.env.ORIGINROUTER_MANAGED_AGENT;
+  process.env.ORIGINROUTER_MANAGED_AGENT = "1";
+  let unattendedPrompted = false;
+  let unattendedInstalled = false;
+  let unattended;
+  try {
+    unattended = await handleStartupUpdate({
+      stateDir: unattendedDir,
+      config: { updates: { mode: "auto" } },
+      installContext: npmContext,
+      promptFn: async () => { unattendedPrompted = true; return "update"; },
+      installFn: async () => { unattendedInstalled = true; return { updated: true }; },
+    });
+  } finally {
+    if (oldManagedEnv === undefined) delete process.env.ORIGINROUTER_MANAGED_AGENT;
+    else process.env.ORIGINROUTER_MANAGED_AGENT = oldManagedEnv;
+  }
+  assert.equal(unattended.continue, true);
+  assert.equal(unattended.unattended, true);
+  assert.equal(unattendedPrompted, false);
+  assert.equal(unattendedInstalled, false);
 
   const installDir = join(root, "install");
   writeUpdateState(installDir, {
@@ -1133,6 +1187,574 @@ try {
   }
 } finally {
   rmSync(completionHome, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable deferred copy, `--force` stop + auto-reopen, and option hints
+// ---------------------------------------------------------------------------
+{
+  // 1. Human-readable deferred messages never leak raw snake_case reason codes
+  //    and always tell the user the exact `--force` command to proceed.
+  const idleLines = formatDeferredUpdateLines({
+    reason: "active_managed_agent",
+    activity_details: {
+      managed_agents: [{
+        session_id: "sess_bg",
+        agent_type: "claude",
+        title: "Refactor auth",
+        status: "running",
+        turn_state: "idle",
+        idle: true,
+        managed_headless: true,
+        pid: 4242,
+      }],
+    },
+  });
+  assert.match(idleLines.join("\n"), /still open \(idle\)/);
+  assert.match(idleLines.join("\n"), /claude — "Refactor auth" \(idle, background, PID 4242\)/);
+  assert.match(idleLines.join("\n"), /originrouter update --force/);
+  assert.doesNotMatch(idleLines.join("\n"), /active_managed_agent/);
+
+  const rollbackLines = formatDeferredUpdateLines({
+    reason: "active_collaboration",
+    activity_details: {
+      collaborations: [{ run_id: "col_1", title: "Release audit", state: "executing" }],
+    },
+  }, { action: "rollback" });
+  assert.match(rollbackLines.join("\n"), /Rollback paused: 1 collaboration run is currently in progress/);
+  assert.match(rollbackLines.join("\n"), /originrouter update rollback --force/);
+  assert.doesNotMatch(rollbackLines.join("\n"), /active_collaboration/);
+
+  const unknownLines = formatDeferredUpdateLines({ reason: "daemon_activity_unknown" });
+  assert.match(unknownLines.join("\n"), /did not respond in time/);
+  assert.match(unknownLines.join("\n"), /originrouter update --force/);
+  assert.doesNotMatch(unknownLines.join("\n"), /daemon_activity_unknown/);
+
+  // 2. Unknown flag resembling a top-level command suggests the right command
+  //    instead of printing "Unknown Agent Workspace option".
+  assert.throws(
+    () => parseAgentWorkspaceArgs(["--update"]),
+    /Unknown option '--update'\. Did you mean `originrouter update`\?/,
+  );
+  assert.throws(
+    () => parseAgentWorkspaceArgs(["--upgrade"]),
+    /Unknown option '--upgrade'\. Did you mean `originrouter upgrade`\?/,
+  );
+
+  // 3. `or update --force` stops active agents + pauses collaborations, installs,
+  //    refreshes service, auto-reopens background sessions, resumes collaborations,
+  //    and gives manual resume commands for interactive terminal sessions.
+  const forceDir = mkdtempSync(join(tmpdir(), "originrouter-update-force-"));
+  try {
+    const pkgDir = join(forceDir, "pkg");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "0.7.0" }));
+    writeApiToken(forceDir, "f".repeat(64));
+    writeFileSync(join(forceDir, "daemon.state.json"), JSON.stringify({ pid: process.pid, localApiPort: 7437 }));
+    writeUpdateState(forceDir, {
+      latest_version: "9.9.9",
+      last_checked_at: new Date().toISOString(),
+      last_failure_kind: "lock_contention",
+    });
+
+    const installContext = {
+      method: "npm",
+      command: "npm",
+      args: ["install", "--global", "@originrouter/cli@latest"],
+      command_string: "npm install -g @originrouter/cli@latest",
+      writable: true,
+      package_root: pkgDir,
+      package_json_path: join(pkgDir, "package.json"),
+    };
+
+    // Check `update status` renders human-readable failure kind instead of raw snake_case.
+    const statusOut = [];
+    const origLogStatus = console.log;
+    console.log = (line) => statusOut.push(line);
+    try {
+      await handleUpdateCommand(["status"], { stateDir: forceDir, config: {}, installContext });
+    } finally {
+      console.log = origLogStatus;
+    }
+    assert.match(statusOut.join("\n"), /Last update failure: another update was already running/);
+    assert.doesNotMatch(statusOut.join("\n"), /lock_contention/);
+
+    // Live daemon state with 1 background agent (omitting managed_headless/pid to test
+    // 0.7.0 catalog enrichment fallback!), 1 interactive terminal agent, and 1 collaboration.
+    const apiCalls = [];
+    let bgStopped = false;
+    let termStopped = false;
+    const mockFetch = async (url, init = {}) => {
+      const method = (init.method || "GET").toUpperCase();
+      const body = init.body ? JSON.parse(init.body) : null;
+      apiCalls.push({ method, url, body });
+      if (url.includes("registry.npmjs.org")) {
+        return { ok: true, json: async () => ({ version: "9.9.9" }) };
+      }
+      const pathname = new URL(url).pathname;
+      if (method === "GET" && pathname === "/sessions") {
+        return { ok: true, json: async () => ({ sessions: [] }) };
+      }
+      if (method === "GET" && pathname === "/agent/local/sessions") {
+        return {
+          ok: true,
+          json: async () => ({
+            sessions: [
+              {
+                session_id: "sess_bg_1",
+                conversation_id: "conv_bg_1",
+                native_session_id: "native_bg_1",
+                agent_type: "claude",
+                title: "Background Fix",
+                status: bgStopped ? "stopped" : "running",
+                turn_state: "idle",
+                workspace_path: "/tmp/ws-bg",
+                model_source: "device",
+              },
+              {
+                session_id: "sess_term_1",
+                conversation_id: "conv_term_1",
+                native_session_id: "native_term_1",
+                agent_type: "codex",
+                title: "Terminal Session",
+                status: termStopped ? "stopped" : "running",
+                turn_state: "running",
+                started_by: "local-wrapper",
+                managed_headless: false,
+                workspace_path: "/tmp/ws-term",
+              },
+            ],
+          }),
+        };
+      }
+      if (method === "GET" && url.includes("/agent/catalog/conversations/conv_bg_1")) {
+        return {
+          ok: true,
+          json: async () => ({
+            conversation: {
+              conversation_id: "conv_bg_1",
+              workspace_id: "ws_bg_1",
+              native_session_id: "native_bg_1",
+              runs: [{ originrouter_session_id: "sess_bg_1", started_by: "app-remote", pid: 8888, native_config: 1 }],
+            },
+          }),
+        };
+      }
+      if (method === "GET" && url.includes("/collaboration/local/runs")) {
+        return {
+          ok: true,
+          json: async () => ({
+            runs: [{ run_id: "col_9", title: "Release QA", state: "executing" }],
+          }),
+        };
+      }
+      if (method === "POST" && url.includes("/agent/local/sessions/sess_bg_1/stop")) {
+        bgStopped = true;
+        return { ok: true, json: async () => ({ accepted: true }) };
+      }
+      if (method === "POST" && url.includes("/agent/local/sessions/sess_term_1/stop")) {
+        termStopped = true;
+        return { ok: true, json: async () => ({ accepted: true }) };
+      }
+      if (method === "POST" && url.includes("/collaboration/local/runs/col_9/pause")) {
+        return { ok: true, json: async () => ({ run: { run_id: "col_9", state: "paused" } }) };
+      }
+      if (method === "POST" && url.includes("/collaboration/local/runs/col_9/resume")) {
+        return { ok: true, json: async () => ({ run: { run_id: "col_9", state: "executing" } }) };
+      }
+      if (method === "POST" && url.endsWith("/agent/local/launch")) {
+        return { ok: true, json: async () => ({ launch: { sessionId: body.sessionId, pid: 9999 } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    };
+
+    // First, without `--force`, update is paused with clear explanation & `--force` command.
+    const deferredOut = [];
+    const origLogDeferred = console.log;
+    console.log = (line) => deferredOut.push(line);
+    try {
+      const deferred = await handleUpdateCommand([], {
+        stateDir: forceDir,
+        config: {},
+        installContext,
+        fetchFn: mockFetch,
+        serviceInstalledFn: () => true,
+      });
+      assert.equal(deferred.updated, false);
+      assert.equal(deferred.reason, "active_managed_agent");
+      assert.equal(deferred.activity_details.managed_agents.length, 2);
+    } finally {
+      console.log = origLogDeferred;
+    }
+    assert.match(deferredOut.join("\n"), /2 managed Agent sessions \(active\), 1 collaboration run still open/);
+    assert.match(deferredOut.join("\n"), /collaboration: Release QA \(executing\)/);
+    assert.match(deferredOut.join("\n"), /originrouter update --force/);
+    assert.doesNotMatch(deferredOut.join("\n"), /active_managed_agent/);
+
+    // Now, with `--force`, update stops both agents, pauses collaboration, installs,
+    // refreshes service, auto-reopens ONLY the background agent, and resumes collaboration.
+    const forcedOut = [];
+    const origLogForced = console.log;
+    console.log = (line) => forcedOut.push(line);
+    try {
+      const forced = await handleUpdateCommand(["--force"], {
+        stateDir: forceDir,
+        config: {},
+        installContext,
+        fetchFn: mockFetch,
+        serviceInstalledFn: () => true,
+        refreshServiceFn: async () => {},
+        spawnFn: () => {
+          const child = new EventEmitter();
+          child.stderr = new EventEmitter();
+          writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "9.9.9" }));
+          setImmediate(() => child.emit("exit", 0, null));
+          return child;
+        },
+      });
+      assert.equal(forced.updated, true);
+      assert.equal(forced.forced, true);
+      assert.equal(forced.reopened_agents.length, 1);
+      assert.equal(forced.reopened_agents[0].conversation_id, "conv_bg_1");
+      assert.equal(forced.manual_reopen_agents.length, 1);
+      assert.equal(forced.manual_reopen_agents[0].agent_type, "codex");
+      assert.equal(forced.resumed_collaborations.length, 1);
+      assert.equal(forced.resumed_collaborations[0].run_id, "col_9");
+    } finally {
+      console.log = origLogForced;
+    }
+
+    const launchCall = apiCalls.find((call) => call.method === "POST" && call.url.endsWith("/agent/local/launch"));
+    assert.ok(launchCall, "background managed agent must be reopened via /agent/local/launch");
+    assert.equal(launchCall.body.agentType, "claude");
+    assert.equal(launchCall.body.workspaceId, "ws_bg_1");
+    assert.equal(launchCall.body.resumeConversationId, "conv_bg_1");
+    assert.equal(launchCall.body.nativeSessionId, "native_bg_1");
+    assert.equal(launchCall.body.inheritPermission, true);
+    assert.equal(launchCall.body.provider, undefined, "resumed reopen must not pass provider (avoids INVALID_PROVIDER on native_config)");
+    assert.equal(launchCall.body.startedBy, "update-reopen");
+
+    const forcedText = forcedOut.join("\n");
+    assert.match(forcedText, /Reopened 1 background Agent session:/);
+    assert.match(forcedText, /Background Fix/);
+    assert.match(forcedText, /Stopped 1 interactive terminal session/);
+    assert.match(forcedText, /cd \/tmp\/ws-term && originrouter codex resume native_term_1/);
+    assert.match(forcedText, /Resumed 1 paused collaboration run\./);
+
+    // 3b. `or update --help` shows usage without installing; unknown flags reject cleanly.
+    const helpOut = [];
+    const origLogHelp = console.log;
+    console.log = (line) => helpOut.push(line);
+    try {
+      await handleUpdateCommand(["--help"], { stateDir: forceDir, config: {}, installContext });
+    } finally {
+      console.log = origLogHelp;
+    }
+    assert.match(helpOut.join("\n"), /--force, -f/);
+    await assert.rejects(
+      handleUpdateCommand(["--bogus-flag"], { stateDir: forceDir, config: {}, installContext }),
+      /Unknown option '--bogus-flag' for `originrouter update`/,
+    );
+
+    // 3c. When service restart fails after `--force`, background sessions land in
+    //     reopen_failed_agents instead of being mislabeled as interactive terminal sessions.
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "0.7.0" }));
+    writeUpdateState(forceDir, { installed_version: null, last_result: null, latest_version: "9.9.9" });
+    const restartFailed = await installLatestVersion({
+      stateDir: forceDir,
+      config: {},
+      installContext,
+      force: true,
+      fetchFn: async (url) => {
+        if (url.includes("registry.npmjs.org")) return { ok: true, json: async () => ({ version: "9.9.9" }) };
+        const pathname = new URL(url).pathname;
+        if (pathname === "/agent/local/sessions") {
+          return {
+            ok: true,
+            json: async () => ({
+              sessions: [{
+                session_id: "sess_bg_only",
+                agent_type: "claude",
+                title: "BG",
+                status: "running",
+                managed_headless: true,
+                workspace_path: "/tmp/ws-bg",
+              }],
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({ sessions: [], runs: [] }) };
+      },
+      serviceInstalledFn: () => true,
+      refreshServiceFn: async () => { throw new Error("systemctl start failed"); },
+      forceStopActivityFn: async () => ({
+        stopped_agents: [{ session_id: "sess_bg_only", agent_type: "claude", title: "BG", reopenable: true, workspace_path: "/tmp/ws-bg" }],
+        stopped_sessions: [],
+        paused_collaborations: [{ run_id: "col_fail", title: "Collab" }],
+        remaining_agents: [],
+      }),
+      spawnFn: () => {
+        const child = new EventEmitter();
+        child.stderr = new EventEmitter();
+        writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "9.9.9" }));
+        setImmediate(() => child.emit("exit", 0, null));
+        return child;
+      },
+    });
+    assert.equal(restartFailed.updated, true);
+    assert.equal(restartFailed.reopen_failed_agents.length, 1);
+    assert.equal(restartFailed.manual_reopen_agents.length, 0);
+    assert.equal(restartFailed.resume_failed_collaborations.length, 1);
+
+    // 3d. Reopen waits for a new daemon PID when expectNewDaemon is true, and
+    //     deduplicates duplicate stopped entries sharing the same conversation_id.
+    let pollCount = 0;
+    const reopenLaunches = [];
+    writeFileSync(join(forceDir, "daemon.state.json"), JSON.stringify({ pid: 999999, localApiPort: 7437 }));
+    const dedupedReopen = await reopenStoppedUpdateActivity({
+      stateDir: forceDir,
+      previousDaemonPid: 999999,
+      expectNewDaemon: true,
+      readyTimeoutMs: 500,
+      pollIntervalMs: 1,
+      progressStream: null,
+      sleepFn: async () => {
+        pollCount += 1;
+        if (pollCount === 2) {
+          writeFileSync(join(forceDir, "daemon.state.json"), JSON.stringify({ pid: process.pid, localApiPort: 7437 }));
+        }
+      },
+      fetchFn: async (url, init = {}) => {
+        const method = (init.method || "GET").toUpperCase();
+        if (method === "POST" && url.endsWith("/agent/local/launch")) {
+          const body = JSON.parse(init.body);
+          reopenLaunches.push(body);
+          return { ok: true, json: async () => ({ launch: { sessionId: body.sessionId, pid: 7777 } }) };
+        }
+        return { ok: true, json: async () => ({ sessions: [] }) };
+      },
+      stopped: {
+        stopped_agents: [
+          {
+            session_id: "sess_dup_1",
+            conversation_id: "conv_dup",
+            native_session_id: "nat_dup",
+            agent_type: "claude",
+            title: "Same Conv",
+            reopenable: true,
+            workspace_id: "ws_dup",
+            workspace_path: "/tmp/ws-dup",
+          },
+          {
+            session_id: "sess_dup_2",
+            conversation_id: "conv_dup",
+            native_session_id: "nat_dup",
+            agent_type: "claude",
+            title: "Same Conv",
+            reopenable: true,
+            workspace_id: "ws_dup",
+            workspace_path: "/tmp/ws-dup",
+          },
+        ],
+        paused_collaborations: [],
+      },
+    });
+    assert.equal(pollCount >= 2, true, "must wait until daemon.state.json transitions off previousDaemonPid");
+    assert.equal(reopenLaunches.length, 1, "must not launch duplicate sessions for the same conversation_id");
+    assert.equal(dedupedReopen.reopened_agents.length, 1);
+
+    // 3e. Real in-process contract verification: AgentCatalog + ExternalAgentRegistry
+    //     + ManagedAgentSupervisor.start() accepts the exact payload built by
+    //     reopenStoppedUpdateActivity() with native_config=1 and resumes cleanly.
+    const realStateDir = join(forceDir, "real-integration");
+    const realWorkspaceDir = join(forceDir, "real-workspace");
+    mkdirSync(realStateDir, { recursive: true });
+    mkdirSync(realWorkspaceDir, { recursive: true });
+    writeApiToken(realStateDir, "e".repeat(64));
+    writeFileSync(join(realStateDir, "daemon.state.json"), JSON.stringify({ pid: process.pid, localApiPort: 7437 }));
+    const catalog = new AgentCatalog({ stateDir: realStateDir });
+    try {
+      const trustedWs = catalog.trustWorkspace(realWorkspaceDir, { deviceId: "dev_real" });
+      const registry = new ExternalAgentRegistry({ catalog });
+      registry.register({
+        sessionId: "sess_real_old",
+        conversationId: "conv_real_1",
+        runId: "run_real_1",
+        agent: "claude",
+        runtime: "claude-sdk",
+        title: "Real Background Session",
+        deviceId: "dev_real",
+        cwd: trustedWs.canonical_path,
+        pid: 43210,
+        nativeSessionId: "claude_nat_real_1",
+        nativeConfig: true,
+        startedBy: "app-remote",
+        managed: true,
+      });
+      const projected = registry.list({ includeCollaboration: false });
+      assert.equal(projected.length, 1);
+      assert.equal(projected[0].managed_headless, true);
+      assert.equal(projected[0].workspace_id, trustedWs.workspace_id);
+      assert.equal(projected[0].pid, 43210);
+
+      const spawnedArgs = [];
+      const supervisor = new ManagedAgentSupervisor({
+        catalog,
+        registry,
+        deviceId: "dev_real",
+        deviceName: "TestMac",
+        relayUrl: "https://relay.example",
+        spawnFn: (_node, args) => {
+          spawnedArgs.push(args);
+          const child = new EventEmitter();
+          child.pid = 54321;
+          child.stderr = new EventEmitter();
+          child.unref = () => {};
+          setImmediate(() => child.emit("spawn"));
+          return child;
+        },
+      });
+      const realReopen = await reopenStoppedUpdateActivity({
+        stateDir: realStateDir,
+        progressStream: null,
+        stopped: {
+          stopped_agents: [{
+            ...projected[0],
+            reopenable: true,
+            native_config: true,
+          }],
+          paused_collaborations: [],
+        },
+        fetchFn: async (url, init = {}) => {
+          const method = (init.method || "GET").toUpperCase();
+          const pathname = new URL(url).pathname;
+          if (method === "GET" && pathname === "/agent/local/sessions") {
+            return { ok: true, json: async () => ({ sessions: registry.list({ includeCollaboration: false }) }) };
+          }
+          if (method === "POST" && pathname === "/agent/local/launch") {
+            const launch = await supervisor.start(JSON.parse(init.body));
+            return { ok: true, json: async () => ({ launch }) };
+          }
+          return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+        },
+      });
+      assert.equal(realReopen.reopen_failed_agents.length, 0, JSON.stringify(realReopen.reopen_failed_agents));
+      assert.equal(realReopen.reopened_agents.length, 1);
+      assert.equal(spawnedArgs.length, 1);
+      assert.ok(spawnedArgs[0].includes("--resume"), "reopened supervisor process must receive --resume");
+      assert.ok(spawnedArgs[0].includes("claude_nat_real_1"));
+      assert.ok(spawnedArgs[0].includes("--native-config"));
+    } finally {
+      catalog.close();
+    }
+
+    // 4. Stuck agent fallback: kills PID and unregisters if session.stop is ignored.
+    const killed = [];
+    let unregistered = false;
+    const stuckStop = await forceStopUpdateActivity({
+      stateDir: forceDir,
+      activity: {
+        daemon_running: true,
+        active: true,
+        reason: "active_managed_agent",
+        details: {
+          sessions: [],
+          collaborations: [],
+          managed_agents: [{
+            session_id: "sess_stuck",
+            agent_type: "claude",
+            title: "Stuck",
+            status: "running",
+            turn_state: "running",
+            pid: 55555,
+            managed_headless: true,
+            workspace_path: "/tmp/ws-stuck",
+          }],
+        },
+      },
+      fetchFn: async (url, init = {}) => {
+        if ((init.method || "GET").toUpperCase() === "POST" && url.includes("/unregister")) {
+          unregistered = true;
+          return { ok: true, json: async () => ({ status: "stopped" }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            sessions: [{ session_id: "sess_stuck", status: "running" }],
+          }),
+        };
+      },
+      sleepFn: async () => {},
+      killFn: (pid, signal) => {
+        killed.push([pid, signal]);
+        return true;
+      },
+      stopTimeoutMs: 0,
+      pollIntervalMs: 0,
+      progressStream: null,
+    });
+    assert.deepEqual(killed, [[55555, "SIGTERM"]]);
+    assert.equal(unregistered, true);
+    assert.deepEqual(stuckStop.remaining_agents, []);
+
+    // 5. Failed install after `--force` stop still attempts best-effort reopen.
+    let reopenedAfterFailure = false;
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "0.7.0" }));
+    writeUpdateState(forceDir, {
+      installed_version: null,
+      last_result: null,
+      latest_version: "9.9.9",
+    });
+    await assert.rejects(
+      installLatestVersion({
+        stateDir: forceDir,
+        config: {},
+        installContext,
+        force: true,
+        fetchFn: async (url) => {
+          if (url.includes("registry.npmjs.org")) {
+            return { ok: true, json: async () => ({ version: "9.9.9" }) };
+          }
+          if (url.endsWith("/agent/local/sessions")) {
+            return {
+              ok: true,
+              json: async () => ({
+                sessions: [{
+                  session_id: "sess_bg_fail",
+                  agent_type: "claude",
+                  status: "running",
+                  managed_headless: true,
+                  workspace_path: "/tmp/ws-bg",
+                }],
+              }),
+            };
+          }
+          return { ok: true, json: async () => ({ sessions: [], runs: [] }) };
+        },
+        serviceInstalledFn: () => false,
+        forceStopActivityFn: async () => ({
+          stopped_agents: [{ session_id: "sess_bg_fail", agent_type: "claude", reopenable: true, workspace_path: "/tmp/ws-bg" }],
+          stopped_sessions: [],
+          paused_collaborations: [],
+          remaining_agents: [],
+        }),
+        reopenActivityFn: async () => {
+          reopenedAfterFailure = true;
+          return { reopened_agents: [], reopen_failed_agents: [], manual_reopen_agents: [], resumed_collaborations: [], resume_failed_collaborations: [] };
+        },
+        spawnFn: () => {
+          const child = new EventEmitter();
+          child.stderr = new EventEmitter();
+          setImmediate(() => child.emit("exit", 1, null));
+          return child;
+        },
+      }),
+      (error) => error.code === "UPDATE_INSTALL_FAILED",
+    );
+    assert.equal(reopenedAfterFailure, true, "failed --force update should attempt to reopen stopped background agents");
+  } finally {
+    rmSync(forceDir, { recursive: true, force: true });
+  }
 }
 
 console.log("update tests ok");

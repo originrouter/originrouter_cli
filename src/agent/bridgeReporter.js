@@ -9,6 +9,7 @@ import { getStateDir } from "../persistence/state.js";
 import { DEFAULT_ORIGINROUTER_CONTROL_BASE_URL } from "../config/providerRoutes.js";
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { accessTokenFor, OAUTH_RESOURCES } from "../runtime/authContract.js";
+import { normalizeTurnSeq, normalizeTurnState } from "../local/turnStateTracker.js";
 import {
   compactText,
   projectRuntimeEvent,
@@ -142,6 +143,8 @@ export function buildRuntimeEventEnvelope({
   const projected = projectRuntimeEvent({ eventType, event, summary, riskLevel });
   if (!projected) return null;
   const native = safeText(nativeSessionId, 191);
+  const turnState = normalizeTurnState(event?.turn_state ?? event?.turnState);
+  const turnSeq = normalizeTurnSeq(event?.turn_seq ?? event?.turnSeq);
   return {
     session_id: safeText(sessionId, 64),
     agent_type: safeText(agentType, 32),
@@ -196,6 +199,12 @@ export function buildRuntimeEventEnvelope({
     ...(publicAutonomyStatus(event) ? {
       autonomy_status: publicAutonomyStatus(event),
     } : {}),
+    ...(turnState && turnSeq > 0 ? { turn_state: turnState, turn_seq: turnSeq } : {}),
+    ...(event?.preserveActivityAt === true
+      || event?.preserve_activity_at === true
+      || event?.reason === "idle_timeout"
+      ? { preserve_activity_at: true }
+      : {}),
     sequence: Math.max(0, Number.parseInt(String(sequence || 0), 10) || 0),
     client_event_id: safeText(clientEventId, 96),
   };
@@ -216,6 +225,7 @@ export function createRuntimeEventReporter({
   telemetryQueue = null,
   telemetryUploader = null,
   telemetryContext = null,
+  getTurnState = null,
 } = {}) {
   if (!enabled) {
     return {
@@ -232,6 +242,7 @@ export function createRuntimeEventReporter({
   // completed task, while still allowing real structured turn results to
   // notify the user.
   let taskActive = false;
+  let lastReportedTurnSeq = 0;
   let activeDirectRootTaskId = "";
 
   const sendWithRetry = async (payload) => {
@@ -251,6 +262,23 @@ export function createRuntimeEventReporter({
   };
 
   const report = (eventType, extra = {}) => {
+    const rawEventObj = eventType === "agent.event" ? extra.event : extra;
+    let eventForEnvelope = rawEventObj;
+    if (
+      typeof getTurnState === "function"
+      && (!rawEventObj || typeof rawEventObj !== "object" || !normalizeTurnSeq(rawEventObj.turn_seq ?? rawEventObj.turnSeq))
+    ) {
+      const snapshot = getTurnState();
+      const snapState = normalizeTurnState(snapshot?.turnState ?? snapshot?.turn_state);
+      const snapSeq = normalizeTurnSeq(snapshot?.turnSeq ?? snapshot?.turn_seq);
+      if (snapState && snapSeq > 0) {
+        eventForEnvelope = {
+          ...(rawEventObj && typeof rawEventObj === "object" ? rawEventObj : {}),
+          turn_state: snapState,
+          turn_seq: snapSeq,
+        };
+      }
+    }
     const payload = buildRuntimeEventEnvelope({
       sessionId,
       agentType,
@@ -264,7 +292,7 @@ export function createRuntimeEventReporter({
       deviceName,
       workspaceDisplayPath,
       eventType,
-      event: eventType === "agent.event" ? extra.event : extra,
+      event: eventForEnvelope,
       riskLevel: extra.riskLevel,
       summary: extra.summary,
       sequence: sequence + 1,
@@ -373,8 +401,9 @@ export function createRuntimeEventReporter({
     }
     if (payload.event_type === "agent.task.started") {
       // Launching a runtime and receiving the provider's structured turn
-      // start can describe the same task. One activity event is enough.
-      if (taskActive) return tail;
+      // start can describe the same task. One activity event is enough unless
+      // the authoritative `turn_seq` has advanced to a newer turn.
+      if (taskActive && !(payload.turn_seq > lastReportedTurnSeq)) return tail;
       taskActive = true;
     } else if (
       payload.event_type === "agent.task.complete" ||
@@ -435,6 +464,9 @@ export function createRuntimeEventReporter({
       return tail;
     }
     if (dedupeKey) pendingDedupeKeys.add(dedupeKey);
+    if (payload.turn_seq > lastReportedTurnSeq) {
+      lastReportedTurnSeq = payload.turn_seq;
+    }
     sequence += 1;
     tail = tail
       .then(() => sendWithRetry(payload))
@@ -953,6 +985,8 @@ export async function reportAgentSessionHeartbeat(sessionId, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   expectedAccountStateDir,
   accountSelectionRoot: selectionRoot,
+  turnState = "",
+  turnSeq = 0,
 } = {}) {
   const normalizedSessionId = safeText(sessionId, 64);
   if (!normalizedSessionId) return { ok: false, error: "invalid_session_id" };
@@ -973,14 +1007,22 @@ export async function reportAgentSessionHeartbeat(sessionId, {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const encodedSessionId = encodeURIComponent(normalizedSessionId);
+    const normalizedTurnState = normalizeTurnState(turnState);
+    const normalizedTurnSeq = normalizeTurnSeq(turnSeq);
+    const hasTurnSnapshot = Boolean(normalizedTurnState && normalizedTurnSeq > 0);
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "X-OriginRouter-Device-Id": auth.deviceId,
+      ...(hasTurnSnapshot ? { "Content-Type": "application/json" } : {}),
+    };
     const resp = await fetchFn(
       `${apiBase()}/cli/v1/agent/sessions/${encodedSessionId}/heartbeat`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "X-OriginRouter-Device-Id": auth.deviceId,
-        },
+        headers,
+        ...(hasTurnSnapshot
+          ? { body: JSON.stringify({ turn_state: normalizedTurnState, turn_seq: normalizedTurnSeq }) }
+          : {}),
         signal: controller.signal,
       },
     );
@@ -999,6 +1041,7 @@ export function startAgentSessionHeartbeat({
   reportHeartbeatFn = reportAgentSessionHeartbeat,
   expectedAccountStateDir,
   accountSelectionRoot: selectionRoot,
+  getTurnState = null,
 } = {}) {
   let stopped = false;
   let inFlight = false;
@@ -1008,8 +1051,18 @@ export function startAgentSessionHeartbeat({
     if (stopped || inFlight) return;
     inFlight = true;
     try {
-      await reportHeartbeatFn(sessionId, { stateDir, expectedAccountStateDir,
-        accountSelectionRoot: selectionRoot });
+      const snapshot = typeof getTurnState === "function" ? getTurnState() : null;
+      await reportHeartbeatFn(sessionId, {
+        stateDir,
+        expectedAccountStateDir,
+        accountSelectionRoot: selectionRoot,
+        ...(snapshot
+          ? {
+              turnState: snapshot.turnState ?? snapshot.turn_state ?? "",
+              turnSeq: snapshot.turnSeq ?? snapshot.turn_seq ?? 0,
+            }
+          : {}),
+      });
     } catch {
       // Presence is best-effort. The stale-session timeout is the fallback.
     } finally {
@@ -1065,6 +1118,12 @@ export async function reportLocalControlRuntime(payload, {
     providers: safeLocalControlProviders(payload?.providers),
     routes: safeLocalControlRoutes(payload?.routes),
     agent_budgets: safeAgentBudgets(payload?.agentBudgets),
+    ...(payload?.agentDefaults && typeof payload.agentDefaults === "object"
+      ? { agent_defaults: payload.agentDefaults }
+      : {}),
+    ...(payload?.sessionLifecycle && typeof payload.sessionLifecycle === "object"
+      ? { session_lifecycle: payload.sessionLifecycle }
+      : {}),
     ...(compatibility ? { compatibility } : {}),
   };
 

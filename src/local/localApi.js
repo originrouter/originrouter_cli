@@ -57,6 +57,14 @@ import {
   agentDetailDefaultFromConfig,
   setAgentDetailDefault,
 } from "../runtime/agentDetailProfile.js";
+import {
+  agentDefaultsSnapshotFromConfig,
+  setAgentDefaults,
+} from "../runtime/agentDefaults.js";
+import {
+  agentSessionLifecycleSnapshotFromConfig,
+  setAgentSessionLifecycle,
+} from "../runtime/agentSessionLifecycle.js";
 import { ExternalAgentRegistry } from "./externalAgentRegistry.js";
 import { agyPromptContent } from '../adapters/agy/acpContent.js';
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
@@ -908,6 +916,53 @@ async function dispatch(ctx, req, res) {
         });
       }
     }
+    if (pathname === "/agent/defaults") {
+      if (req.method === "GET") {
+        return sendOk(res, { defaults: agentDefaultsSnapshotFromConfig(readConfig()) });
+      }
+      if (req.method === "PUT") {
+        const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
+        if (body.__error) return sendError(res, 400, body.__error);
+        try {
+          const next = setAgentDefaults(readConfig(), body, {
+            stateDir: ctx.stateDir,
+            deviceId: ctx.deviceId,
+          });
+          writeConfig(next);
+          await ctx.sessionManager?.onLocalControlChanged?.();
+          return sendOk(res, { defaults: agentDefaultsSnapshotFromConfig(next) });
+        } catch (error) {
+          return sendError(res, 400, error.message || "invalid agent defaults", {
+            reason: String(error.code || "invalid_agent_defaults").toLowerCase(),
+          });
+        }
+      }
+      return sendError(res, 405, `method ${req.method} not allowed on /agent/defaults`);
+    }
+    if (pathname === "/agent/lifecycle") {
+      if (req.method === "GET") {
+        return sendOk(res, {
+          lifecycle: agentSessionLifecycleSnapshotFromConfig(readConfig()),
+        });
+      }
+      if (req.method === "PUT") {
+        const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
+        if (body.__error) return sendError(res, 400, body.__error);
+        try {
+          const next = setAgentSessionLifecycle(readConfig(), body);
+          writeConfig(next);
+          await ctx.sessionManager?.onLocalControlChanged?.();
+          return sendOk(res, {
+            lifecycle: agentSessionLifecycleSnapshotFromConfig(next),
+          });
+        } catch (error) {
+          return sendError(res, 400, error.message || "invalid session lifecycle", {
+            reason: String(error.code || "invalid_session_lifecycle").toLowerCase(),
+          });
+        }
+      }
+      return sendError(res, 405, `method ${req.method} not allowed on /agent/lifecycle`);
+    }
     if (pathname === "/agent-budgets") {
       if (req.method === "GET") {
         return sendOk(res, { budgets: ctx.agentBudgetStore.snapshot() });
@@ -1509,7 +1564,7 @@ async function dispatch(ctx, req, res) {
       } catch (error) {
         return sendError(
           res,
-          ["WORKSPACE_NOT_FOUND", "WORKSPACE_NOT_TRUSTED"].includes(error.code)
+          ["WORKSPACE_NOT_FOUND", "WORKSPACE_NOT_TRUSTED", "CONVERSATION_ALREADY_ACTIVE"].includes(error.code)
             ? 409
             : 400,
           error.message || "Agent launch failed",
@@ -1990,8 +2045,8 @@ async function dispatch(ctx, req, res) {
       }
     }
 
-    // /sessions/:id/{permission,input,interrupt,interaction}
-    const sessionMatch = pathname.match(/^\/sessions\/([^/]+)\/(permission|input|interrupt|interaction)$/);
+    // /sessions/:id/{permission,input,interrupt,interaction,stop}
+    const sessionMatch = pathname.match(/^\/sessions\/([^/]+)\/(permission|input|interrupt|interaction|stop)$/);
     if (req.method === "POST" && sessionMatch) {
       const sessionId = decodeURIComponent(sessionMatch[1]);
       const action = sessionMatch[2];

@@ -1,6 +1,7 @@
 import { readApiToken } from "../persistence/authToken.js";
 import { readDaemonState } from "../persistence/state.js";
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
+import { TurnStateTracker, normalizeTurnSeq } from "./turnStateTracker.js";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -43,6 +44,7 @@ export class LocalAgentBridgeClient {
     onConnectionChange = null,
     pollIntervalMs = DEFAULT_POLL_MS,
     endpointProvider = daemonEndpoint,
+    turnTracker = null,
   }) {
     this.stateDir = stateDir;
     this.sessionId = sessionId;
@@ -65,6 +67,7 @@ export class LocalAgentBridgeClient {
     // cannot make a permission/interaction event disappear permanently.
     this.pendingEvents = [];
     this.pendingInteractions = new Map();
+    this.turnTracker = turnTracker || new TurnStateTracker();
     this.flushingEvents = false;
     this.flushPromise = null;
     this.maxPendingEvents = 256;
@@ -78,6 +81,14 @@ export class LocalAgentBridgeClient {
 
   get connected() {
     return Boolean(this.endpoint);
+  }
+
+  get turnState() {
+    return this.turnTracker.turnState;
+  }
+
+  get turnSeq() {
+    return this.turnTracker.turnSeq;
   }
 
   setEndpoint(endpoint) {
@@ -110,7 +121,11 @@ export class LocalAgentBridgeClient {
         endpoint,
         "POST",
         "/agent/local/sessions/register",
-        this.sessionMetadata,
+        {
+          ...this.sessionMetadata,
+          turnState: this.turnState,
+          turnSeq: this.turnSeq,
+        },
       );
       this.adoptRegisteredSession(registered);
       this.setEndpoint(endpoint);
@@ -136,9 +151,23 @@ export class LocalAgentBridgeClient {
     // Keep reconnect registration authoritative even when the daemon is
     // temporarily unavailable. Claude can switch its native conversation via
     // /clear or /resume while the bridge is disconnected.
-    if (payload.conversationId && this.sessionMetadata.conversationId &&
-        payload.conversationId !== this.sessionMetadata.conversationId) {
+    const nativeChanged = Boolean(
+      payload.nativeSessionId && this.sessionMetadata.nativeSessionId &&
+      payload.nativeSessionId !== this.sessionMetadata.nativeSessionId,
+    );
+    const labelChangedWithoutNative = Boolean(
+      !this.sessionMetadata.nativeSessionId &&
+      payload.conversationId && this.sessionMetadata.conversationId &&
+      payload.conversationId !== this.sessionMetadata.conversationId,
+    );
+    if (nativeChanged || labelChangedWithoutNative) {
       this.pendingInteractions.clear();
+      this.turnTracker.resetConversation();
+      payload = {
+        ...payload,
+        turnState: this.turnState,
+        turnSeq: this.turnSeq,
+      };
     }
     // Re-registration must carry the provenance of the latest runtime title.
     if (payload.title !== undefined && payload.titleIsCustom === undefined) {
@@ -232,6 +261,9 @@ export class LocalAgentBridgeClient {
     if (this.closed) return false;
     if (event?.type === "agent.message.result" && this.messageReceipts.has(event.messageId)) {
       this.messageReceipts.set(event.messageId, event);
+    }
+    if (event && typeof event === "object" && !normalizeTurnSeq(event.turn_seq ?? event.turnSeq)) {
+      event = this.turnTracker.stampEvent(event);
     }
     if (["agent.autonomy.status", "agent.mode.status", "agent.detail.status", "agent.model.status", "agent.effort.status", "agent.commands", "agent.capabilities"].includes(event?.type)
         || (event?.type === 'agent.usage' && event.provider === 'agy')) {
@@ -409,12 +441,17 @@ export class LocalAgentBridgeClient {
 
   async heartbeat() {
     if (!(await this.connect())) return false;
-    return this.update({ status: "running" });
+    return this.update({
+      status: "running",
+      turnState: this.turnState,
+      turnSeq: this.turnSeq,
+    });
   }
 
   async close(status = "stopped") {
     if (this.closed) return;
     this.closed = true;
+    this.turnTracker.terminate();
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     const endpoint = this.endpoint;

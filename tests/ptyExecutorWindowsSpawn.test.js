@@ -29,8 +29,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import {
+  disposeWindowsConptyResources,
   formatPtySpawnError,
   PtyExecutor,
   resolvePtySpawnTarget,
@@ -313,6 +315,7 @@ test(
           /Command "definitely-missing-originrouter-agent-xyz" was not found on PATH/,
         );
       } finally {
+        executor.stop();
         process.chdir(previousCwd);
       }
     } finally {
@@ -320,3 +323,108 @@ test(
     }
   },
 );
+
+test("disposeWindowsConptyResources terminates leaked ConoutConnection worker and destroys _inSocket", async () => {
+  // Simulate node-pty@1.1.0's WindowsPtyAgent after a natural child exit:
+  // _outSocket is already destroyed, while _conoutSocketWorker._worker runs
+  // forever and _inSocket stays open/undestroyed.
+  const worker = new Worker("setInterval(() => {}, 60_000);", { eval: true });
+  const exitPromise = new Promise((resolve) => worker.once("exit", resolve));
+  let drainFired = false;
+  const drainTimeout = setTimeout(() => { drainFired = true; }, 60_000);
+  let closeFired = false;
+  const closeTimeout = setTimeout(() => { closeFired = true; }, 60_000);
+
+  let inSocketDestroyed = false;
+  let errorListeners = 0;
+  const inSocket = {
+    destroyed: false,
+    listenerCount(ev) { return ev === "error" ? errorListeners : 0; },
+    on(ev) { if (ev === "error") errorListeners += 1; },
+    destroy() {
+      inSocketDestroyed = true;
+      this.destroyed = true;
+    },
+  };
+  const outSocket = { destroyed: true, destroy() { throw new Error("already destroyed"); } };
+
+  const fakeTerminal = {
+    _agent: {
+      _closeTimeout: closeTimeout,
+      _conoutSocketWorker: {
+        _isDisposed: false,
+        _drainTimeout: drainTimeout,
+        _worker: worker,
+      },
+      _inSocket: inSocket,
+      _outSocket: outSocket,
+    },
+  };
+
+  assert.equal(disposeWindowsConptyResources(fakeTerminal), true);
+  await exitPromise;
+
+  assert.equal(fakeTerminal._agent._conoutSocketWorker._isDisposed, true);
+  assert.equal(fakeTerminal._agent._conoutSocketWorker._drainTimeout, null);
+  assert.equal(fakeTerminal._agent._closeTimeout, null);
+  assert.equal(inSocketDestroyed, true);
+  assert.equal(errorListeners, 1);
+  assert.equal(drainFired, false);
+  assert.equal(closeFired, false);
+
+  // Unix terminals without _agent return false cleanly.
+  assert.equal(disposeWindowsConptyResources({ pid: 123 }), false);
+});
+
+test("disposeWindowsConptyResources falls back to conout.dispose() when _worker is absent", () => {
+  let disposed = 0;
+  const fakeTerminal = {
+    _agent: {
+      _conoutSocketWorker: {
+        _isDisposed: false,
+        dispose() { disposed += 1; },
+      },
+      _inSocket: null,
+      _outSocket: null,
+    },
+  };
+
+  assert.equal(disposeWindowsConptyResources(fakeTerminal), true);
+  assert.equal(disposed, 1);
+});
+
+test("PtyExecutor.stop() after natural exit cleans up Windows ConPTY handles without re-killing pid", () => {
+  const executor = new PtyExecutor({ forceKillMs: 5 });
+  let killCalls = 0;
+  let inSocketDestroyed = false;
+  let workerTerminated = false;
+  executor.terminal = {
+    pid: 4242,
+    kill() { killCalls += 1; },
+    _agent: {
+      _conoutSocketWorker: {
+        _worker: {
+          unref() {},
+          terminate() {
+            workerTerminated = true;
+            return Promise.resolve(0);
+          },
+        },
+      },
+      _inSocket: {
+        destroyed: false,
+        destroy() {
+          inSocketDestroyed = true;
+          this.destroyed = true;
+        },
+      },
+    },
+  };
+  executor._exited = true;
+
+  executor.stop();
+  assert.equal(killCalls, 0);
+  assert.equal(executor._stopTimer, null);
+  assert.equal(workerTerminated, true);
+  assert.equal(inSocketDestroyed, true);
+});

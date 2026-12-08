@@ -1178,7 +1178,7 @@ async function attachRun(runId, args = [], { signal } = {}) {
                   `/collaboration/local/runs/${encodeURIComponent(runId)}/${command}`,
                   { method: "POST", body: {} },
                 );
-                console.log(`Collaboration ${result.run.state}.`);
+                console.log(`Collaboration ${String(result.run.state || "").replaceAll("_", " ")}.`);
                 return;
               }
               if (command === "retry") {
@@ -1221,7 +1221,7 @@ async function attachRun(runId, args = [], { signal } = {}) {
                   `/collaboration/local/runs/${encodeURIComponent(runId)}/cancel`,
                   { method: "POST", body: {} },
                 );
-                console.log(`Collaboration ${result.run.state}.`);
+                console.log(`Collaboration ${String(result.run.state || "").replaceAll("_", " ")}.`);
                 return;
               }
               console.log(`Unknown control '${command}'. Enter \`help\` to list controls.`);

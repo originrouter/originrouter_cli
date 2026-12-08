@@ -515,4 +515,42 @@ assert.equal(registry.list()[0].status, "stopped");
   }
 }
 
+{
+  // Re-registering the same live wrapper process while a turn is in flight
+  // (e.g. after a transient local bridge drop or daemon restart) preserves
+  // `running` when the wrapper reports its own latched turnState, while a
+  // fresh process without turnState (or switching conversation) still starts
+  // idle so dead runs never resurrect stale stop buttons.
+  let clock = 8_000_000;
+  const reconnect = new ExternalAgentRegistry({ now: () => clock });
+  reconnect.register({ sessionId: "reconn-1", agent: "claude", nativeSessionId: "native-1" });
+  reconnect.appendEvent("reconn-1", { type: "agent.task.started" });
+  assert.equal(reconnect.list()[0].turn_state, "running");
+
+  reconnect.register({
+    sessionId: "reconn-1",
+    agent: "claude",
+    nativeSessionId: "native-1",
+    turnState: "running",
+  });
+  assert.equal(reconnect.list()[0].turn_state, "running");
+  assert.equal(reconnect.controlSnapshot("reconn-1").turn_state, "running");
+
+  // Switching to a different native conversation resets turnState even if the
+  // stale payload carried `running`.
+  reconnect.register({
+    sessionId: "reconn-1",
+    agent: "claude",
+    nativeSessionId: "native-2",
+    turnState: "running",
+  });
+  assert.equal(reconnect.list()[0].turn_state, "idle");
+
+  // Re-registering without turnState (a fresh wrapper process) resets to idle.
+  reconnect.appendEvent("reconn-1", { type: "agent.task.started" });
+  assert.equal(reconnect.list()[0].turn_state, "running");
+  reconnect.register({ sessionId: "reconn-1", agent: "claude", nativeSessionId: "native-2" });
+  assert.equal(reconnect.list()[0].turn_state, "idle");
+}
+
 console.log("external agent registry tests ok");

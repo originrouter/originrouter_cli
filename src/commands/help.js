@@ -8,7 +8,9 @@ Usage:
   originrouter "<objective>" [-c codex|claude] [--mode <mode>]
   originrouter --help
   originrouter --version
-  originrouter update [status|check|install|repair|rollback] [--repair] [--json]
+  originrouter update [status|check|install|repair|rollback] [--force] [--repair] [--json]
+  originrouter upgrade [status|check|install|repair|rollback] [--force] [--repair] [--json]
+                                      Alias for update (--force stops active agents and reopens background sessions)
   originrouter completion bash|zsh|fish|powershell
   originrouter completion install [--shell <shell>] [--dry-run]
   originrouter completion uninstall [--shell <shell>] [--dry-run]
@@ -19,6 +21,8 @@ Usage:
   originrouter sessions [--json]
   originrouter devices [--json]
   originrouter env print [--provider <name>] [--agent claude|codex]
+  originrouter agent defaults [show|set] [--runtime claude|codex|agy] [--permission <mode>]
+  originrouter agent lifecycle [show|set|reset] [--stop-after <duration|never>] [--delete-after <duration|never>] [--json]
   originrouter agent detail [set concise|standard|detailed]
   originrouter agent budget [show|set|clear] [device|claude|codex] [options]
   originrouter agent setup [--cloud|--native]
@@ -282,7 +286,7 @@ Models and routing:
   route set <agent.slot> Assign a Provider and model to one route slot
   proxy                  Install and manage the local Proxy runtime
   compatibility          Inspect signed protocol compatibility updates
-  update                 Check for and install OriginRouter CLI updates
+  update | upgrade       Check for and install OriginRouter CLI updates (--force stops active agents)
 
   Route aliases: originrouter-claude-model (primary), originrouter-claude-opus,
                  -sonnet, -haiku, -fable, and originrouter-codex-model

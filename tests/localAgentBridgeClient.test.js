@@ -274,6 +274,8 @@ test("event outbox replays an interaction after a short daemon outage", async ()
     assert.deepEqual(delivered, [{
       type: "agent.interaction.requested",
       interactionId: "permission-1",
+      turn_state: "waiting_input",
+      turn_seq: 2,
     }]);
     await client.close();
   } finally {
@@ -401,6 +403,50 @@ test("launchManagedSession posts to /agent/local/launch and forwards error codes
       () => client.launchManagedSession({ launchId: "clear-2", sessionId: "claude-fresh-3", agentType: "claude" }),
       (error) => error.code === "WORKSPACE_NOT_TRUSTED" && /Workspace not trusted/.test(error.message),
     );
+  } finally {
+    await client.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("reconnect carries latched turnState while mid-turn and resets to idle on completion or switch", async () => {
+  const originalFetch = globalThis.fetch;
+  const registrations = [];
+  const endpoint = { baseUrl: "http://127.0.0.1:7437", token: "test" };
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith("/agent/local/sessions/register")) {
+      registrations.push(JSON.parse(options.body));
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const client = new LocalAgentBridgeClient({
+    stateDir: "/tmp/originrouter-reconnect-turn-state-test",
+    sessionId: "turn-reconnect",
+    endpointProvider: () => endpoint,
+  });
+  try {
+    await client.start({ sessionId: "turn-reconnect", agent: "agy", nativeSessionId: "native-a" });
+    assert.equal(registrations.at(-1).turnState, "idle");
+
+    await client.sendEvent({ type: "agent.task.started" });
+    await client.sendEvent({ type: "agent.tool_call.start", callId: "step-280" });
+    // Simulate a transient disconnect + reconnect while still blocked on a tool.
+    client.setEndpoint(null);
+    await client.connect();
+    assert.equal(registrations.at(-1).turnState, "running");
+
+    // Switching native conversation resets turnState before reconnecting.
+    await client.update({ nativeSessionId: "native-b" });
+    client.setEndpoint(null);
+    await client.connect();
+    assert.equal(registrations.at(-1).turnState, "idle");
+
+    // Completing a turn returns turnState to idle on subsequent reconnects.
+    await client.sendEvent({ type: "agent.task.started" });
+    await client.sendEvent({ type: "agent.task.complete" });
+    client.setEndpoint(null);
+    await client.connect();
+    assert.equal(registrations.at(-1).turnState, "idle");
   } finally {
     await client.close();
     globalThis.fetch = originalFetch;

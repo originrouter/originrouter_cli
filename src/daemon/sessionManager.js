@@ -29,6 +29,11 @@ import { handleRemoteCodingRequest } from "./remoteCodingServer.js";
 import { protectOriginrouterCodingEnv } from "../runtime/originrouterCodingAuthProxy.js";
 import { assessRegisteredWorkspaceForUnattended } from "../runtime/unattendedWorkspaceReadiness.js";
 import { setAgentDetailDefault } from "../runtime/agentDetailProfile.js";
+import { agentDefaultsSnapshotFromConfig, setAgentDefaults } from "../runtime/agentDefaults.js";
+import {
+  agentSessionLifecycleSnapshotFromConfig,
+  setAgentSessionLifecycle,
+} from "../runtime/agentSessionLifecycle.js";
 import { buildAuditEvidenceBundle } from "../inquiry/auditEvidenceAdapter.js";
 import { AiAuditQueryPlanner } from "../runtime/aiAuditQueryPlanner.js";
 import { browseAgentWorkspaces, expandWorkspaceBrowsePath, requireRegisteredOrSafeWorkspacePath } from "./workspaceBrowser.js";
@@ -505,6 +510,23 @@ export class SessionManager {
       }
       await this.onLocalControlChanged?.();
       return { action: "agent_budgets.set", persisted: true };
+    }
+    if (payload.type === "local_control.agent_defaults.set") {
+      const next = setAgentDefaults(readConfig(), payload, {
+        ...(this.stateDir ? { stateDir: this.stateDir } : {}),
+        deviceId: this.deviceId,
+      });
+      writeConfig(next);
+      const snapshot = agentDefaultsSnapshotFromConfig(readConfig());
+      await this.onLocalControlChanged?.();
+      return { action: "agent_defaults.set", persisted: true, agentDefaults: snapshot };
+    }
+    if (payload.type === "local_control.session_lifecycle.set") {
+      const next = setAgentSessionLifecycle(readConfig(), payload);
+      writeConfig(next);
+      const snapshot = agentSessionLifecycleSnapshotFromConfig(readConfig());
+      await this.onLocalControlChanged?.();
+      return { action: "session_lifecycle.set", persisted: true, sessionLifecycle: snapshot };
     }
     throw new Error(`unsupported local-control command: ${String(payload.type || "")}`);
   }

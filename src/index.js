@@ -143,6 +143,17 @@ import {
   agentDetailDefaultFromConfig,
   setAgentDetailDefault,
 } from "./runtime/agentDetailProfile.js";
+import { readApiToken } from "./persistence/authToken.js";
+import {
+  agentDefaultsSnapshotFromConfig,
+  setAgentDefaults,
+} from "./runtime/agentDefaults.js";
+import {
+  agentSessionLifecycleSnapshotFromConfig,
+  formatLifecycleDuration,
+  resetAgentSessionLifecycle,
+  setAgentSessionLifecycle,
+} from "./runtime/agentSessionLifecycle.js";
 import { printHelp, printSummaryHelp } from "./commands/help.js";
 import { spawnCommand } from "./utils/spawn.js";
 import { inheritSystemProxyEnv } from "./utils/systemProxy.js";
@@ -388,9 +399,111 @@ async function handleAgentSettings(args) {
     }
     return;
   }
+  if (section === "defaults") {
+    if (!action || action === "show") {
+      console.log(JSON.stringify(agentDefaultsSnapshotFromConfig(readConfig()), null, 2));
+      return;
+    }
+    if (action !== "set") {
+      throw new Error(
+        "Usage: originrouter agent defaults [show | set [--runtime claude|codex|agy] [--permission manual|guarded|unrestricted|custom] [--policy <id-or-path>]]",
+      );
+    }
+    const opts = parseOptionArgs(args.slice(2));
+    const current = readConfig();
+    const currentSnapshot = agentDefaultsSnapshotFromConfig(current);
+    const changingPermission = Boolean(
+      opts["--permission"] || opts["--autonomy"] || opts["--policy"],
+    );
+    const payload = {
+      runtime: opts["--runtime"] || currentSnapshot.runtime,
+      permissionProfile: opts["--permission"] || opts["--autonomy"] || currentSnapshot.permission_profile,
+      preserveExistingPermission: !changingPermission,
+      ...(opts["--policy"] ? { policyReference: opts["--policy"] } : {}),
+    };
+    const next = setAgentDefaults(current, payload, { deviceId: current.deviceId });
+    writeConfig(next);
+    await notifyLocalDaemonConfigChanged("/agent/defaults", payload);
+    console.log(JSON.stringify(agentDefaultsSnapshotFromConfig(next), null, 2));
+    return;
+  }
+  if (section === "lifecycle") {
+    const jsonOutput = args.includes("--json");
+    const filteredArgs = args.filter((arg) => arg !== "--json");
+    const sub = filteredArgs[1];
+    const formatLifecycleText = (hours) => (
+      hours > 0 ? `${formatLifecycleDuration(hours)} (${hours}h)` : "never"
+    );
+    const printLifecycle = (snapshot) => {
+      if (jsonOutput) {
+        console.log(JSON.stringify(snapshot, null, 2));
+      } else {
+        console.log(
+          `Auto-stop inactive managed sessions: ${formatLifecycleText(snapshot.idle_stop_after_hours)}`,
+        );
+        console.log(
+          `Auto-delete stopped inactive sessions: ${formatLifecycleText(snapshot.idle_delete_after_hours)}`,
+        );
+      }
+    };
+    if (!sub || sub === "show") {
+      printLifecycle(agentSessionLifecycleSnapshotFromConfig(readConfig()));
+      return;
+    }
+    if (sub === "reset") {
+      const next = resetAgentSessionLifecycle(readConfig());
+      writeConfig(next);
+      const snapshot = agentSessionLifecycleSnapshotFromConfig(next);
+      await notifyLocalDaemonConfigChanged("/agent/lifecycle", {
+        idle_stop_after_hours: snapshot.idle_stop_after_hours,
+        idle_delete_after_hours: snapshot.idle_delete_after_hours,
+      });
+      printLifecycle(snapshot);
+      return;
+    }
+    if (sub !== "set") {
+      throw new Error(
+        "Usage: originrouter agent lifecycle [show | set [--stop-after <duration|never>] [--delete-after <duration|never>] | reset] [--json]",
+      );
+    }
+    const opts = parseOptionArgs(filteredArgs.slice(2));
+    const hasStop = Object.prototype.hasOwnProperty.call(opts, "--stop-after");
+    const hasDelete = Object.prototype.hasOwnProperty.call(opts, "--delete-after");
+    if (!hasStop && !hasDelete) {
+      throw new Error(
+        "Specify --stop-after <duration|never> and/or --delete-after <duration|never> (e.g. 12h, 3d, 30d, never).",
+      );
+    }
+    const payload = {
+      ...(hasStop ? { idleStopAfterHours: opts["--stop-after"] } : {}),
+      ...(hasDelete ? { idleDeleteAfterHours: opts["--delete-after"] } : {}),
+    };
+    const previous = agentSessionLifecycleSnapshotFromConfig(readConfig());
+    const next = setAgentSessionLifecycle(readConfig(), payload);
+    writeConfig(next);
+    const snapshot = agentSessionLifecycleSnapshotFromConfig(next);
+    await notifyLocalDaemonConfigChanged("/agent/lifecycle", {
+      idle_stop_after_hours: snapshot.idle_stop_after_hours,
+      idle_delete_after_hours: snapshot.idle_delete_after_hours,
+    });
+    printLifecycle(snapshot);
+    const tightenedDelete = snapshot.idle_delete_after_hours > 0
+      && (
+        previous.idle_delete_after_hours === 0
+        || snapshot.idle_delete_after_hours < previous.idle_delete_after_hours
+      );
+    if (!jsonOutput && tightenedDelete) {
+      console.log(
+        `Note: Stopped conversations inactive for over ${formatLifecycleDuration(snapshot.idle_delete_after_hours)} (and stopped for at least 24h) will be cleaned automatically; local native agent files are unaffected.`,
+      );
+    }
+    return;
+  }
   if (section !== "detail") {
     throw new Error(
       "Usage: originrouter agent setup [--cloud|--native] | " +
+      "originrouter agent defaults [show|set] | " +
+      "originrouter agent lifecycle [show|set|reset] | " +
       "originrouter agent detail [set concise|standard|detailed] | " +
       "originrouter agent budget [show|set|clear] | " +
       "originrouter agent history [options]",
@@ -406,6 +519,26 @@ async function handleAgentSettings(args) {
   const next = setAgentDetailDefault(readConfig(), value);
   writeConfig(next);
   console.log(`Agent detail default: ${agentDetailDefaultFromConfig(next)}`);
+}
+
+async function notifyLocalDaemonConfigChanged(path, body = {}) {
+  try {
+    const state = readDaemonState();
+    const baseUrl = String(state?.localApiBaseUrl || "").replace(/\/+$/, "");
+    const token = readApiToken(ensureStateDir());
+    if (!baseUrl || !token) return;
+    await fetch(`${baseUrl}${path}`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // Local daemon is optional (e.g. offline/standalone CLI). Config is already persisted.
+  }
 }
 
 function amountMicros(value) {
@@ -1462,7 +1595,7 @@ export async function main(argv) {
     return;
   }
 
-  if (command === "update") {
+  if (command === "update" || command === "upgrade") {
     await handleUpdateCommand(args);
     return;
   }
@@ -1675,25 +1808,39 @@ export async function main(argv) {
     return;
   }
   const agentCommand = resolveAgentCommand(command, args);
-  if (agentCommand?.runtime === 'agy-acp') {
-    await runLocalAgentSession('agy', [...agentCommand.args, '--native-config'], { runtime: 'agy-acp' });
-    return;
-  }
-  if (agentCommand?.runtime === "agy-native") {
-    await runAgyNativeSession(agentCommand.args);
-    return;
-  }
-  if (agentCommand?.runtime === "claude-sdk") {
-    await runClaudeSdkSession(agentCommand.args);
-    return;
-  }
-  if (agentCommand?.runtime === "codex-app-server") {
-    await runCodexAppServerSession(agentCommand.args);
-    return;
-  }
-  if (agentCommand?.runtime === "native-pty") {
-    await runLocalAgentSession(agentCommand.agent, agentCommand.args);
-    return;
+  if (agentCommand) {
+    // The one moment update logic can still speak: once the runtime spawns, the
+    // terminal (or the silence around a headless session) belongs to the agent.
+    // Unattended sessions the daemon launches for the App are filtered inside —
+    // they must start exactly as asked, whatever the update state is. A prompt
+    // only makes sense on a terminal, and piped stdin is how some wrappers drive
+    // these commands, so non-TTY launches fall back to a silent cache refresh —
+    // the same posture non-interactive shells already get. When an install did
+    // run, the process must end here rather than start a session on the version
+    // it just replaced.
+    const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const update = await handleStartupUpdate({ interactivePrompt: interactive });
+    if (!update.continue) return;
+    if (agentCommand.runtime === 'agy-acp') {
+      await runLocalAgentSession('agy', [...agentCommand.args, '--native-config'], { runtime: 'agy-acp' });
+      return;
+    }
+    if (agentCommand.runtime === "agy-native") {
+      await runAgyNativeSession(agentCommand.args);
+      return;
+    }
+    if (agentCommand.runtime === "claude-sdk") {
+      await runClaudeSdkSession(agentCommand.args);
+      return;
+    }
+    if (agentCommand.runtime === "codex-app-server") {
+      await runCodexAppServerSession(agentCommand.args);
+      return;
+    }
+    if (agentCommand.runtime === "native-pty") {
+      await runLocalAgentSession(agentCommand.agent, agentCommand.args);
+      return;
+    }
   }
   await handleStartupUpdate({ interactivePrompt: false });
   await handleAgentWorkspaceCommand([command, ...args]);

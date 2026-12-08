@@ -376,6 +376,41 @@ providerArgs = spawns.at(-1).args;
 assert.equal(providerArgs[providerArgs.indexOf(sourceFlag) + 1], "local");
 assert.equal(providerArgs[providerArgs.indexOf("--model") + 1], "local-model");
 child.emit("exit", 0, null);
+
+// Single-writer guard: resuming a conversation that already has a live
+// attached process on this device must be refused with CONVERSATION_ALREADY_ACTIVE,
+// and succeed once that live session detaches.
+let liveHolder = { sessionId: "live-tui-1", pid: 99999 };
+const guardedSupervisor = new ManagedAgentSupervisor({
+  catalog,
+  deviceId: supervisor.deviceId,
+  relayUrl: supervisor.relayUrl,
+  spawnFn: supervisor.spawnFn,
+  findLiveConversationHolderFn: () => liveHolder,
+});
+await assert.rejects(
+  guardedSupervisor.start({
+    ...providerLaunch,
+    launchId: "resume-while-live",
+    sessionId: "resumed-while-live",
+    resumeConversationId: providerLaunch.conversationId,
+    nativeSessionId: "native-with-provider",
+    initialMessage: "",
+  }),
+  (error) => error.code === "CONVERSATION_ALREADY_ACTIVE" && error.activeSessionId === "live-tui-1",
+);
+liveHolder = null;
+const allowedAfterExit = await guardedSupervisor.start({
+  ...providerLaunch,
+  launchId: "resume-after-live-exit",
+  sessionId: "resumed-after-live-exit",
+  resumeConversationId: providerLaunch.conversationId,
+  nativeSessionId: "native-with-provider",
+  initialMessage: "",
+});
+assert.equal(allowedAfterExit.accepted, true);
+child.emit("exit", 0, null);
+
 catalog.close();
 
 console.log("managed Agent supervisor tests ok");

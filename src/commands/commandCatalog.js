@@ -100,6 +100,24 @@ export const COMMAND_CATALOG = [
       leaf("setup", "Choose native configuration or an OriginRouter route", {
         options: ["--cloud", "--native"],
       }),
+      leaf("defaults", "Inspect or update default agent runtime and permissions", {
+        children: [
+          leaf("show", "Print current device agent defaults"),
+          leaf("set", "Update device agent defaults", {
+            options: ["--runtime", "--permission", "--policy"],
+          }),
+        ],
+      }),
+      leaf("lifecycle", "Configure automatic stop and deletion for inactive agent sessions", {
+        options: ["--json"],
+        children: [
+          leaf("show", "Print current session lifecycle policy", { options: ["--json"] }),
+          leaf("set", "Update auto-stop and auto-delete durations", {
+            options: ["--stop-after", "--delete-after", "--json"],
+          }),
+          leaf("reset", "Reset session lifecycle policy to defaults", { options: ["--json"] }),
+        ],
+      }),
       leaf("detail", "Set the installed detail level default", {
         children: [
           leaf("set", "Set the detail level", {
@@ -392,7 +410,17 @@ export const COMMAND_CATALOG = [
     children: [leaf("all", "Show the exhaustive command reference")],
   }),
   leaf("update", "Check for and install OriginRouter CLI updates", {
-    options: ["--json", "--repair"],
+    options: ["--force", "--json", "--repair"],
+    children: [
+      leaf("status", "Show update status"),
+      leaf("check", "Check for a newer version"),
+      leaf("install", "Install the available update"),
+      leaf("repair", "Verify and repair missing runtime dependencies"),
+      leaf("rollback", "Roll back a managed installation to the previous version"),
+    ],
+  }),
+  leaf("upgrade", "Alias for update", {
+    options: ["--force", "--json", "--repair"],
     children: [
       leaf("status", "Show update status"),
       leaf("check", "Check for a newer version"),
@@ -502,6 +530,7 @@ export const SUBSYSTEM_MODULE = Object.freeze({
   status: "src/index.js",
   token: "src/commands/localApi.js",
   update: "src/commands/update.js",
+  upgrade: "src/commands/update.js",
 });
 
 // Subcommands that reach their implementation indirectly, so the name never

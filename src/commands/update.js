@@ -8,6 +8,211 @@ import { dismissUpdateVersion, readUpdateState } from "../update/state.js";
 import { promptForUpdate } from "../update/prompt.js";
 import { updateModeFromConfig } from "../update/settings.js";
 
+const FAILURE_KIND_LABELS = {
+  interrupted: "interrupted by user",
+  lock_contention: "another update was already running",
+  install_timeout: "installer timed out",
+  post_install_version_mismatch: "installed version did not match target version",
+  integrity_check_failed: "dependency verification failed after install",
+  registry_unavailable: "could not reach the npm registry",
+  service_stop_failed: "failed to stop the background service before updating",
+  service_refresh_failed: "updated, but refreshing the background service failed",
+  no_permissions: "install directory is not writable",
+  network: "network error during download",
+  unsupported_install_method: "installation method cannot be updated automatically",
+  install_failed: "package manager installation failed",
+};
+
+const BLOCKED_REASON_LABELS = {
+  install_directory_not_writable: "install directory is not writable (configure a user-writable global prefix or update manually)",
+  unsupported_install_method: "installed from source or an unmanaged path (update with the tool that installed it)",
+};
+
+function formatFailureKind(kind) {
+  return FAILURE_KIND_LABELS[kind] || String(kind || "").replaceAll("_", " ");
+}
+
+function formatBlockedReason(reason) {
+  return BLOCKED_REASON_LABELS[reason] || String(reason || "").replaceAll("_", " ");
+}
+
+function formatAgentStateTag(agent) {
+  if (agent?.idle) return "idle";
+  const state = String(agent?.turn_state || agent?.status || "running").toLowerCase();
+  return ({
+    waiting_approval: "waiting for approval",
+    waiting_input: "waiting for input",
+    waiting_device: "waiting for device",
+    starting: "starting",
+    running: "running",
+    idle: "idle",
+  })[state] || state.replaceAll("_", " ");
+}
+
+function formatAgentSummaryLine(agent) {
+  const name = agent?.agent_type || "agent";
+  const title = agent?.title ? ` — "${agent.title}"` : "";
+  const tags = [formatAgentStateTag(agent)];
+  if (agent?.managed_headless === true) tags.push("background");
+  else if (agent?.managed_headless === false) tags.push("terminal");
+  if (Number.isInteger(agent?.pid) && agent.pid > 0) tags.push(`PID ${agent.pid}`);
+  return `  • ${name}${title} (${tags.join(", ")})`;
+}
+
+export function formatDeferredUpdateLines(result, { action = "update", automatic = false } = {}) {
+  const reason = result?.reason || "unknown";
+  const details = result?.activity_details || {};
+  const cmd = action === "rollback" ? "originrouter update rollback" : "originrouter update";
+  const verb = action === "rollback" ? "Rollback" : (automatic ? "Automatic update" : "Update");
+  const lines = [];
+
+  if (reason === "active_managed_agent" || reason === "active_agent_session" || reason === "active_collaboration") {
+    const agents = details.managed_agents || [];
+    const sessions = details.sessions || [];
+    const runs = details.collaborations || [];
+    const categoriesPresent = [agents.length > 0, sessions.length > 0, runs.length > 0].filter(Boolean).length;
+
+    if (categoriesPresent === 0) {
+      if (reason === "active_managed_agent") {
+        lines.push(`${verb} paused: an active managed Agent session is still running.`);
+      } else if (reason === "active_agent_session") {
+        lines.push(`${verb} paused: a local Agent terminal session is still running.`);
+      } else {
+        lines.push(`${verb} paused: a collaboration run is currently in progress.`);
+      }
+    } else {
+      const parts = [];
+      if (agents.length > 0) {
+        const allIdle = agents.every((item) => item.idle);
+        parts.push(
+          `${agents.length} managed Agent session${agents.length === 1 ? "" : "s"} (${allIdle ? "idle" : "active"})`,
+        );
+      }
+      if (sessions.length > 0) {
+        parts.push(`${sessions.length} local terminal session${sessions.length === 1 ? "" : "s"}`);
+      }
+      if (runs.length > 0) {
+        parts.push(`${runs.length} collaboration run${runs.length === 1 ? "" : "s"}`);
+      }
+      if (categoriesPresent === 1 && agents.length > 0) {
+        const allIdle = agents.every((item) => item.idle);
+        lines.push(
+          `${verb} paused: ${agents.length} managed Agent session${agents.length === 1 ? " is" : "s are"} ${allIdle ? "still open (idle)" : "currently running"}.`,
+        );
+      } else if (categoriesPresent === 1 && sessions.length > 0) {
+        lines.push(
+          `${verb} paused: ${sessions.length} local Agent terminal session${sessions.length === 1 ? " is" : "s are"} still running.`,
+        );
+      } else if (categoriesPresent === 1 && runs.length > 0) {
+        lines.push(
+          `${verb} paused: ${runs.length} collaboration run${runs.length === 1 ? " is" : "s are"} currently in progress.`,
+        );
+      } else {
+        lines.push(`${verb} paused: ${parts.join(", ")} still open.`);
+      }
+
+      for (const agent of agents.slice(0, 8)) {
+        lines.push(formatAgentSummaryLine(agent));
+      }
+      if (agents.length > 8) lines.push(`  … and ${agents.length - 8} more managed Agent sessions`);
+
+      for (const session of sessions.slice(0, 8)) {
+        const label = session.title || session.session_id || "session";
+        const pidText = Number.isInteger(session.pid) && session.pid > 0 ? ` (PID ${session.pid})` : "";
+        lines.push(`  • terminal: ${label}${pidText}`);
+      }
+      if (sessions.length > 8) lines.push(`  … and ${sessions.length - 8} more terminal sessions`);
+
+      for (const run of runs.slice(0, 8)) {
+        const label = run.title || run.run_id || "collaboration";
+        const stateText = String(run.state || "running").replaceAll("_", " ");
+        lines.push(`  • collaboration: ${label} (${stateText})`);
+      }
+      if (runs.length > 8) lines.push(`  … and ${runs.length - 8} more collaboration runs`);
+    }
+
+    if (!automatic) {
+      const actionVerb = action === "rollback" ? "roll back" : "update";
+      lines.push(
+        `Close the active work above and run \`${cmd}\` again, or run \`${cmd} --force\` to stop active agents, ${actionVerb}, and automatically reopen background sessions.`,
+      );
+    }
+    return lines;
+  }
+
+  if (reason === "daemon_activity_unknown") {
+    lines.push(`${verb} paused: could not check active Agent sessions because the local OriginRouter service did not respond in time.`);
+    if (!automatic) {
+      lines.push(
+        `Check \`originrouter service status\`, or run \`${cmd} --force\` to continue anyway.`,
+      );
+    }
+    return lines;
+  }
+
+  if (reason === "install_directory_not_writable") {
+    lines.push(`${verb} skipped: the global install directory is not writable.`);
+    if (!automatic) {
+      lines.push("Configure a user-writable global prefix or update using your package manager.");
+    }
+    return lines;
+  }
+
+  if (reason === "update_in_progress") {
+    lines.push("Another OriginRouter update is already in progress.");
+    return lines;
+  }
+
+  lines.push(`${verb} paused: ${String(reason).replaceAll("_", " ")}.`);
+  return lines;
+}
+
+function printDeferredUpdate(result, options = {}) {
+  for (const line of formatDeferredUpdateLines(result, options)) {
+    console.log(line);
+  }
+}
+
+function printReopenSummary(result) {
+  const reopened = result?.reopened_agents || [];
+  const reopenFailed = result?.reopen_failed_agents || [];
+  const manual = result?.manual_reopen_agents || [];
+  const resumed = result?.resumed_collaborations || [];
+  const resumeFailed = result?.resume_failed_collaborations || [];
+
+  if (reopened.length > 0) {
+    console.log(`Reopened ${reopened.length} background Agent session${reopened.length === 1 ? "" : "s"}:`);
+    for (const agent of reopened) {
+      const title = agent.title ? ` — "${agent.title}"` : "";
+      console.log(`  • ${agent.agent_type || "agent"}${title}`);
+    }
+  }
+  if (reopenFailed.length > 0) {
+    console.log(`Could not reopen ${reopenFailed.length} background Agent session${reopenFailed.length === 1 ? "" : "s"}:`);
+    for (const agent of reopenFailed) {
+      const title = agent.title ? ` — "${agent.title}"` : "";
+      console.log(`  • ${agent.agent_type || "agent"}${title}: ${agent.error || "launch failed"}`);
+    }
+  }
+  if (manual.length > 0) {
+    console.log(`Stopped ${manual.length} interactive terminal session${manual.length === 1 ? "" : "s"} (reopen manually if needed):`);
+    for (const agent of manual) {
+      const title = agent.title ? ` — "${agent.title}"` : "";
+      const hint = agent.manual_reopen_command ? ` → \`${agent.manual_reopen_command}\`` : "";
+      console.log(`  • ${agent.agent_type || "agent"}${title}${hint}`);
+    }
+  }
+  if (resumed.length > 0) {
+    console.log(`Resumed ${resumed.length} paused collaboration run${resumed.length === 1 ? "" : "s"}.`);
+  }
+  if (resumeFailed.length > 0) {
+    console.log(`Could not resume ${resumeFailed.length} collaboration run${resumeFailed.length === 1 ? "" : "s"}:`);
+    for (const run of resumeFailed) {
+      console.log(`  • ${run.title || run.run_id}: ${run.error || "resume failed"}`);
+    }
+  }
+}
+
 function printStatus(status, { json = false } = {}) {
   if (json) {
     console.log(JSON.stringify(status, null, 2));
@@ -23,11 +228,11 @@ function printStatus(status, { json = false } = {}) {
   console.log(`Last checked:    ${status.last_checked_at || "never"}`);
   if (status.update_in_progress) console.log("Update status:   in progress");
   if (status.last_check_error) console.log(`Last check error: ${status.last_check_error}`);
-  if (status.last_failure_kind) console.log(`Last update failure: ${status.last_failure_kind}`);
+  if (status.last_failure_kind) console.log(`Last update failure: ${formatFailureKind(status.last_failure_kind)}`);
   if (status.last_update_error) console.log(`Last update error: ${status.last_update_error}`);
   if (status.dismissed_version) console.log(`Skipped version: ${status.dismissed_version}`);
   console.log(`Update available: ${status.update_available ? "yes" : "no"}`);
-  if (status.blocked_reason) console.log(`Automatic update unavailable: ${status.blocked_reason}`);
+  if (status.blocked_reason) console.log(`Automatic update unavailable: ${formatBlockedReason(status.blocked_reason)}`);
 }
 
 // A new CLI can generate a different completion script, and on Windows an
@@ -67,13 +272,42 @@ function printUpdatedResult(result) {
   else if (result.daemon_was_running) {
     console.log("A manually started daemon is still using the previous version; restart it when safe.");
   }
+  printReopenSummary(result);
   console.log("Restart OriginRouter to use the new version.");
+}
+
+const KNOWN_UPDATE_FLAGS = new Set(["--json", "--repair", "--force", "-f", "--help", "-h"]);
+
+function printUpdateUsage() {
+  console.log(`Usage:
+  originrouter update [install] [--force] [--repair] [--json]
+  originrouter update status [--json]
+  originrouter update check [--json]
+  originrouter update repair [--force] [--json]
+  originrouter update rollback [--force] [--json]
+
+Options:
+  --force, -f   Stop active Agent sessions (and pause collaborations), update,
+                and automatically reopen background sessions afterward.
+  --repair      Re-verify and restore missing platform runtime dependencies.
+  --json        Print machine-readable JSON output.`);
 }
 
 export async function handleUpdateCommand(args, dependencies = {}) {
   const action = args.find((arg) => !arg.startsWith("-")) || "install";
+  if (args.includes("--help") || args.includes("-h") || action === "help") {
+    printUpdateUsage();
+    return;
+  }
+  const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg));
+  if (unknownFlag) {
+    throw new Error(
+      `Unknown option '${unknownFlag}' for \`originrouter update\`. Run \`originrouter update --help\` for usage.`,
+    );
+  }
   const json = args.includes("--json");
   const repair = args.includes("--repair") || action === "repair";
+  const force = args.includes("--force") || args.includes("-f");
   const stateDir = dependencies.stateDir || getStateDir();
   const config = dependencies.config || readConfig();
   const installContext = dependencies.installContext || detectInstallContext();
@@ -101,7 +335,10 @@ export async function handleUpdateCommand(args, dependencies = {}) {
       spawnFn: dependencies.spawnFn,
       refreshServiceFn: dependencies.refreshServiceFn,
       serviceInstalledFn: dependencies.serviceInstalledFn,
+      forceStopActivityFn: dependencies.forceStopActivityFn,
+      reopenActivityFn: dependencies.reopenActivityFn,
       repair,
+      force,
     });
     if (result.service_restart_error) process.exitCode = 1;
     if (result.updated) {
@@ -131,7 +368,7 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     } else if (result.reason === "update_in_progress") {
       console.log("Another OriginRouter update is already in progress.");
     } else {
-      console.log(`Update deferred: ${result.reason}.`);
+      printDeferredUpdate(result, { action: "update", automatic: false });
     }
     return result;
   }
@@ -144,6 +381,9 @@ export async function handleUpdateCommand(args, dependencies = {}) {
       spawnFn: dependencies.spawnFn,
       refreshServiceFn: dependencies.refreshServiceFn,
       serviceInstalledFn: dependencies.serviceInstalledFn,
+      forceStopActivityFn: dependencies.forceStopActivityFn,
+      reopenActivityFn: dependencies.reopenActivityFn,
+      force,
     });
     if (result.service_restart_error) process.exitCode = 1;
     if (json) {
@@ -154,13 +394,28 @@ export async function handleUpdateCommand(args, dependencies = {}) {
       else if (result.service_restart_error) {
         console.log(`OriginRouter was rolled back, but its service restart failed: ${result.service_restart_error}`);
       }
+      printReopenSummary(result);
       console.log("Restart OriginRouter to use the restored version.");
     } else {
-      console.log(`Rollback deferred: ${result.reason}.`);
+      printDeferredUpdate(result, { action: "rollback", automatic: false });
     }
     return result;
   }
-  throw new Error("Usage: originrouter update [status|check|install|repair|rollback] [--repair] [--json]");
+  throw new Error("Usage: originrouter update [status|check|install|repair|rollback] [--force] [--repair] [--json]");
+}
+
+// Sessions the daemon spawns for the App (`node bin/originrouter.js claude-sdk
+// --originrouter-session …`, stdio ignored, nobody watching) enter main() through
+// the same agent-command branches a person typing `originrouter claude` uses.
+// Update logic must never run there: an interactive prompt has no one to answer
+// it, and an auto-mode install would end the process before the session even
+// starts — the App would read that as a launch failure.
+export function isUnattendedSessionLaunch({
+  argv = process.argv,
+  env = process.env,
+} = {}) {
+  if (env?.ORIGINROUTER_MANAGED_AGENT === "1") return true;
+  return Array.isArray(argv) && argv.includes("--originrouter-session");
 }
 
 export async function handleStartupUpdate({
@@ -178,6 +433,9 @@ export async function handleStartupUpdate({
   const mode = updateModeFromConfig(config);
   if (mode === "off" || process.env.ORIGINROUTER_DISABLE_UPDATE_CHECK === "1") {
     return { continue: true, mode };
+  }
+  if (isUnattendedSessionLaunch()) {
+    return { continue: true, mode, unattended: true };
   }
   const cached = cachedUpdateStatus({ stateDir, config, installContext });
   const maybeCheckInBackground = () => {
@@ -213,7 +471,7 @@ export async function handleStartupUpdate({
       return { continue: false, mode, result };
     }
     if (result.reason && result.reason !== "already_current") {
-      console.log(`Automatic update deferred: ${result.reason}.`);
+      printDeferredUpdate(result, { action: "update", automatic: true });
     }
     return { continue: true, mode, result };
   }
@@ -253,8 +511,10 @@ export async function handleStartupUpdate({
     printUpdatedResult(result);
     return { continue: false, mode, selection, result };
   }
-  console.log(result.reason === "already_current"
-    ? `OriginRouter CLI ${VERSION} is current.`
-    : `Update deferred: ${result.reason}.`);
+  if (result.reason === "already_current") {
+    console.log(`OriginRouter CLI ${VERSION} is current.`);
+  } else {
+    printDeferredUpdate(result, { action: "update", automatic: false });
+  }
   return { continue: true, mode, selection, result };
 }
