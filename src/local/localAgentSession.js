@@ -108,12 +108,15 @@ import {
   conversationSwitchBlockedMessage,
 } from "./agentConflictMessages.js";
 import { findLiveClaudeSession } from "./claudeLiveSessions.js";
+import { isOriginrouterCodexProviderId } from "../adapters/codex/appServerClient.js";
+import { readCodexThreadResumeInfo } from "../adapters/codex/jsonlScanner.js";
 import {
   acquireThreadLock,
   releaseThreadLockOnExit,
   releaseThreadLock,
   liveThreadLockHolder,
   setThreadLockChild,
+  threadLocksDir,
 } from "./threadLock.js";
 import { processStartEpochMs, agyProcessAlive } from '../adapters/agy/processIdentity.js';
 import {
@@ -177,8 +180,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   //
   // The registry says which conversation somebody is sitting in; the lock
   // says which one two of our own runs reached for at the same moment.
-  const requestedResumeId = agent === 'agy' ? agyOption(passthrough, '--conversation') : parseResumeArgv(passthrough);
-  const findLiveSession = agent === 'agy' ? findLiveAgySession : findLiveClaudeSession;
+  const requestedResumeId = agent === 'agy'
+    ? agyOption(passthrough, '--conversation')
+    : parseResumeArgv(passthrough, { agent });
+  const findLiveSession = agent === 'agy'
+    ? findLiveAgySession
+    : agent === 'codex'
+      ? (nativeId) => liveThreadLockHolder(nativeId, { dir: threadLocksDir(stateDir) })
+      : findLiveClaudeSession;
   if (requestedResumeId) {
     checkNativeAgentResume(relayAccount.stateDir, agent, requestedResumeId);
     const holder = findLiveSession(requestedResumeId);
@@ -225,11 +234,23 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // the remote-coding caller path, which reads the target's e2ee directory
   // from it without ever opening a socket.
   const effectiveDeviceId = device.deviceId;
-  const useNativeConfig = agent === 'agy' || options.nativeConfig === true;
+  const codexResumeInfo = agent === "codex" && requestedResumeId
+    ? readCodexThreadResumeInfo(requestedResumeId)
+    : null;
+  const codexSavedProvider = codexResumeInfo?.modelProvider || null;
+  const codexSavedIsOriginrouter = isOriginrouterCodexProviderId(codexSavedProvider);
+  let useNativeConfig = agent === 'agy' || options.nativeConfig === true;
   if (useNativeConfig && options.provider) {
     throw new Error(
       "--provider cannot be combined with --native-config",
     );
+  }
+  if (agent === "codex" && codexSavedProvider) {
+    if (codexSavedIsOriginrouter && useNativeConfig) {
+      useNativeConfig = false;
+    } else if (!codexSavedIsOriginrouter && !useNativeConfig && !options.provider) {
+      useNativeConfig = true;
+    }
   }
   const adapter = createAdapter({
     agent,
@@ -311,6 +332,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   if (typeof adapter.setModelProvider === "function") {
     adapter.setModelProvider(providerEnv.OPENAI_BASE_URL ? {
       id: "originrouter_proxy",
+      ...(codexSavedIsOriginrouter ? { exactId: codexSavedProvider, cwd } : {}),
       name: "OriginRouter Proxy",
       baseUrl: providerEnv.OPENAI_BASE_URL,
       envKey: "OPENAI_API_KEY",
@@ -1430,10 +1452,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     // inherited raw mode would restore raw mode when it exited and leave the
     // reader's shell unusable.
     const handoverEnv = { ...process.env };
-    if (agent === 'agy') {
-      delete handoverEnv.ORIGINROUTER_PERMISSION_CONVERSATION_ID;
-      delete handoverEnv.ORIGINROUTER_AI_REVIEW_POLICY_B64;
-      if (threadLock) releaseThreadLock(threadLock, { isAlive: agyProcessAlive });
+    delete handoverEnv.ORIGINROUTER_PERMISSION_CONVERSATION_ID;
+    delete handoverEnv.ORIGINROUTER_AI_REVIEW_POLICY_B64;
+    if (threadLock) {
+      releaseThreadLock(
+        threadLock,
+        agent === 'agy' ? { isAlive: agyProcessAlive } : undefined,
+      );
+      threadLock = null;
     }
     const child = spawnReplacementWrapper({
       argv: rewriteResumeArgv(
@@ -1444,7 +1470,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           ...(nextSessionId ? { nextSessionId } : {}),
         },
       ),
-      ...(agent === 'agy' ? { env: handoverEnv } : {}),
+      env: handoverEnv,
       note,
     });
     child.on("error", (error) => {
@@ -1503,12 +1529,22 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     sessionId,
     ...relayAccount,
     onDecision: async (payload) => {
-      const applied = handleRemoteEvent(payload, {
-        sessionId,
-        adapter,
-        executor,
-        sessionCommands,
-      });
+      let applied = false;
+      const interactionId = payload?.interactionId || payload?.callId;
+      if (interactionId && interactions.has?.(interactionId)) {
+        try {
+          applied = interactions.resolve(payload).accepted;
+        } catch {
+          applied = false;
+        }
+      } else {
+        applied = handleRemoteEvent(payload, {
+          sessionId,
+          adapter,
+          executor,
+          sessionCommands,
+        });
+      }
       if (applied !== false) {
         await report("agent.event", {
           event: {

@@ -66,7 +66,7 @@ export function codexBridgeArgs(args, cwd) {
   return { config, serverCwd, tui: [...(hasCwd ? [] : ["-C", cwd]), ...tui] };
 }
 
-export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem }) {
+export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onThreadStatus, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem }) {
   const args = codexBridgeArgs(launch.args, cwd);
   if (!args) return null;
   const help = await runCapture("codex", ["--help"]);
@@ -90,6 +90,8 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   const pending = new Map();
   const fileChanges = new Map();
   const threadRequests = new Map();
+  const ephemeralThreadRequests = new Set();
+  const ephemeralThreadIds = new Set();
   let server, terminal;
   let closed = false, registered = false;
 
@@ -124,6 +126,13 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   function observe(frame) {
     if (!frame.method) {
       onReply?.(frame);
+      if (ephemeralThreadRequests.delete(frame.id)) {
+        const ephemeralId = frame.result?.thread?.id;
+        if (ephemeralId) ephemeralThreadIds.add(String(ephemeralId));
+      }
+      if (frame.result?.thread?.ephemeral && frame.result?.thread?.id) {
+        ephemeralThreadIds.add(String(frame.result.thread.id));
+      }
       const threadRequest = threadRequests.get(frame.id);
       if (threadRequest) {
         threadRequests.delete(frame.id);
@@ -132,6 +141,13 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       return;
     }
     const { item, threadId, itemId } = frame.params || {};
+    const statusThreadId = String(threadId || frame.params?.thread?.id || "");
+    if (frame.method === "thread/status/changed" && (!statusThreadId || !ephemeralThreadIds.has(statusThreadId))) {
+      onThreadStatus?.(statusThreadId || null, frame.params?.status);
+    }
+    if ((frame.method === "thread/closed" || frame.method === "thread/archived") && (!statusThreadId || !ephemeralThreadIds.has(statusThreadId))) {
+      onThreadStatus?.(statusThreadId || null, { type: "idle" });
+    }
     if (frame.method === "turn/started" || frame.method === "turn/completed") {
       onTurn?.(threadId, frame.params?.turn?.id, frame.method);
     }
@@ -208,7 +224,9 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
         return;
       }
       if (frame.method === "thread/compact/start") onCompactRequest?.(frame);
-      if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
+      if (frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
+        ephemeralThreadRequests.add(frame.id);
+      } else if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
         threadRequests.set(frame.id, {
           method: frame.method,
           source: typeof frame.params?.sessionStartSource === "string"

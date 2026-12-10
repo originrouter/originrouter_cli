@@ -41,6 +41,7 @@ const NON_ACTIVITY_EVENT_TYPES = new Set([
   "agent.autonomy.status",
   "agent.detail.status",
   "agent.budget.status",
+  "agent.turn.state",
   "agent.usage",
   "agent.session.start",
   "agent.session_id",
@@ -139,8 +140,20 @@ const SESSION_TERMINAL_TYPES = new Set([
   "session.exited",
 ]);
 
+export function isNonFinalTaskCompletion(event) {
+  if (!event || typeof event !== "object") return false;
+  return canonicalTurnEventType(event.type) === "agent.task.complete"
+    && (event.fullyIdle === false || event.backgroundActive === true);
+}
+
 export function turnStateForEvent(event, fallback = "unknown") {
   const type = canonicalTurnEventType(event?.type);
+  if (type === "agent.turn.state") {
+    return normalizeTurnState(event?.state ?? event?.turnState ?? event?.turn_state) || fallback;
+  }
+  if (isNonFinalTaskCompletion(event)) {
+    return fallback === "idle" ? "running" : fallback;
+  }
   if (INTERACTION_REQUEST_TYPES.has(type)) {
     return safeText(event?.kind, 32) === "permission"
       || safeText(event?.status, 32) === "waiting_approval"
@@ -210,10 +223,61 @@ export class TurnStateTracker {
     return this.snapshot();
   }
 
+  /**
+   * Apply a level-triggered authoritative state directly from a provider's
+   * native runtime state machine (e.g., AGY conversation_summaries.db /
+   * Stop.fullyIdle, Claude session.state / session_state_changed, Codex
+   * thread/status/changed). Pending blocking interactions tracked locally
+   * still take precedence over plain `running`/`idle` unless cleared.
+   */
+  setAuthoritativeState(nextState, { clearInteractions = false, forceAdvance = false } = {}) {
+    const normalized = normalizeTurnState(nextState);
+    if (!normalized) return this.snapshot();
+    if (clearInteractions) this.pendingInteractions.clear();
+    if (normalized === "idle") {
+      this.latchedTurn = "idle";
+      return this._commit(this._computeEffectiveState(), { forceAdvance });
+    }
+    if (normalized === "starting") {
+      this.latchedTurn = "idle";
+      return this._commit(
+        this.pendingInteractions.size > 0 ? this._computeEffectiveState() : "starting",
+        { forceAdvance },
+      );
+    }
+    this.latchedTurn = "running";
+    if (normalized === "waiting_approval" || normalized === "waiting_input" || normalized === "waiting_device") {
+      return this._commit(
+        this.pendingInteractions.size > 0 ? this._computeEffectiveState() : normalized,
+        { forceAdvance },
+      );
+    }
+    return this._commit(this._computeEffectiveState(), { forceAdvance });
+  }
+
   observeEvent(event) {
     if (!event || typeof event !== "object") return this.snapshot();
     const type = canonicalTurnEventType(event.type);
     const interactionId = safeText(event.interactionId || event.callId, 191);
+
+    if (type === "agent.turn.state") {
+      return this.setAuthoritativeState(
+        event.state ?? event.turnState ?? event.turn_state,
+        { clearInteractions: event.clearInteractions === true },
+      );
+    }
+
+    if (isNonFinalTaskCompletion(event)) {
+      this.latchedTurn = "running";
+      if (
+        this.turnState === "waiting_approval"
+        || this.turnState === "waiting_input"
+        || this.turnState === "waiting_device"
+      ) {
+        return this.snapshot();
+      }
+      return this._commit(this._computeEffectiveState());
+    }
 
     if (INTERACTION_REQUEST_TYPES.has(type)) {
       const kind = safeText(event.kind, 32) === "permission"

@@ -14,7 +14,7 @@ import { readConfig } from '../persistence/state.js';
 import { agyPermissionPayload } from './agy/permissionPayload.js';
 import { AgyNativeExecutor } from './agy/nativeExecutor.js';
 import { AgyNativeScreen, agyNativeConfirmationPanel, agyScreenState } from './agy/nativeScreen.js';
-import { AgyConversationLog, agyConversationRoot, newAgyLogPath } from './agy/conversationLog.js';
+import { AgyConversationLog, agyConversationRoot, newAgyLogPath, readAgyConversationRunState } from './agy/conversationLog.js';
 import { agyOption, agySessionArguments, replaceAgyFlags } from './agy/nativeLaunch.js';
 import { loadAgyCatalog, agyLaunchSelection, agyEffortVariants, agyFooterConfiguration, agyNativeMenusSupported } from './agy/nativeCatalog.js';
 import { agyQuestions, questionPanel, questionSelection } from './agy/nativeQuestions.js';
@@ -85,6 +85,12 @@ export class AgyAdapter extends TerminalAdapter {
     this.kind = 'agy'; this.cwd = cwd; this.pendingEvents = []; this.seen = new Map();
     this.nativeSessionId = null; this.transcriptPath = null; this.ready = false;
     this.model = null; this.busy = false; this.mode = 'unknown'; this.fullyIdle = true;
+    this.authoritativeTurnState = 'idle';
+    this.pendingUnboundHook = null;
+    this.lastHookStartedAt = 0;
+    this.lastStopIdleAt = 0;
+    this.dbIdleSince = 0;
+    this.onEventsReady = null;
     this.loadCatalog = loadCatalog; this.models = []; this.epoch = 0; this.messages = [];
     this.questions = new Map(); this.completedQuestions = new Set();
     this.pendingHookTools = new Map(); this.approvedNativeTools = [];
@@ -112,12 +118,14 @@ export class AgyAdapter extends TerminalAdapter {
       this.approvedNativeTools = [];
       this.clearNativeConfirmation('conversation_switched');
       this.pendingEvents.push({ type: 'agent.session.start', provider: 'agy', sessionId: id, transcriptPath: path });
+      this.onEventsReady?.();
       return;
     }
     this.nativeSessionId = id;
     this.transcriptPath = path;
     this.transcriptStamp = null;
     this.baselinePending = true;
+    this.dbIdleSince = 0;
     if (!launch && this.queueStore) this.queueBindingPending = true;
     if (!launch) this.pendingEvents.push({ type: 'agent.session.start', provider: 'agy',
       sessionId: id, transcriptPath: path });
@@ -132,6 +140,22 @@ export class AgyAdapter extends TerminalAdapter {
       const model = agyTranscriptModel(bytes.toString('utf8'));
       this.observeInvocationModel(model, { publish: !launch });
     } catch { /* A fresh or partially written transcript is picked up by the next scan. */ }
+    if (this.pendingUnboundHook && this.pendingUnboundHook.conversationId === id) {
+      const pending = this.pendingUnboundHook;
+      this.pendingUnboundHook = null;
+      this.observeInvocationModel(pending.modelName);
+      if (pending.hookEventName === 'PreInvocation' || pending.hookEventName === 'PreToolUse') {
+        this.everInvoked = true;
+        this.lastHookStartedAt = pending.at;
+        this.busy = true;
+        this.fullyIdle = false;
+        this.ready = false;
+        this.publishAuthoritativeTurnState('running', 'unbound_hook_replay', { emitTaskStart: true });
+      }
+    } else if (!launch) {
+      this.reconcileNativeRunState();
+    }
+    if (!launch) this.onEventsReady?.();
   }
 
   seedTranscript(bytes, stat, namedLaunch = false) {
@@ -217,10 +241,74 @@ export class AgyAdapter extends TerminalAdapter {
     }).catch(() => {}).finally(() => { this.catalogRefreshedAt = Date.now(); this.refreshingCatalog = false; });
   }
 
-  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, env, resolveInteraction, writeLocal, localTerminalAttached }) {
+  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false } = {}) {
+    if (nextState !== 'running' && nextState !== 'idle') return;
+    if (nextState === this.authoritativeTurnState) return;
+    this.authoritativeTurnState = nextState;
+    if (nextState === 'running' && emitTaskStart) {
+      this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy' });
+    } else {
+      this.pendingEvents.push({ type: 'agent.turn.state', provider: 'agy', state: nextState, source });
+    }
+    this.onEventsReady?.();
+  }
+
+  reconcileNativeRunState(now = Date.now()) {
+    if (this.disposed || !this.nativeSessionId || this.switchTarget) return;
+    const dbState = readAgyConversationRunState(this.nativeSessionId, this.summaryDir);
+    if (!dbState) return;
+    if (dbState.active) {
+      const fresh = this.everInvoked
+        || (dbState.updatedAtMs > 0 && dbState.updatedAtMs >= this.startedAt - 2000)
+        || this.state !== 'idle';
+      if (!fresh) return;
+      // Do not let a pre-commit SQLite snapshot right after `Stop(fullyIdle: true)`
+      // resurrect a turn that just finished; require a strictly newer DB update
+      // (or a settle grace window) before reopening from DB alone.
+      if (this.authoritativeTurnState === 'idle' && this.lastStopIdleAt > 0) {
+        const dbIsNewer = dbState.updatedAtMs > this.lastStopIdleAt + 1000;
+        if (!dbIsNewer && now - this.lastStopIdleAt < 3000) return;
+      }
+      this.dbIdleSince = 0;
+      this.fullyIdle = false;
+      this.publishAuthoritativeTurnState('running', 'agy_db');
+      return;
+    }
+    if (!dbState.confirmedIdle) {
+      // `status === ''` (unpopulated new conversation row) is unknown, not idle.
+      this.dbIdleSince = 0;
+      return;
+    }
+    if (this.authoritativeTurnState !== 'running') {
+      this.dbIdleSince = 0;
+      return;
+    }
+    if (this.hookServer?.pending.size || this.questions.size || this.nativeConfirmation || this.inFlightMessage) {
+      this.dbIdleSince = 0;
+      return;
+    }
+    // Never let a stale DB snapshot predating our latest PreInvocation close a new turn.
+    if (dbState.updatedAtMs > 0 && this.lastHookStartedAt > 0 && dbState.updatedAtMs < this.lastHookStartedAt - 1000) {
+      this.dbIdleSince = 0;
+      return;
+    }
+    if (!this.dbIdleSince) {
+      this.dbIdleSince = now;
+      return;
+    }
+    if (now - this.dbIdleSince < 1500) return;
+    this.dbIdleSince = 0;
+    this.busy = false;
+    this.fullyIdle = true;
+    this.approvedNativeTools = [];
+    this.publishAuthoritativeTurnState('idle', 'agy_db_reconcile');
+  }
+
+  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, env, resolveInteraction, writeLocal, localTerminalAttached, onEventsReady }) {
     this.sessionId = sessionId; this.stateDir = stateDir; this.resolveInteraction = resolveInteraction;
     this.historyStateDir = historyStateDir ?? stateDir;
     this.catalogEnv = env;
+    this.onEventsReady = onEventsReady || null;
     this.writeLocal = writeLocal; this.localAttached = localTerminalAttached === true;
     this.trustedLaunch = false;
     try { this.trustedLaunch = Boolean(env?.ORIGINROUTER_AGY_TRUSTED_CWD)
@@ -407,6 +495,17 @@ export class AgyAdapter extends TerminalAdapter {
     this.observeConversationLog();
     if (this.switchTarget || (!nativeId && this.viewingOtherConversation)) return false;
     if (nativeId && nativeId !== this.nativeSessionId) {
+      // On an unnamed launch, the very first PreInvocation/PreToolUse can race
+      // ahead of conversation_summaries.db / log binding. Preserve it so binding
+      // immediately replays the turn start instead of silently dropping Turn 1.
+      if (!this.nativeSessionId && ['PreInvocation', 'PreToolUse'].includes(payload.hookEventName)) {
+        this.pendingUnboundHook = {
+          conversationId: nativeId,
+          hookEventName: payload.hookEventName,
+          modelName: payload.modelName || null,
+          at: Date.now(),
+        };
+      }
       // The broker still routes descendant tool approvals by conversation
       // and call ID. Their turn, model and step numbers belong to the child.
       return payload.hookEventName !== 'PreToolUse' || Boolean(this.nativeSessionId
@@ -415,11 +514,20 @@ export class AgyAdapter extends TerminalAdapter {
     this.observeInvocationModel(payload.modelName);
     if (payload.hookEventName === 'PreInvocation') {
       this.everInvoked = true;
+      this.lastHookStartedAt = Date.now();
+      this.lastStopIdleAt = 0;
+      this.dbIdleSince = 0;
       if (this.inFlightMessage?.isCommand) { clearTimeout(this.inFlightMessage.timer); this.inFlightMessage = null; this.saveQueue(); }
-      if (!this.busy) this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy' });
       this.busy = true; this.fullyIdle = false; this.ready = false;
+      this.publishAuthoritativeTurnState('running', 'pre_invocation', { emitTaskStart: true });
     }
     if (payload.hookEventName === 'PreToolUse') {
+      this.everInvoked = true;
+      this.lastHookStartedAt = Date.now();
+      this.lastStopIdleAt = 0;
+      this.dbIdleSince = 0;
+      this.fullyIdle = false;
+      this.authoritativeTurnState = 'running';
       const tool = payload.toolCall || {};
       // The hook's stepIdx IS the trajectory step the native transcript gives
       // this call's GENERIC result row, so a start keyed on it pairs with the
@@ -430,6 +538,7 @@ export class AgyAdapter extends TerminalAdapter {
       const callId = Number.isInteger(payload.stepIdx) ? `step-${payload.stepIdx}`
         : tool.id || `call-${this.stepIdMisses = (this.stepIdMisses || 0) + 1}`;
       this.pendingEvents.push({ type: 'agent.tool_call.start', provider: 'agy', callId, tool: tool.name, input: displaySafeToolInput(tool.args) });
+      this.onEventsReady?.();
       if (tool.name === 'ask_question' && this.nativeMenus) {
         const questions = agyQuestions(tool.args);
         if (questions) {
@@ -439,6 +548,7 @@ export class AgyAdapter extends TerminalAdapter {
             interactionId: id, source: INTERACTION_SOURCES.HOOK, kind: INTERACTION_KINDS.QUESTIONS,
             title: 'Antigravity has questions', prompt: 'Answer to continue.', payload: { questions },
             expiresAt: Math.floor((Date.now() + this.timeoutMs) / 1000) }));
+          this.onEventsReady?.();
         }
       }
     }
@@ -454,11 +564,37 @@ export class AgyAdapter extends TerminalAdapter {
       }
     }
     if (payload.hookEventName === 'Stop') {
-      this.busy = !payload.fullyIdle; this.fullyIdle = payload.fullyIdle === true;
+      const fullyIdle = payload.fullyIdle === true;
+      const canceled = String(payload.terminationReason || '').trim().toUpperCase() === 'USER_CANCELED';
+      const hasError = Boolean(payload.error);
+      // The foreground LLM loop ended (even if non-daemon subagents or
+      // background tasks are still active), so `this.busy` returns to false
+      // while `this.fullyIdle` tracks whether the overall turn is truly over.
+      this.busy = false;
+      this.fullyIdle = fullyIdle;
+      this.dbIdleSince = 0;
       if (this.fullyIdle) this.approvedNativeTools = [];
-      if (payload.error) this.finishCompaction('failed');
-      this.pendingEvents.push({ type: payload.error ? 'agent.task.failed' : 'agent.task.complete', provider: 'agy', fullyIdle: payload.fullyIdle,
-        ...(payload.error ? { error: String(payload.error).slice(0, 4000) } : {}) });
+      if (hasError) this.finishCompaction('failed');
+      if (fullyIdle || hasError) {
+        // `agent.task.failed` always transitions TurnStateTracker to `idle`; keep
+        // `authoritativeTurnState` synchronized so a subsequent PreInvocation or
+        // DB reconcile is never suppressed by a stale `'running'` latch.
+        this.authoritativeTurnState = 'idle';
+        this.lastStopIdleAt = fullyIdle ? Date.now() : 0;
+        this.pendingEvents.push({
+          type: hasError ? 'agent.task.failed' : canceled ? 'agent.task.aborted' : 'agent.task.complete',
+          provider: 'agy',
+          fullyIdle,
+          ...(hasError ? { error: String(payload.error).slice(0, 4000) } : canceled ? { reason: 'user_interrupted' } : {}),
+        });
+        this.onEventsReady?.();
+      } else {
+        // Non-daemon subagents / workflows / background tasks are still running
+        // and will wake the main agent. Never emit `agent.task.complete` early;
+        // keep the authoritative turn state running until `fullyIdle: true` or
+        // `conversation_summaries.db` confirms idle.
+        this.publishAuthoritativeTurnState('running', 'stop_background_active');
+      }
     }
   }
   promptCapabilitiesEvent() {
@@ -498,9 +634,24 @@ export class AgyAdapter extends TerminalAdapter {
     }
     if (state === 'unknown' && this.inFlightMessage?.isCommand) this.inFlightMessage.nativeActivityObserved = true;
     if (state === 'idle' && previousState !== 'idle' && !this.hookServer?.pending.size && !this.questions.size && !this.inFlightMessage) {
-      if (this.busy) {
+      // Screen editor readiness (`? for shortcuts`) does NOT prove background
+      // subagents or tasks are finished: AGY redraws the editor while waiting
+      // for subagents. Consult AGY's authoritative DB before clearing busy.
+      const dbState = this.nativeSessionId
+        ? readAgyConversationRunState(this.nativeSessionId, this.summaryDir)
+        : null;
+      const dbUnpopulatedFresh = Boolean(
+        dbState && !dbState.active && !dbState.confirmedIdle
+        && this.lastHookStartedAt > 0 && Date.now() - this.lastHookStartedAt < 5000,
+      );
+      if (this.busy && !(dbState?.active) && !dbUnpopulatedFresh) {
         this.busy = false;
+        this.fullyIdle = true;
+        this.authoritativeTurnState = 'idle';
+        this.lastStopIdleAt = Date.now();
+        this.dbIdleSince = 0;
         this.pendingEvents.push({ type: 'agent.ready', provider: 'agy' });
+        this.onEventsReady?.();
       }
     }
     reconcileAgyLocalDraft(this, text);
@@ -539,7 +690,7 @@ export class AgyAdapter extends TerminalAdapter {
     await this.screen?.flush;
     this.observeConversationLog();
     if (!nativeId || this.nativeSessionId !== nativeId || !title || /[\x00-\x1f\x7f-\x9f]/.test(title)
-        || this.state !== 'idle' || !this.ready || this.busy || this.userTyping || this.disposed
+        || this.state !== 'idle' || !this.ready || this.busy || !this.fullyIdle || this.userTyping || this.disposed
         || this.viewingOtherConversation || this.switchTarget || this.reconfiguring || this.pendingConfiguration || this.inputTransaction
         || this.inFlightMessage || this.messages.length || this.questions.size || this.nativeConfirmation || this.hookServer?.pending.size
         || !this.executor || !isCurrent()) return false;
@@ -802,13 +953,21 @@ export class AgyAdapter extends TerminalAdapter {
       this.pendingEvents.push({ type: 'agent.permission.resolved', provider: 'agy', callId: entry.id, reason: 'user_interrupted' });
     }
     this.questions.clear(); this.busy = false;
-    if (wasBusy) this.fullyIdle = false;
+    if (wasBusy) {
+      this.fullyIdle = true;
+      this.authoritativeTurnState = 'idle';
+      this.lastStopIdleAt = Date.now();
+      this.dbIdleSince = 0;
+    }
     if (markCompaction) this.finishCompaction('aborted');
     if (markCompaction && this.inFlightMessage && !this.inFlightMessage.isCommand && this.transcriptPath) {
       this.pendingEvents.push(...this.scanStructuredEvents());
     }
     this.markDeliveryUncertain('native_input_interrupted');
-    if (wasBusy) this.pendingEvents.push({ type: 'agent.task.aborted', provider: 'agy', reason: 'user_interrupted' });
+    if (wasBusy) {
+      this.pendingEvents.push({ type: 'agent.task.aborted', provider: 'agy', reason: 'user_interrupted' });
+      this.onEventsReady?.();
+    }
   }
   resolvePermission(payload) {
     const id = payload.interactionId || payload.callId;
@@ -1205,6 +1364,7 @@ export class AgyAdapter extends TerminalAdapter {
         ...(change.mode ? { mode: change.mode } : {}) });
       this.launchSelection = agyLaunchSelection(this.args, this.home, this.cwd);
       this.model = null; this.invocationModel = null; this.busy = false;
+      this.authoritativeTurnState = 'idle'; this.lastStopIdleAt = 0; this.dbIdleSince = 0;
       const started = await this.executor.restart(this.buildLaunch());
       this.pendingEvents.push({ type: 'agent.process.restarted', provider: 'agy', pid: started.pid, epoch: this.epoch });
       const accepted = await this.waitFor(() => this.ready && (!targetModel || this.model === targetModel) && (!change.mode || this.mode === change.mode), 30000);
@@ -1229,6 +1389,7 @@ export class AgyAdapter extends TerminalAdapter {
     this.observeConversationLog();
     if (this.switchTarget) return this.pendingEvents.splice(0);
     this.completeQuestions();
+    this.reconcileNativeRunState();
     const events = this.pendingEvents.splice(0);
     if (this.transcriptPath && existsSync(this.transcriptPath)) {
       try {

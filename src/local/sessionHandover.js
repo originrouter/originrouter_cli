@@ -119,7 +119,15 @@ export function rewriteResumeArgv(argv, nativeSessionId, options = {}) {
 // `--resume <id>` resumes that conversation. `--resume` on its own opens
 // Claude Code's own picker, in which case the conversation is not known
 // until the agent reports it — so there is nothing to check up front.
-export function parseResumeArgv(args) {
+const CODEX_VALUE_FLAGS = new Set([
+  "-c", "--config", "--enable", "--disable",
+  "-m", "--model", "-C", "--cd",
+  "-a", "--ask-for-approval", "-s", "--sandbox",
+  "-i", "--image", "-p", "--profile",
+  "--remote", "--remote-auth-token-env", "--add-dir", "--local-provider",
+]);
+
+export function parseResumeArgv(args, { agent = null } = {}) {
   const list = Array.isArray(args) ? args.map((arg) => String(arg)) : [];
   for (let index = 0; index < list.length; index += 1) {
     const arg = list[index];
@@ -131,6 +139,26 @@ export function parseResumeArgv(args) {
       const next = list[index + 1];
       if (!next || next.startsWith("-")) return null;
       return next.trim() || null;
+    }
+  }
+  if (agent === "codex") {
+    let inResume = false;
+    for (let index = 0; index < list.length; index += 1) {
+      const arg = list[index];
+      if (arg === "--") break;
+      if (CODEX_VALUE_FLAGS.has(arg)) {
+        index += 1;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      if (!inResume) {
+        if (arg === "resume") {
+          inResume = true;
+          continue;
+        }
+        return null;
+      }
+      return arg.trim() || null;
     }
   }
   return null;

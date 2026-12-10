@@ -17,6 +17,12 @@ export class PendingInteractionRegistry {
     this.tombstones = new Map();
   }
 
+  has(interactionId) {
+    this.cleanup();
+    const id = String(interactionId || "");
+    return Boolean(id) && this.entries.has(id);
+  }
+
   request(request, signal) {
     this.cleanup();
     if (signal?.aborted) return Promise.reject(new Error("interaction_aborted"));

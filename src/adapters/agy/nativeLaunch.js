@@ -1,6 +1,10 @@
 // Startup source is metadata, never an agent protocol selector.
 export function agyManagedCommand(conversation) {
-  const runtime = conversation?.runs?.[0]?.runtime;
+  const runs = Array.isArray(conversation?.runs) ? conversation.runs : [];
+  const preferred = runs.find(
+    (run) => run?.runtime && run.status !== 'failed' && run.status !== 'starting',
+  ) || runs.find((run) => run?.runtime === 'agy-acp') || runs[0];
+  const runtime = preferred?.runtime;
   return runtime === 'agy-acp' ? 'agy-acp' : 'agy';
 }
 

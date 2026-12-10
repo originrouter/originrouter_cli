@@ -239,6 +239,20 @@ export class ExternalAgentRelayRouter {
       });
       return true;
     }
+    if (
+      payload.type === "agent.message"
+      && Array.isArray(payload.content)
+      && payload.content.length > 0
+      && facts?.runtime
+      && !["agy-acp", "agy-pty"].includes(facts.runtime)
+    ) {
+      await replyControlDelivery({
+        retryable: false,
+        code: "attachments_unsupported",
+        reason: "Attachments are not supported for this Agent runtime yet.",
+      });
+      return true;
+    }
     try {
       this.registry.enqueueCommand(sessionId, payload);
     } catch (error) {

@@ -47,11 +47,50 @@ function runPs(args) {
   }
 }
 
+function pidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists under another user/elevation level.
+    return error?.code === "EPERM";
+  }
+}
+
+function readWindowsProcessStartEpochs(wanted) {
+  const starts = new Map();
+  const alive = wanted.filter((pid) => pidExists(pid));
+  if (alive.length === 0) return { starts, queried: true };
+  try {
+    const filter = alive.map((pid) => `ProcessId=${pid}`).join(" OR ");
+    const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $([DateTimeOffset]$_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds()" } }`;
+    const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+      timeout: 3000,
+    });
+    for (const line of String(output).split(/\r?\n/)) {
+      const match = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const epochMs = Number(match[2]);
+      if (alive.includes(pid) && Number.isFinite(epochMs)) {
+        starts.set(pid, epochMs);
+      }
+    }
+    return { starts, queried: true };
+  } catch {
+    return { starts, queried: false };
+  }
+}
+
 // The start time of every pid in `pids`, as a UTC epoch in milliseconds.
 // A pid that is not running has no entry in the map.
 export function readProcessStartEpochs(pids, {
-  ps = runPs,
+  ps = null,
   now = Date.now,
+  platform = process.platform,
 } = {}) {
   const wanted = [...new Set(pids.map((pid) => Number(pid)).filter((pid) => (
     Number.isInteger(pid) && pid > 0
@@ -59,7 +98,11 @@ export function readProcessStartEpochs(pids, {
   const starts = new Map();
   if (wanted.length === 0) return starts;
 
-  const output = ps(["-o", "pid=,etime=", "-p", wanted.join(",")]);
+  if (platform === "win32" && !ps) {
+    return readWindowsProcessStartEpochs(wanted).starts;
+  }
+
+  const output = (ps || runPs)(["-o", "pid=,etime=", "-p", wanted.join(",")]);
   if (!output) return starts;
 
   const sampledAt = now();
@@ -75,8 +118,8 @@ export function readProcessStartEpochs(pids, {
 }
 
 // The start time of one process, or null when it is not running.
-export function processStartEpochMs(pid, { ps = runPs, now = Date.now } = {}) {
-  return readProcessStartEpochs([pid], { ps, now }).get(Number(pid)) ?? null;
+export function processStartEpochMs(pid, { ps = null, now = Date.now, platform = process.platform } = {}) {
+  return readProcessStartEpochs([pid], { ps, now, platform }).get(Number(pid)) ?? null;
 }
 
 // Whether `pid` is still the process that started at `startedAt`.
@@ -87,13 +130,26 @@ export function processStartEpochMs(pid, { ps = runPs, now = Date.now } = {}) {
 // module exists to prevent. A caller that has no start time to compare
 // against gets the weaker answer.
 export function isSameLiveProcess(pid, startedAt, {
-  ps = runPs,
+  ps = null,
   now = Date.now,
   toleranceMs = START_TIME_TOLERANCE_MS,
+  platform = process.platform,
 } = {}) {
   const numericPid = Number(pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) return false;
-  const start = processStartEpochMs(numericPid, { ps, now });
+  if (platform === "win32" && !ps) {
+    if (!pidExists(numericPid)) return false;
+    const { starts, queried } = readWindowsProcessStartEpochs([numericPid]);
+    const start = starts.get(numericPid) ?? null;
+    if (start === null) {
+      // If PowerShell could not run on this host, avoid falsely treating a live
+      // PID as dead and stealing active thread locks.
+      return !queried;
+    }
+    if (!Number.isFinite(Number(startedAt))) return true;
+    return Math.abs(start - Number(startedAt)) <= toleranceMs;
+  }
+  const start = processStartEpochMs(numericPid, { ps, now, platform });
   if (start === null) return false;
   if (!Number.isFinite(Number(startedAt))) return true;
   return Math.abs(start - Number(startedAt)) <= toleranceMs;

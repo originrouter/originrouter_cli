@@ -5,7 +5,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 
 import Database from "better-sqlite3";
 
@@ -1290,7 +1290,7 @@ export class AgentCatalog {
         last_seen_at = excluded.last_seen_at
     `);
     for (const candidate of new Set(paths)) {
-      const locator = candidate.startsWith("/")
+      const locator = (isAbsolute(candidate) || /^[a-zA-Z]:[\\/]/.test(candidate))
         ? canonicalPath(candidate)
         : canonicalPath(join(workspace?.canonical_path || process.cwd(), candidate));
       if (!locator) continue;
@@ -1751,12 +1751,15 @@ export class AgentCatalog {
     `).get(params);
     if (byId) return { ...byId, trusted: Boolean(byId.trusted) };
     const canonical = canonicalPath(value);
+    const pathMatch = process.platform === "win32"
+      ? "canonical_path = @canonical COLLATE NOCASE"
+      : "canonical_path = @canonical";
     const row = this.db.prepare(`
       SELECT workspace_id, device_id, display_name, canonical_path,
              repo_root, trusted, unattended_authorized_at,
              unattended_authorization_subject, created_at, updated_at
       FROM agent_workspaces
-      WHERE canonical_path = @canonical${deviceClause}
+      WHERE ${pathMatch}${deviceClause}
       LIMIT 1
     `).get({ ...params, canonical });
     return row ? { ...row, trusted: Boolean(row.trusted) } : null;
@@ -1767,12 +1770,15 @@ export class AgentCatalog {
     if (!requested) return null;
     const canonical = resolve(requested);
     const normalizedDeviceId = safeText(deviceId, 191);
+    const pathMatch = process.platform === "win32"
+      ? "canonical_path = @canonical COLLATE NOCASE"
+      : "canonical_path = @canonical";
     const row = this.db.prepare(`
       SELECT workspace_id, device_id, display_name, canonical_path,
              repo_root, trusted, unattended_authorized_at,
              unattended_authorization_subject, created_at, updated_at
       FROM agent_workspaces
-      WHERE canonical_path = @canonical
+      WHERE ${pathMatch}
         AND (@deviceId = '' OR device_id = @deviceId)
       LIMIT 1
     `).get({ canonical, deviceId: normalizedDeviceId });

@@ -1,16 +1,39 @@
 import { completeJsonlChunk } from "../../utils/jsonl.js";
+import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { displaySafeToolInput } from "../../runtime/displaySafeToolInput.js";
 import { mapCodexAssistantText, mapCodexNotification } from "./eventMapper.js";
 
-function sessionsRoot() {
-  return process.env.CODEX_HOME
-    ? join(process.env.CODEX_HOME, "sessions")
-    : join(homedir(), ".codex", "sessions");
+function codexHomeDir(codexHome = null) {
+  return codexHome || process.env.CODEX_HOME || join(homedir(), ".codex");
+}
+
+function sessionsRoot(codexHome = null) {
+  return join(codexHomeDir(codexHome), "sessions");
+}
+
+function archivedSessionsRoot(codexHome = null) {
+  return join(codexHomeDir(codexHome), "archived_sessions");
+}
+
+function normalizeCodexPathForCompare(value) {
+  let normalized = String(value || "").trim();
+  if (!normalized) return "";
+  try {
+    if (existsSync(normalized)) {
+      normalized = realpathSync.native(normalized);
+    }
+  } catch {}
+  if (process.platform === "win32" || /^[a-zA-Z]:[\\/]/.test(normalized) || normalized.startsWith("\\\\?\\")) {
+    normalized = normalized.replace(/^\\\\\?\\/, "").replaceAll("/", "\\").replace(/\\+$/, "");
+    if (/^[a-zA-Z]:$/.test(normalized)) normalized += "\\";
+    return normalized.toLowerCase();
+  }
+  return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
 }
 
 function dateParts(now = new Date()) {
@@ -67,8 +90,13 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
     const item = payload.type === "item_completed" ? payload.item : null;
     if (item?.id && ["ContextCompaction", "EnteredReviewMode", "ExitedReviewMode"].includes(item.type)) {
       const type = item.type[0].toLowerCase() + item.type.slice(1);
-      return mapCodexNotification("item/completed", { item: { ...item, type }, turnId: payload.turn_id })
-        .map(event => ({ ...event, createdAt }));
+      const reviewText = item.review
+        ?? item.user_facing_hint
+        ?? (typeof item.review_output === "string" ? item.review_output : item.review_output?.overall_explanation);
+      return mapCodexNotification("item/completed", {
+        item: { ...item, type, ...(reviewText != null ? { review: reviewText } : {}) },
+        turnId: payload.turn_id,
+      }).map(event => ({ ...event, createdAt }));
     }
     const itemText = () => (Array.isArray(item?.content) ? item.content : [])
       .filter(part => part?.type === "text" || part?.type === "Text").map(part => part.text).join("\n");
@@ -145,8 +173,12 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
         summary: "Codex goal updated",
         metadata: {
           status: String(payload.status || payload.goal?.status || "").slice(0, 32),
-          tokens_used: Number(payload.tokens_used || payload.goal?.tokens_used || 0),
-          token_budget: Number(payload.token_budget || payload.goal?.token_budget || 0),
+          tokens_used: Number(
+            payload.goal?.tokensUsed ?? payload.tokensUsed ?? payload.tokens_used ?? payload.goal?.tokens_used ?? 0,
+          ),
+          token_budget: Number(
+            payload.goal?.tokenBudget ?? payload.tokenBudget ?? payload.token_budget ?? payload.goal?.token_budget ?? 0,
+          ),
         },
         eventId: eventId(raw, lineIndex, "goal"),
       }];
@@ -245,26 +277,158 @@ function sessionMeta(path) {
   }
 }
 
+function readThreadRowFromStateDb(threadId, { codexHome = null } = {}) {
+  const id = String(threadId || "").trim();
+  if (!id) return null;
+  const sqliteRoot = process.env.CODEX_SQLITE_HOME || codexHomeDir(codexHome);
+  const dbPath = join(sqliteRoot, "state_5.sqlite");
+  if (!existsSync(dbPath)) return null;
+  let db = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 1000 });
+    const columns = db.pragma("table_info(threads)").map((col) => col.name);
+    if (!columns.includes("id")) return null;
+    const selectCols = [
+      "id",
+      columns.includes("rollout_path") ? "rollout_path" : "NULL AS rollout_path",
+      columns.includes("model_provider") ? "model_provider" : "NULL AS model_provider",
+      columns.includes("cwd") ? "cwd" : "NULL AS cwd",
+      columns.includes("archived") ? "archived" : "0 AS archived",
+    ];
+    return db.prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ? LIMIT 1`).get(id) || null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+function scanAllCodexSessionsForThread(threadId, { codexHome = null } = {}) {
+  const id = String(threadId || "").trim();
+  if (!id) return null;
+  const matchesFile = (path) => {
+    const meta = sessionMeta(path);
+    const metaId = String(meta.id || meta.session_id || "");
+    if (metaId !== id) return null;
+    return {
+      rolloutPath: path,
+      modelProvider: String(meta.model_provider || "").trim() || null,
+      cwd: String(meta.cwd || "").trim() || null,
+      originator: String(meta.originator || "").trim() || null,
+      meta,
+    };
+  };
+  const root = sessionsRoot(codexHome);
+  if (existsSync(root)) {
+    let years = [];
+    try { years = readdirSync(root).sort().reverse(); } catch {}
+    for (const year of years) {
+      const yearDir = join(root, year);
+      let months = [];
+      try { months = readdirSync(yearDir).sort().reverse(); } catch { continue; }
+      for (const month of months) {
+        const monthDir = join(yearDir, month);
+        let days = [];
+        try { days = readdirSync(monthDir).sort().reverse(); } catch { continue; }
+        for (const day of days) {
+          const dayDir = join(monthDir, day);
+          let files = [];
+          try { files = readdirSync(dayDir); } catch { continue; }
+          // Fast path: check files whose name contains the thread id first.
+          const prioritized = [
+            ...files.filter((name) => name.endsWith(".jsonl") && name.includes(id)),
+            ...files.filter((name) => name.endsWith(".jsonl") && !name.includes(id)),
+          ];
+          for (const name of prioritized) {
+            const match = matchesFile(join(dayDir, name));
+            if (match) return { ...match, archived: false };
+          }
+        }
+      }
+    }
+  }
+  const archivedRoot = archivedSessionsRoot(codexHome);
+  if (existsSync(archivedRoot)) {
+    let files = [];
+    try { files = readdirSync(archivedRoot); } catch {}
+    const prioritized = [
+      ...files.filter((name) => name.endsWith(".jsonl") && name.includes(id)),
+      ...files.filter((name) => name.endsWith(".jsonl") && !name.includes(id)),
+    ];
+    for (const name of prioritized) {
+      const match = matchesFile(join(archivedRoot, name));
+      if (match) return { ...match, archived: true };
+    }
+  }
+  return null;
+}
+
+export function readCodexThreadResumeInfo(threadId, { codexHome = null } = {}) {
+  const id = String(threadId || "").trim();
+  if (!id) return null;
+  const row = readThreadRowFromStateDb(id, { codexHome });
+  if (row) {
+    const rolloutPath = row.rollout_path && existsSync(row.rollout_path) ? row.rollout_path : null;
+    const meta = rolloutPath ? sessionMeta(rolloutPath) : {};
+    const modelProvider = String(row.model_provider || meta.model_provider || "").trim() || null;
+    const cwd = String(row.cwd || meta.cwd || "").trim() || null;
+    const originator = String(meta.originator || "").trim() || null;
+    if (rolloutPath || modelProvider || cwd) {
+      return {
+        threadId: id,
+        rolloutPath,
+        modelProvider,
+        cwd,
+        originator,
+        archived: Boolean(row.archived),
+      };
+    }
+  }
+  const scanned = scanAllCodexSessionsForThread(id, { codexHome });
+  return scanned ? { threadId: id, ...scanned } : null;
+}
+
 export function findCodexTranscript({
   cwd,
   startedAt,
   sessionId = null,
   originators = ["codex-tui", "codex_exec"],
+  codexHome = null,
 }) {
+  const normalizedCwd = normalizeCodexPathForCompare(cwd);
+  if (sessionId) {
+    const resumeInfo = readCodexThreadResumeInfo(sessionId, { codexHome });
+    if (resumeInfo?.rolloutPath && existsSync(resumeInfo.rolloutPath)) {
+      const cwdMatches = !normalizedCwd
+        || !resumeInfo.cwd
+        || normalizeCodexPathForCompare(resumeInfo.cwd) === normalizedCwd;
+      const originatorMatches = !Array.isArray(originators)
+        || !resumeInfo.originator
+        || originators.includes(resumeInfo.originator);
+      if (cwdMatches && originatorMatches) {
+        return resumeInfo.rolloutPath;
+      }
+    }
+  }
   const candidates = [];
   for (const offset of [0, -1]) {
     const date = new Date(Date.now() + offset * 24 * 60 * 60 * 1000);
-    const dir = join(sessionsRoot(), ...dateParts(date));
+    const dir = join(sessionsRoot(codexHome), ...dateParts(date));
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir)) {
       if (!name.endsWith(".jsonl")) continue;
       const path = join(dir, name);
       try {
         const stat = statSync(path);
-        if (stat.birthtimeMs < startedAt - 5000) continue;
-        if (stat.mtimeMs < startedAt - 5000) continue;
+        // Only apply freshness bounds during heuristic discovery of a newly
+        // started session; an explicit sessionId lookup may target a resumed
+        // rollout created earlier in the same day or on a prior day.
+        if (!sessionId) {
+          if (stat.birthtimeMs > 0 && stat.birthtimeMs < startedAt - 5000) continue;
+          if (stat.mtimeMs < startedAt - 5000) continue;
+        }
         const meta = sessionMeta(path);
-        if (String(meta.cwd || "") !== String(cwd || "")) continue;
+        if (normalizeCodexPathForCompare(meta.cwd) !== normalizedCwd) continue;
         // A spawned agent inherits its parent's cwd and TUI originator.
         if (!sessionId && (meta.parent_thread_id || meta.source?.subagent)) continue;
         if (sessionId && String(meta.id || meta.session_id || "") !== String(sessionId)) continue;

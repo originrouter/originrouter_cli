@@ -166,6 +166,7 @@ export class SessionLifecycleSweeper {
             try {
               this.registry.enqueueCommand(candidate.sessionId, {
                 type: "session.stop",
+                sessionId: candidate.sessionId,
                 reason: "idle_timeout",
               });
               stopRequested += 1;

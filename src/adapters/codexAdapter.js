@@ -9,6 +9,7 @@ import { mapCodexAppServerEvent, mapCodexApprovalRequest, mapCodexNotification }
 import { contextCompactionEvent } from "../agent/slashCommands.js";
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
 import { CodexJsonlScanner, readCodexConversationHistory } from "./codex/jsonlScanner.js";
+import { CodexAuthoritativeThreadTracker } from "./codex/turnState.js";
 import { assertNoCodexBypassFlag } from "../runtime/codexAppServerPrimitives.js";
 import {
   permissionEventToInteraction,
@@ -50,6 +51,7 @@ export class CodexAdapter extends TerminalAdapter {
     this.nativeConfig = Boolean(nativeConfig);
     this.routedModel = null;
     this.modelProvider = null;
+    this.threadStatusTracker = new CodexAuthoritativeThreadTracker();
   }
 
   setRoutedModel(model) {
@@ -186,6 +188,18 @@ export class CodexAdapter extends TerminalAdapter {
           }
           onEventsReady?.();
         },
+        onThreadStatus: (notifiedThreadId, status) => {
+          const observed = this.threadStatusTracker.observeStatus(notifiedThreadId, status);
+          if (observed.changed) {
+            this.pendingEvents.push({
+              type: "agent.turn.state",
+              provider: "codex",
+              state: observed.state,
+              source: "codex_thread_status",
+            });
+            onEventsReady?.();
+          }
+        },
         onThread: (thread, meta = null) => {
           if (thread.ephemeral || thread.parentThreadId || thread.source?.subAgent || !thread.id) return;
           const hadThread = Boolean(this.nativeThread);
@@ -196,6 +210,17 @@ export class CodexAdapter extends TerminalAdapter {
             this.closeRolloutWatcher();
             this.previousThread = this.nativeThread;
             this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
+            const initialStatus = this.threadStatusTracker.reset(thread.id, thread.status);
+            if (initialStatus.changed) {
+              this.pendingEvents.push({
+                type: "agent.turn.state",
+                provider: "codex",
+                state: initialStatus.state,
+                source: "codex_thread_status",
+              });
+            }
+          } else {
+            this.threadStatusTracker.setMainThreadId(thread.id);
           }
           this.nativeThread = thread;
           this.scanner.transcriptPath = thread.path || null;
@@ -371,10 +396,16 @@ export class CodexAdapter extends TerminalAdapter {
           event.text.trim() === this.submission.message.trim()) this.submission.finish(null);
     }
     const compact = this.nativeCompact;
-    return [...this.pendingEvents.splice(0), ...scanned.map(event =>
-      compact?.operationId && compact.operationId === event.operationId
+    const backgroundActive = this.threadStatusTracker.hasActiveChildren();
+    return [...this.pendingEvents.splice(0), ...scanned.map(event => {
+      let next = compact?.operationId && compact.operationId === event.operationId
         ? { ...event, commandName: "compact", commandRequestId: compact.requestId }
-        : event)];
+        : event;
+      if (next.type === "agent.task.complete" && backgroundActive) {
+        next = { ...next, fullyIdle: false, backgroundActive: true };
+      }
+      return next;
+    })];
   }
 
   closeRolloutWatcher() {

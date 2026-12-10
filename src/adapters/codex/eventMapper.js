@@ -52,6 +52,21 @@ function toolNameForItem(item) {
   return item.type || "tool";
 }
 
+function extractMcpResultText(result) {
+  if (result == null) return "";
+  if (typeof result === "string") return result;
+  if (Array.isArray(result.content)) {
+    const texts = result.content
+      .map((part) => (typeof part === "string" ? part : part?.text || part?.value || ""))
+      .filter(Boolean);
+    if (texts.length) return texts.join("\n");
+  }
+  if (result.structuredContent !== undefined) {
+    try { return JSON.stringify(result.structuredContent); } catch {}
+  }
+  try { return JSON.stringify(result); } catch { return ""; }
+}
+
 function mapCodexThreadItem(method, item = {}) {
   const completed = method === "item/completed";
   const lifecycleId = safeText(item.id, 195);
@@ -154,12 +169,13 @@ function mapCodexThreadItem(method, item = {}) {
         eventId: lifecycleId ? `codex_item_${lifecycleId}_started` : undefined,
       }];
     }
+    const resultText = item.error?.message || extractMcpResultText(item.result) || item.status || "completed";
     return [{
       type: "agent.tool_call.end",
       provider: "codex",
       callId: item.id,
       tool,
-      content: safeText(item.error?.message || item.result || item.status || "completed", 4096),
+      content: safeText(resultText, 4096),
       isError: item.success === false || ["failed", "declined", "error"].includes(String(item.status || "").toLowerCase()),
       eventId: lifecycleId ? `codex_item_${lifecycleId}_completed` : undefined,
     }];
@@ -225,9 +241,9 @@ export function mapCodexNotification(method, params = {}) {
     const settings = params.threadSettings || {};
     return [activity("settings_applied", "Codex session settings updated", "", {
       model: settings.model,
-      model_provider_id: settings.modelProviderId,
+      model_provider_id: settings.modelProvider ?? settings.modelProviderId,
       approval_policy: settings.approvalPolicy,
-      reasoning_effort: settings.reasoningEffort,
+      reasoning_effort: settings.effort ?? settings.reasoningEffort,
       service_tier: settings.serviceTier,
       collaboration_mode: settings.collaborationMode?.mode,
     }, { visibility: "diagnostic" })];
@@ -387,13 +403,16 @@ function mapCodexAppServerEventInternal(message) {
   }
 
   if (type === "exec_command_end") {
+    const exitCodeNum = message.exit_code == null ? null : Number(message.exit_code);
+    const statusLower = String(message.status || "").toLowerCase();
     return [{
       type: "agent.tool_call.end",
       provider: "codex",
       callId: message.call_id || message.id,
       content: message.output || message.error || "",
       isError: Boolean(message.error)
-        || (Number.isFinite(Number(message.exit_code)) && Number(message.exit_code) !== 0),
+        || (exitCodeNum !== null && Number.isFinite(exitCodeNum) && exitCodeNum !== 0)
+        || ["failed", "declined", "error"].includes(statusLower),
     }];
   }
 
@@ -408,12 +427,16 @@ function mapCodexAppServerEventInternal(message) {
   }
 
   if (type === "patch_apply_end") {
+    const statusLower = String(message.status || "").toLowerCase();
+    const isError = typeof message.success === "boolean"
+      ? !message.success
+      : ["failed", "declined", "error"].includes(statusLower);
     return [{
       type: "agent.tool_call.end",
       provider: "codex",
       callId: message.call_id || message.id || "patch",
       content: message.stdout || message.stderr || "",
-      isError: !message.success,
+      isError,
     }];
   }
 

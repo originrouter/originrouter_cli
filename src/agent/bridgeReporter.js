@@ -9,7 +9,11 @@ import { getStateDir } from "../persistence/state.js";
 import { DEFAULT_ORIGINROUTER_CONTROL_BASE_URL } from "../config/providerRoutes.js";
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { accessTokenFor, OAUTH_RESOURCES } from "../runtime/authContract.js";
-import { normalizeTurnSeq, normalizeTurnState } from "../local/turnStateTracker.js";
+import {
+  isNonFinalTaskCompletion,
+  normalizeTurnSeq,
+  normalizeTurnState,
+} from "../local/turnStateTracker.js";
 import {
   compactText,
   projectRuntimeEvent,
@@ -242,6 +246,7 @@ export function createRuntimeEventReporter({
   // completed task, while still allowing real structured turn results to
   // notify the user.
   let taskActive = false;
+  let taskIdleViaStateAt = 0;
   let lastReportedTurnSeq = 0;
   let activeDirectRootTaskId = "";
 
@@ -399,17 +404,38 @@ export function createRuntimeEventReporter({
       if (telemetryUploader?.schedule) telemetryUploader.schedule();
       else if (telemetryUploader?.flush) void telemetryUploader.flush().catch(() => {});
     }
-    if (payload.event_type === "agent.task.started") {
+    const rawEventForLatch = eventType === "agent.event" ? extra.event : extra;
+    const isNonFinalComplete = isNonFinalTaskCompletion(rawEventForLatch);
+    if (rawEventForLatch?.type === "agent.turn.state") {
+      if (["running", "waiting_approval", "waiting_input", "waiting_device"].includes(payload.turn_state)) {
+        taskActive = true;
+        taskIdleViaStateAt = 0;
+      } else if (payload.turn_state === "idle") {
+        // Record when authoritative level state moved to idle so a task_complete /
+        // result event arriving a few milliseconds later can still emit one
+        // `task_result_ready` notification instead of being silently dropped.
+        if (taskActive) taskIdleViaStateAt = Date.now();
+        taskActive = false;
+      }
+    } else if (payload.event_type === "agent.task.started") {
       // Launching a runtime and receiving the provider's structured turn
       // start can describe the same task. One activity event is enough unless
       // the authoritative `turn_seq` has advanced to a newer turn.
       if (taskActive && !(payload.turn_seq > lastReportedTurnSeq)) return tail;
       taskActive = true;
+      taskIdleViaStateAt = 0;
+    } else if (isNonFinalComplete) {
+      // Main turn paused while background tasks or subagents continue running.
+      // Keep the reporter's active latch open and never fire an early completion notice.
+      taskActive = true;
+      taskIdleViaStateAt = 0;
+      return tail;
     } else if (
       payload.event_type === "agent.task.complete" ||
       payload.event_type === "agent.task.failed"
     ) {
-      if (taskActive) {
+      const recentlyClosedByState = taskIdleViaStateAt > 0 && Date.now() - taskIdleViaStateAt < 5_000;
+      if (taskActive || recentlyClosedByState) {
         payload.event_type = payload.event_type === "agent.task.complete"
           ? "task_result_ready"
           : "task_failed";
@@ -418,12 +444,14 @@ export function createRuntimeEventReporter({
           : "Task needs attention";
         payload.current_step = payload.summary;
         taskActive = false;
+        taskIdleViaStateAt = 0;
       }
     } else if (payload.event_type === "agent.task.aborted") {
       // Aborts are terminal for the current turn even though the long-lived
       // Agent process remains online. Do not let a later session heartbeat or
       // reconnect resurrect the turn as active.
       taskActive = false;
+      taskIdleViaStateAt = 0;
       payload.summary = "Task interrupted";
       payload.current_step = payload.summary;
     } else if (
@@ -434,6 +462,7 @@ export function createRuntimeEventReporter({
       // a separate task result. Both end the active turn and must clear the
       // reporter's active-turn latch.
       taskActive = false;
+      taskIdleViaStateAt = 0;
     } else if (
       eventType === "session.exited" &&
       payload.status === "failed" &&

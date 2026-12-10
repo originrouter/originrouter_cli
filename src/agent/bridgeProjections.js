@@ -418,6 +418,35 @@ function projectRuntimeEvent({ eventType, event, summary, riskLevel }) {
   })[rawNestedType] || rawNestedType;
   if (!nestedType) return null;
   if (
+    nestedType === "agent.task.complete"
+    && (event?.fullyIdle === false || event?.backgroundActive === true)
+  ) {
+    return {
+      eventType: "status",
+      status: "running",
+      summary: "Agent is running",
+      detail: compactText(event?.source || event?.reason, 512),
+      currentStep: "Running",
+    };
+  }
+  if (nestedType === "agent.turn.state") {
+    const state = safeText(event?.state ?? event?.turn_state ?? event?.turnState, 32).toLowerCase();
+    const running = state === "running" || state === "waiting_approval" || state === "waiting_input" || state === "waiting_device";
+    return {
+      eventType: "status",
+      status: state === "waiting_approval" || state === "waiting_input" ? state : "running",
+      summary: running ? "Agent is running" : "Agent is ready",
+      detail: compactText(event?.source || event?.reason, 512),
+      currentStep: state === "waiting_approval"
+        ? "Waiting for approval"
+        : state === "waiting_input"
+          ? "Waiting for input"
+          : running
+            ? "Running"
+            : "Ready",
+    };
+  }
+  if (
     nestedType === "agent.interaction.requested"
     && event?.payload
     && ["confirm", "questions", "form", "url"].includes(event?.kind)

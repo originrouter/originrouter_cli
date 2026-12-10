@@ -3,7 +3,7 @@ import { defaultConversationTitle } from "../agent/agentTitleSource.js";
 import { publicPermissionState } from "../runtime/agentPermissionState.js";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 
 const SCHEMA_VERSION = 8;
@@ -95,7 +95,7 @@ function workspaceTrustError(code, message) {
 
 function isWithinPath(candidate, parent) {
   const rel = relative(parent, candidate);
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== "..");
+  return rel === "" || (!isAbsolute(rel) && !rel.startsWith(`..${sep}`) && rel !== "..");
 }
 
 function assertTrustableWorkspacePath(value) {

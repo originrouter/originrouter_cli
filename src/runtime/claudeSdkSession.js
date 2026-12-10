@@ -25,19 +25,27 @@ import {
 import {
   buildAgentProviderEnv,
   buildClaudeSettingsOverride,
+  remoteCodingRouteTarget,
+  willRouteRemoteCoding,
 } from "../config/claudeConfig.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
 import { applyConfiguredPricing } from "../collaboration/configuredPricing.js";
-import { workspaceDisplayPath } from "../persistence/agentCatalog.js";
+import { workspaceDisplayPath, isCurrentNativeRename } from "../persistence/agentCatalog.js";
+import { checkNativeAgentResume } from "../agent/agentConversationDeletion.js";
 import { DEFAULT_DEVICE_ID } from "../constants.js";
+import { RemoteCodingProxyManager } from "../proxy/remoteCodingProxyManager.js";
 import {
+  NOOP_REMOTE_CODING_SNAPSHOT,
   readLocalProxySnapshot,
+  snapshotRemoteCodingStatus,
   staticProxyStatusFn,
 } from "../proxy/snapshot.js";
+import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import {
   ensureDevice,
   ensureStateDir,
   readConfig,
+  readLocalApiConfig,
 } from "../persistence/state.js";
 import { buildProviderConfigEvent } from "../util/providerConfigEvent.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
@@ -53,6 +61,7 @@ import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import {
   defaultConversationTitle,
+  findClaudeTranscriptPath,
   looksLikePlaceholderTitle,
   readClaudeTranscriptTitle,
 } from "../agent/agentTitleSource.js";
@@ -112,7 +121,11 @@ import {
   resolveAgentDetailProfile,
 } from "./agentDetailProfile.js";
 import { AiApprovalReviewer } from "./aiApprovalReviewer.js";
-import { inheritedPermissionConfiguration, resolveAgentAutonomyConfiguration } from "./agentAutonomyConfiguration.js";
+import {
+  inheritedPermissionConfiguration,
+  resolveAgentAutonomyConfiguration,
+  resumedPermissionConfiguration,
+} from "./agentAutonomyConfiguration.js";
 import { resolveDefaultAgentAutonomy } from "./agentDefaults.js";
 import {
   aiReviewPolicyFromEnvironment,
@@ -416,6 +429,9 @@ export async function runClaudeSdkSession(rawArgs) {
   const relayAccount = captureRelayAccountContext(stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOriginRouterOptions(rawArgs);
+  if (typeof options.resume === "string" && options.resume) {
+    checkNativeAgentResume(relayAccount.stateDir, "claude", options.resume);
+  }
   if (options.nativeConfig && (options.provider || options.launchProvider)) throw new Error("--provider cannot be combined with --native-config");
   const collaborationWorker = isCollaborationSessionPayload({
     ...options, sessionId: options.session,
@@ -450,6 +466,29 @@ export async function runClaudeSdkSession(rawArgs) {
     config,
     launchOverride: options.detailProfile,
   });
+  let remoteCodingProxyManager = null;
+  let remoteCodingStatus = staticProxyStatusFn(NOOP_REMOTE_CODING_SNAPSHOT);
+  if (options.nativeConfig !== true && willRouteRemoteCoding(config, "claude")) {
+    const relayConfig = readLocalApiConfig();
+    const configuredRelayUrl =
+      options.relay ||
+      process.env.ORIGINROUTER_RELAY ||
+      relayConfig.relayUrl;
+    const { relayUrl } = await resolveRelayEndpoint({ configuredRelayUrl });
+    remoteCodingProxyManager = new RemoteCodingProxyManager({
+      stateDir,
+      relayUrl,
+      deviceId: effectiveDeviceId,
+      targetDeviceId: remoteCodingRouteTarget(config, "claude"),
+    });
+    const started = await remoteCodingProxyManager.start();
+    if (!started.ok) {
+      throw new Error(`Failed to start remote-coding relay proxy: ${started.error}`);
+    }
+    remoteCodingStatus = staticProxyStatusFn(
+      await snapshotRemoteCodingStatus(remoteCodingProxyManager),
+    );
+  }
   let providerResult = options.nativeConfig === true ? { env: {}, provider: null, source: "native-config" } : await buildAgentProviderEnv("claude", config, {
     provider: options.provider,
     // The session id rides along as the route credential so the compatibility
@@ -459,6 +498,10 @@ export async function runClaudeSdkSession(rawArgs) {
     proxyStatus: staticProxyStatusFn(proxySnapshot),
     proxyAlias: launchProvider?.proxyAlias,
     proxyRoutesHash: launchProvider?.proxyRoutesHash,
+    remoteCodingStatus,
+  }).catch(async (error) => {
+    await remoteCodingProxyManager?.stop().catch(() => {});
+    throw error;
   });
   let originrouterCodingProxy = null;
   let localAgentBridge = null;
@@ -598,21 +641,32 @@ export async function runClaudeSdkSession(rawArgs) {
     threadLock = null;
     lockedNativeSessionId = "";
   };
-  const claimManagedThreadLock = (nativeId) => {
+  const claimManagedThreadLock = (nativeId, { required = false } = {}) => {
     const id = String(nativeId || "").trim();
     if (!id || lockedNativeSessionId === id) return;
     if (threadLock) releaseManagedThreadLock();
+    let lock;
     try {
-      const lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
-      if (lock.ok) {
-        threadLock = lock;
-        lockedNativeSessionId = id;
-        releaseThreadLockOnExit(lock);
-      }
-    } catch {}
+      lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
+    } catch {
+      return;
+    }
+    if (lock.ok) {
+      threadLock = lock;
+      lockedNativeSessionId = id;
+      releaseThreadLockOnExit(lock);
+      return;
+    }
+    if (required && lock.holder) {
+      const error = new Error("This Claude conversation is already open in another process on this device.");
+      error.code = "CONVERSATION_ALREADY_ACTIVE";
+      throw error;
+    }
   };
-  if (claudeSessionId) claimManagedThreadLock(claudeSessionId);
-  let transcriptPath = claudeTranscriptPathForSession(cwd, claudeSessionId);
+  if (claudeSessionId) claimManagedThreadLock(claudeSessionId, { required: true });
+  const resolveClaudeTranscript = (nativeId) =>
+    findClaudeTranscriptPath(nativeId, cwd) || claudeTranscriptPathForSession(cwd, nativeId);
+  let transcriptPath = resolveClaudeTranscript(claudeSessionId);
   // Claude Code names the session itself, and it does so *after* the first
   // turn: the name lands in the transcript as an `ai-title` record. Until
   // then there is no title, and the placeholder stands — which is the truth,
@@ -685,12 +739,15 @@ export async function runClaudeSdkSession(rawArgs) {
       "--originrouter-auto-allow requires --originrouter-autonomy custom or no explicit profile",
     );
   }
-  const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir });
   const hasExplicitAutonomy = Boolean(
     options.autonomyProfile
     || (options.autonomyAllowedScopes || []).length
     || options.approvalPolicyReference,
   );
+  const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir })
+    || (!hasExplicitAutonomy && claudeSessionId
+      ? resumedPermissionConfiguration("claude", claudeSessionId, { stateDir })
+      : null);
   const deviceDefaultPermission = !inheritedPermission && !hasExplicitAutonomy
     ? resolveDefaultAgentAutonomy(config, {
         stateDir,
@@ -749,6 +806,7 @@ export async function runClaudeSdkSession(rawArgs) {
     ? Promise.resolve({ ok: true, skipped: true })
     : reportAgentConversationMetadata(
       {
+        sessionId,
         conversationId,
         agentType: "claude",
         nativeSessionId: claudeSessionId,
@@ -801,7 +859,15 @@ export async function runClaudeSdkSession(rawArgs) {
       outputSampler.reset(supervisorTurnId);
       event = { ...event, supervisorTurnId };
     }
-    if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+    if (event.type === "agent.turn.state") {
+      const nextState = String(event.state || "").trim().toLowerCase();
+      if (nextState === "idle") mainTurnActive = false;
+      else if (["running", "waiting_approval", "waiting_input", "waiting_device"].includes(nextState)) {
+        mainTurnActive = true;
+      }
+    }
+    if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)
+        && !(event.fullyIdle === false || event.backgroundActive === true)) {
       mainTurnActive = false;
     }
     const transientEvent = turnTracker.stampEvent({
@@ -858,7 +924,7 @@ export async function runClaudeSdkSession(rawArgs) {
       ]);
     },
   });
-  const reportMode = (requestId = null) =>
+  const reportMode = (requestId = null, { accepted = null, reason = null } = {}) =>
     sendAgentEvent({
       type: "agent.mode.status",
       provider: "claude",
@@ -867,10 +933,12 @@ export async function runClaudeSdkSession(rawArgs) {
       modeControl: "supported",
       availableModes: CLAUDE_AVAILABLE_MODES,
       requestId,
+      ...(accepted !== null ? { accepted } : {}),
+      ...(reason ? { reason } : {}),
     });
   const permissionState = createAgentPermissionStateTracker({
     stateDir, sessionId, cwd, deviceId: effectiveDeviceId,
-    workspaceId: options.workspaceId, agent: "claude", title: sessionTitle,
+    workspaceId: options.workspaceId, agent: "claude", title: sessionTitle(),
     conversationId: options.conversationId || sessionId,
   });
   const reportAutonomy = (requestId = null, { accepted = null, reason = null } = {}) =>
@@ -924,7 +992,13 @@ export async function runClaudeSdkSession(rawArgs) {
     // forwarded: `auto` is blocked by the session's own settings pin and would
     // come back as a mode the runtime silently left, and `dontAsk` would answer
     // every future request by denying it without asking us.
-    if (!CLAUDE_REMOTE_MODE_IDS.includes(mode)) return false;
+    if (!CLAUDE_REMOTE_MODE_IDS.includes(mode)) {
+      await reportMode(payload?.requestId || null, {
+        accepted: false,
+        reason: "mode_unsupported",
+      });
+      return false;
+    }
     if (!queryRef) {
       pendingModePayload = payload;
       return true;
@@ -932,14 +1006,12 @@ export async function runClaudeSdkSession(rawArgs) {
     try {
       await queryRef.setPermissionMode(mode);
       currentMode = mode;
-      await reportMode(payload?.requestId || null);
+      await reportMode(payload?.requestId || null, { accepted: true });
       return true;
     } catch (error) {
-      await sendAgentEvent({
-        type: "agent.adapter.status",
-        provider: "claude",
-        state: "mode_change_failed",
-        message: error.message,
+      await reportMode(payload?.requestId || null, {
+        accepted: false,
+        reason: String(error?.message || "mode_change_failed").slice(0, 256),
       });
       return false;
     }
@@ -1263,6 +1335,8 @@ export async function runClaudeSdkSession(rawArgs) {
     // The side history dies with the session; a queued question must not fork
     // a session that is going away.
     sideOpen = false;
+    sideAbortController?.abort();
+    sideAbortController = null;
     sideHistory = [];
     deviceToolApproval.close();
     stopHeartbeat();
@@ -1292,6 +1366,8 @@ export async function runClaudeSdkSession(rawArgs) {
     localAgentBridge = null;
     releaseManagedThreadLock();
     turnTracker.terminate();
+    await remoteCodingProxyManager?.stop().catch(() => {});
+    remoteCodingProxyManager = null;
     await originrouterCodingProxy?.stop().catch(() => {});
     originrouterCodingProxy = null;
     await send("session.exited", { code: 0, signal });
@@ -1304,7 +1380,7 @@ export async function runClaudeSdkSession(rawArgs) {
       preserveActivityAt: isIdleTimeout,
     });
     await runtimeReporter.flush();
-    await telemetry.uploader.flush().catch(() => {});
+    await telemetry.uploader?.flush().catch(() => {});
     telemetry.queue.close();
     if (exitProcess) {
       // claude-sdk owns background handles that can survive an aborted async
@@ -1347,9 +1423,13 @@ export async function runClaudeSdkSession(rawArgs) {
     return { opened: true };
   };
 
+  let sideAbortController = null;
+
   const closeSide = async () => {
     if (!sideOpen) return { closed: false };
     sideOpen = false;
+    sideAbortController?.abort();
+    sideAbortController = null;
     sideHistory = [];
     await sendAgentEvent({
       type: AGENT_SIDE_CLOSED_EVENT,
@@ -1360,6 +1440,7 @@ export async function runClaudeSdkSession(rawArgs) {
   };
 
   const runSideQuestion = async (question) => {
+    if (!sideOpen || stopped) return;
     const queue = new AsyncMessageQueue();
     queue.push(toUserMessage(claudeSideQuestionPrompt({
       question,
@@ -1370,7 +1451,10 @@ export async function runClaudeSdkSession(rawArgs) {
       behavior: "deny",
       message: "Side questions cannot use tools.",
     });
+    const controller = new AbortController();
+    sideAbortController = controller;
     sideTurnActive = true;
+    let failed = false;
     // The App's side composer spins on this mark; the SDK's result message
     // answers agent.task.completed at the other end.
     await emitSideEvent({ type: "agent.task.started", provider: "claude" });
@@ -1387,6 +1471,7 @@ export async function runClaudeSdkSession(rawArgs) {
         options: {
           cwd,
           env: sideEnv,
+          abortController: controller,
           ...(sideSdkBinary.source === "fallback" && sideSdkBinary.path
             ? { pathToClaudeCodeExecutable: sideSdkBinary.path }
             : {}),
@@ -1402,6 +1487,7 @@ export async function runClaudeSdkSession(rawArgs) {
       });
       try {
         for await (const message of sideQuery) {
+          if (controller.signal.aborted || !sideOpen) break;
           for (const mapped of mapClaudeSdkMessage(message, { includeChildContent: false })) {
             // The fork's own session id is an implementation detail: the App
             // knows this stream as the side of the session that spawned it.
@@ -1409,28 +1495,38 @@ export async function runClaudeSdkSession(rawArgs) {
             if (mapped.type === "agent.text" && mapped.text) {
               response += mapped.text;
             }
-            await emitSideEvent(mapped);
+            if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(mapped.type)) {
+              sideTurnActive = false;
+            }
+            if (sideOpen) await emitSideEvent(mapped);
           }
         }
       } finally {
         await sideQuery.return().catch(() => {});
       }
-      sideHistory.push({
-        question: question.slice(0, 8192),
-        response: response.slice(0, 16384),
-      });
-      if (sideHistory.length > 8) sideHistory.splice(0, sideHistory.length - 8);
+      if (!controller.signal.aborted && sideOpen) {
+        sideHistory.push({
+          question: question.slice(0, 8192),
+          response: response.slice(0, 16384),
+        });
+        if (sideHistory.length > 8) sideHistory.splice(0, sideHistory.length - 8);
+      }
     } catch (error) {
-      await emitSideEvent({
-        type: "agent.task.failed",
-        provider: "claude",
-        error: String(error?.message || "side_question_failed").slice(0, 1024),
-      });
+      failed = true;
+      sideTurnActive = false;
+      if (!controller.signal.aborted && sideOpen) {
+        await emitSideEvent({
+          type: "agent.task.failed",
+          provider: "claude",
+          error: String(error?.message || "side_question_failed").slice(0, 1024),
+        });
+      }
     } finally {
+      if (sideAbortController === controller) sideAbortController = null;
       // A query that ends without a result message — a thrown iterator the
       // catch above already reported aside — still owes the App a terminal
       // mark, or its streaming entry never closes.
-      if (sideTurnActive) {
+      if (sideTurnActive && !failed && !controller.signal.aborted && sideOpen) {
         await emitSideEvent({ type: "agent.task.completed", provider: "claude" });
       }
       sideTurnActive = false;
@@ -1598,10 +1694,14 @@ export async function runClaudeSdkSession(rawArgs) {
               error: String(error?.message || "usage_read_failed"),
             }))
           : null;
+        const ok = Boolean(usage && !usage.error);
         await sendAgentEvent(commandResult(command, {
-          accepted: Boolean(usage), action: "usage", data: usage || {},
+          accepted: ok,
+          action: "usage",
+          data: usage || {},
+          ...(usage?.error ? { reason: usage.error } : {}),
         }));
-        return Boolean(usage);
+        return ok;
       }
       case "diff": {
         const result = await claudeGitDiff();
@@ -1710,6 +1810,9 @@ export async function runClaudeSdkSession(rawArgs) {
           await sendAgentEvent(commandResult(command, {
             accepted: false, reason: "missing_name",
           }));
+          return false;
+        }
+        if (claudeSessionId && !isCurrentNativeRename(relayAccount.stateDir, "claude", claudeSessionId, nextTitle, payload)) {
           return false;
         }
         if (!await renameNativeTitle({ agent_type: "claude", native_session_id: claudeSessionId }, nextTitle)) {
@@ -1832,12 +1935,15 @@ export async function runClaudeSdkSession(rawArgs) {
       try {
         return interactions.resolve(payload).accepted;
       } catch (error) {
-        await send("agent.interaction.result", {
+        const failedResult = {
+          type: "agent.interaction.result",
           interactionId: payload?.interactionId,
           responseId: payload?.responseId,
           status: "failed",
           reason: error.message,
-        });
+        };
+        await localAgentBridge?.sendEvent(failedResult);
+        await send("agent.interaction.result", failedResult);
         return false;
       }
     }
@@ -2226,9 +2332,11 @@ export async function runClaudeSdkSession(rawArgs) {
       supportsDeviceTools: true,
       provider: providerResult.provider?.name,
       model,
-      permissionProfile: currentMode,
+      permissionProfile: autonomyProfile,
       startedBy: collaborationWorker ? "collaboration-runtime"
-        : process.env.ORIGINROUTER_MANAGED_AGENT === "1" ? "app-remote" : "local-sdk",
+        : process.env.ORIGINROUTER_MANAGED_AGENT === "1"
+          ? (options.resume ? "app-resume" : "app-remote")
+          : "local-sdk",
       managed: process.env.ORIGINROUTER_MANAGED_AGENT === "1",
       mode: currentMode,
       modeControl: "supported",
@@ -2292,7 +2400,55 @@ export async function runClaudeSdkSession(rawArgs) {
         eventId: `local-message-${launchId}`,
       });
     }
+    const activeBackgroundTasks = new Set();
+    const TERMINAL_BG_TASK_STATUSES = new Set(["completed", "failed", "stopped", "killed", "canceled", "cancelled"]);
+    const NON_BLOCKING_BG_TASK_TYPES = new Set(["local_bash", "shell", "bash", "monitor"]);
     for await (const message of queryRef) {
+      if (message.type === "system" && message.subtype === "task_started" && message.task_id) {
+        const taskType = String(message.task_type || "").trim().toLowerCase();
+        if (message.skip_transcript !== true && !NON_BLOCKING_BG_TASK_TYPES.has(taskType)) {
+          activeBackgroundTasks.add(String(message.task_id));
+        }
+      } else if (message.type === "system" && message.subtype === "task_updated" && message.task_id) {
+        const nextTaskStatus = String(message.patch?.status || message.status || "").trim().toLowerCase();
+        if (TERMINAL_BG_TASK_STATUSES.has(nextTaskStatus)) {
+          activeBackgroundTasks.delete(String(message.task_id));
+        }
+      } else if (message.type === "system" && message.subtype === "task_notification" && message.task_id) {
+        const nextTaskStatus = String(message.status || "").trim().toLowerCase();
+        if (!nextTaskStatus || TERMINAL_BG_TASK_STATUSES.has(nextTaskStatus)) {
+          activeBackgroundTasks.delete(String(message.task_id));
+        }
+      } else if (message.type === "system" && message.subtype === "session_state_changed") {
+        // Claude Agent SDK emits its authoritative engine-level session state
+        // (`running`, `requires_action`, `idle`) across user turns AND background
+        // task wakeups. Forward it directly into TurnStateTracker so background
+        // wakeups immediately show as running and settle cleanly when truly idle.
+        const sdkState = String(message.state || "").trim().toLowerCase();
+        if (sdkState === "running") {
+          await sendAgentEvent({
+            type: "agent.turn.state",
+            provider: "claude",
+            state: "running",
+            source: "claude_sdk_session_state",
+          });
+        } else if (sdkState === "requires_action") {
+          await sendAgentEvent({
+            type: "agent.turn.state",
+            provider: "claude",
+            state: "waiting_input",
+            source: "claude_sdk_session_state",
+          });
+        } else if (sdkState === "idle") {
+          activeBackgroundTasks.clear();
+          await sendAgentEvent({
+            type: "agent.turn.state",
+            provider: "claude",
+            state: "idle",
+            source: "claude_sdk_session_state",
+          });
+        }
+      }
       if (message.type === "system" && message.subtype === "status" &&
           message.status === "compacting" && compactRequest && !compactRequest.started) {
         compactRequest.started = true;
@@ -2318,6 +2474,13 @@ export async function runClaudeSdkSession(rawArgs) {
         // or unidentifiable abort cannot authorize a continuation.
         let event = streamTurnId && ["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(mapped.type)
           ? {...mapped, supervisorTurnId:streamTurnId} : mapped;
+        if (message.type === "result" && event.type === "agent.task.completed" && !message.is_error
+            && !String(message.terminal_reason || "").startsWith("aborted_")
+            && activeBackgroundTasks.size > 0) {
+          // A foreground turn ended while background tasks/subagents are still
+          // running and will wake this session. Keep turn state running.
+          event = { ...event, fullyIdle: false, backgroundActive: true };
+        }
         if (mapped.activity === "context_compacted" && mapped.commandName === "compact" && compactRequest) {
           if (Date.now() - compactRequest.at < 300_000) event = { ...event, commandRequestId: compactRequest.id };
           compactRequest = null;
@@ -2337,8 +2500,11 @@ export async function runClaudeSdkSession(rawArgs) {
           claudeSessionId = event.sessionId;
           claimManagedThreadLock(claudeSessionId);
           model = model || event.model;
-          if (options.nativeConfig === true) await reportSessionModel();
-          transcriptPath = claudeTranscriptPathForSession(cwd, claudeSessionId);
+          if (options.nativeConfig === true) {
+            await reportSessionModel();
+            await reportSessionEffort();
+          }
+          transcriptPath = resolveClaudeTranscript(claudeSessionId);
           await localAgentBridge?.update({
             nativeSessionId: claudeSessionId,
             transcriptPath,
@@ -2391,11 +2557,21 @@ export async function runClaudeSdkSession(rawArgs) {
     }
     await localAgentBridge?.sendEvent({
       type: "agent.task.failed",
+      provider: "claude",
       error: detailedMessage,
     });
     const stampedError = turnTracker.stampEvent({
       type: "session.error",
       message: detailedMessage,
+    });
+    await localAgentBridge?.sendEvent({
+      type: "session.error",
+      provider: "claude",
+      runtime: "claude-sdk",
+      sessionId,
+      message: detailedMessage,
+      turn_state: stampedError.turn_state,
+      turn_seq: stampedError.turn_seq,
     });
     await send("session.error", {
       message: detailedMessage,
@@ -2409,23 +2585,44 @@ export async function runClaudeSdkSession(rawArgs) {
     });
     stopped = true;
     stopHeartbeat();
+    abortController.abort();
     messageQueue.close();
+    if (typeof queryRef?.return === "function") {
+      await Promise.race([
+        queryRef.return().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 500)),
+      ]);
+    }
     await interactions.cancelAll("session_error");
+    await localAgentBridge?.sendEvent({
+      type: "session.exited",
+      provider: "claude",
+      runtime: "claude-sdk",
+      sessionId,
+      code: 1,
+      signal: null,
+    });
     await localAgentBridge?.close("failed");
     localAgentBridge = null;
     releaseManagedThreadLock();
     turnTracker.terminate();
     runtimeSettingsOverride?.cleanup();
     runtimeSettingsOverride = null;
+    await remoteCodingProxyManager?.stop().catch(() => {});
+    remoteCodingProxyManager = null;
     await originrouterCodingProxy?.stop().catch(() => {});
     originrouterCodingProxy = null;
     await send("session.exited", { code: 1, signal: null });
     await report("session.exited", { code: 1, signal: null });
+    await syncCatalog("failed");
     await runtimeReporter.flush();
+    await telemetry.uploader?.flush().catch(() => {});
+    telemetry.queue.close();
     throw error;
   } finally {
     runtimeSettingsOverride?.cleanup();
     runtimeSettingsOverride = null;
+    await remoteCodingProxyManager?.stop().catch(() => {});
     await originrouterCodingProxy?.stop().catch(() => {});
     for (const [signal, handler] of signalHandlers)
       process.off(signal, handler);

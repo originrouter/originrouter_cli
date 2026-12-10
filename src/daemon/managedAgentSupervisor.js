@@ -15,8 +15,9 @@ import { detectClaudeAgentSdkAvailability, detectCliAvailability } from "../util
 import { normalizeAgentEffort } from "../runtime/agentEffort.js";
 import { agyManagedCommand } from '../adapters/agy/nativeLaunch.js';
 import { findLiveAgySession } from '../adapters/agy/conversationLog.js';
+import { agyProcessAlive } from '../adapters/agy/processIdentity.js';
 import { findLiveClaudeSession } from '../local/claudeLiveSessions.js';
-import { liveThreadLockHolder } from '../local/threadLock.js';
+import { liveThreadLockHolder, threadLocksDir } from '../local/threadLock.js';
 import {
   deployApprovalPolicyBundle,
   readApprovalPolicy,
@@ -93,7 +94,11 @@ export class ManagedAgentSupervisor {
     const nativeId = safeText(nativeSessionId, 191);
     if (!nativeId) return null;
     try {
-      const lockHolder = liveThreadLockHolder(nativeId);
+      const lockDir = threadLocksDir(this.catalog?.stateDir || ensureStateDir());
+      const lockHolder = liveThreadLockHolder(nativeId, {
+        dir: lockDir,
+        ...(agentType === "agy" ? { isAlive: agyProcessAlive } : {}),
+      });
       if (lockHolder) return lockHolder;
     } catch {}
     try {
@@ -403,7 +408,12 @@ export class ManagedAgentSupervisor {
         throw error;
       }
       conversationId = resumeConversationId;
-      nativeConfig ||= resumeConversation.runs?.[0]?.native_config === 1;
+      const priorRuns = Array.isArray(resumeConversation.runs) ? resumeConversation.runs : [];
+      const lastSuccessfulRun = priorRuns.find(
+        (run) => run && run.status !== "failed" && run.status !== "starting",
+      ) || priorRuns[0];
+      nativeConfig ||= lastSuccessfulRun?.native_config === 1
+        || priorRuns.some((run) => run?.native_config === 1 && run?.status !== "failed");
       if (nativeConfig && payload.provider) throw launchError('INVALID_PROVIDER', 'Native sessions cannot select an OriginRouter model provider.');
     }
 
@@ -446,10 +456,20 @@ export class ManagedAgentSupervisor {
     if (requestedLaunchProvider && (nativeConfig || nativeSessionId)) {
       throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", "The selected provider is incompatible with this launch.");
     }
-    const previousSessionId = resumeConversation?.runs?.[0]?.originrouter_session_id;
-    const previousModel = previousSessionId && !nativeConfig
-      ? getSessionModel(ensureStateDir(), previousSessionId)
-      : null;
+    const priorRuns = Array.isArray(resumeConversation?.runs) ? resumeConversation.runs : [];
+    let previousModel = null;
+    if (!nativeConfig && priorRuns.length) {
+      const stateDir = ensureStateDir();
+      for (const run of priorRuns) {
+        const candidateSessionId = run?.originrouter_session_id;
+        if (!candidateSessionId) continue;
+        const found = getSessionModel(stateDir, candidateSessionId);
+        if (found) {
+          previousModel = found;
+          break;
+        }
+      }
+    }
     const pinnedModel = previousModel?.launchProvider ? previousModel : null;
     const launchProvider = pinnedModel?.provider || requestedLaunchProvider;
     const provider = pinnedModel?.provider || safeText(payload.provider, 191);
@@ -618,7 +638,8 @@ export class ManagedAgentSupervisor {
         "waiting_input",
         "waiting_device",
       ]);
-      const exitStatus = recordedStatus && !activeStatuses.has(recordedStatus)
+      const alreadyFinalized = Boolean(recordedStatus && !activeStatuses.has(recordedStatus));
+      const exitStatus = alreadyFinalized
         ? recordedStatus
         : code === 0 && !signal
           ? "completed"
@@ -631,6 +652,7 @@ export class ManagedAgentSupervisor {
         status: exitStatus,
         exitCode: code,
         exitSignal: signal,
+        ...(alreadyFinalized && exitStatus === "stopped" ? { preserveActivityAt: true } : {}),
       });
       if (this.registry?.sessionFacts?.(sessionId)?.status === "starting") {
         if (exitStatus === "failed" && stderrSummary) {

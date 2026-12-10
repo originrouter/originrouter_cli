@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { runCapture } from "../../utils/detect.js";
 import { spawnCommand } from "../../utils/spawn.js";
@@ -65,6 +68,32 @@ function meetsCodexAppServerGate(semver) {
 // costs nothing because the id is an internal handle Codex only resolves
 // against `model_provider`.
 const PROVIDER_ID_NONCE = `${process.pid.toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+const ORIGINROUTER_NONCED_PROVIDER_RE = /^originrouter_proxy_[a-z0-9]+$/;
+
+export function isOriginrouterCodexProviderId(providerId) {
+  return ORIGINROUTER_NONCED_PROVIDER_RE.test(String(providerId || "").trim());
+}
+
+export function codexConfigDefinesModelProvider(providerId, { codexHome = null, cwd = null } = {}) {
+  const id = String(providerId || "").trim();
+  if (!id) return false;
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patterns = [
+    new RegExp(`^\\s*\\[\\s*model_providers\\s*\\.\\s*(?:"${escaped}"|'${escaped}'|${escaped})(?:\\s*\\.|\\s*\\])`, "m"),
+    new RegExp(`^\\s*model_providers\\s*\\.\\s*(?:"${escaped}"|'${escaped}'|${escaped})\\s*(?:\\.|=)`, "m"),
+  ];
+  const home = codexHome || process.env.CODEX_HOME || join(homedir(), ".codex");
+  const candidates = [join(home, "config.toml")];
+  if (cwd) candidates.push(join(cwd, ".codex", "config.toml"));
+  for (const configPath of candidates) {
+    if (!existsSync(configPath)) continue;
+    try {
+      const content = readFileSync(configPath, "utf8");
+      if (patterns.some((pattern) => pattern.test(content))) return true;
+    } catch {}
+  }
+  return false;
+}
 
 export function codexModelProviderId(rawId) {
   const base = String(rawId).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -73,7 +102,24 @@ export function codexModelProviderId(rawId) {
 
 export function buildCodexModelProviderConfigArgs(modelProvider) {
   if (!modelProvider?.id || !modelProvider?.baseUrl) return [];
-  const id = codexModelProviderId(modelProvider.id);
+  let id;
+  if (modelProvider.exactId) {
+    const exact = String(modelProvider.exactId).trim();
+    if (!isOriginrouterCodexProviderId(exact)) {
+      throw new Error(`Refusing to reuse non-OriginRouter Codex model provider id: ${exact}`);
+    }
+    if (codexConfigDefinesModelProvider(exact, {
+      codexHome: modelProvider.codexHome,
+      cwd: modelProvider.cwd,
+    })) {
+      throw new Error(
+        `Refusing to reuse Codex model provider id '${exact}' because it is defined in Codex config.toml.`,
+      );
+    }
+    id = exact;
+  } else {
+    id = codexModelProviderId(modelProvider.id);
+  }
   const config = [
     ["model_provider", id],
     [`model_providers.${id}.name`, modelProvider.name || "OriginRouter Proxy"],
@@ -161,7 +207,7 @@ export class CodexAppServerClient {
     this.serverRequestHandler = handler;
   }
 
-  async connect({ cwd = process.cwd(), env = process.env, modelProvider = null, configArgs = [] } = {}) {
+  async connect({ cwd = process.cwd(), env = process.env, modelProvider = null, configArgs = [], throwOnInitError = false } = {}) {
     // Stage 8.0A: pass `--listen stdio://` to match happy's reference
     // (codexAppServerClient.ts:394). Pre-0.100 Codex CLIs never reach
     // this line because isCodexAppServerAvailable() returns false.
@@ -222,6 +268,9 @@ export class CodexAppServerClient {
     } catch (error) {
       if (this._isCurrentEpoch(epoch) && !this.disconnecting && !this.childExited) {
         this._emitInitError(error.message);
+      }
+      if (throwOnInitError && this._isCurrentEpoch(epoch) && !this.disconnecting) {
+        throw error;
       }
     }
   }
@@ -397,8 +446,8 @@ export class CodexAppServerClient {
     return this.request("thread/goal/set", { threadId, ...params });
   }
 
-  clearThreadGoal(threadId) {
-    return this.request("thread/goal/clear", { threadId });
+  clearThreadGoal(threadId, params = {}) {
+    return this.request("thread/goal/clear", { threadId, ...params });
   }
 
   listBackgroundTerminals(threadId, params = {}) {
@@ -447,7 +496,8 @@ export class CodexAppServerClient {
       return;
     }
 
-    if (typeof message.id === "number" && (message.result !== undefined || message.error !== undefined)) {
+    const hasRpcId = typeof message.id === "number" || typeof message.id === "string";
+    if (hasRpcId && (message.result !== undefined || message.error !== undefined)) {
       const pending = this.pending.get(message.id);
       if (!pending) return;
       // Stage 8.4: drop stale responses from a previous child. The
@@ -468,7 +518,7 @@ export class CodexAppServerClient {
       return;
     }
 
-    if (typeof message.id === "number" && message.method) {
+    if (hasRpcId && message.method) {
       this.handleServerRequest(message.id, message.method, message.params || {}).catch((error) => {
         this.eventHandler?.({ type: "codex.approval.error", method: message.method, message: error.message });
         this.respondError(message.id, -32601, error.message || "Unsupported Codex server request");
@@ -846,7 +896,7 @@ export class CodexAppServerClient {
         type: "patch_apply_begin",
         call_id: item.id,
         thread_id: params.threadId || null,
-        changes: item.changes || {},
+        changes: item.changes ?? [],
       });
       return;
     }
@@ -857,7 +907,9 @@ export class CodexAppServerClient {
         type: "patch_apply_end",
         call_id: item.id,
         thread_id: params.threadId || null,
+        changes: item.changes ?? [],
         status: item.status,
+        success: item.status === "completed",
       });
       return;
     }
@@ -929,6 +981,13 @@ export class CodexAppServerClient {
     // is already gone.
     this.forceKillTimer = setTimeout(() => {
       if (this.childExited) return;
+      if (process.platform === "win32" && Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          spawnCommand("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+          }).unref?.();
+        } catch {}
+      }
       try { child.kill("SIGKILL"); } catch {}
       this.eventHandler?.({ type: "codex.app_server.force_kill", epoch });
     }, this.forceKillMs);

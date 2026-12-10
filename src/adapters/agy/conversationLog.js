@@ -146,6 +146,62 @@ export function agyConversationRoot(id, dir = dirname(logDir()), owner = null) {
   finally { db?.close(); }
 }
 
+const AGY_ACTIVE_RUN_STATUSES = new Set([
+  'CASCADE_RUN_STATUS_RUNNING',
+  'CASCADE_RUN_STATUS_BUSY',
+  'CASCADE_RUN_STATUS_CANCELING',
+]);
+
+function parseAgyTimestampMs(value) {
+  if (!value) return 0;
+  const raw = String(value).trim();
+  if (!raw) return 0;
+  // AGY stores RFC3339-like timestamps with a space separator in SQLite,
+  // e.g. "2026-12-09 07:50:02.575528+00:00".
+  const iso = raw.includes('T') ? raw : raw.replace(' ', 'T');
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+// Read Antigravity's own persisted authoritative run state for a conversation.
+// `not_fully_idle` and `CASCADE_RUN_STATUS_RUNNING/BUSY/CANCELING` are maintained
+// directly by AGY's language server across foreground turns, subagents, workflows,
+// and non-daemon background tasks (daemon tasks like dev servers do not hold it).
+export function readAgyConversationRunState(id, dir = dirname(logDir())) {
+  if (!id) return null;
+  let db;
+  try {
+    db = new Database(join(dir, 'conversation_summaries.db'), { readonly: true, fileMustExist: true, timeout: 25 });
+    let row;
+    try {
+      row = db.prepare(`
+        SELECT status, not_fully_idle, last_modified_time
+        FROM conversation_summaries
+        WHERE conversation_id = ?
+      `).get(id);
+    } catch {
+      row = db.prepare(`
+        SELECT status, last_modified_time
+        FROM conversation_summaries
+        WHERE conversation_id = ?
+      `).get(id);
+    }
+    if (!row) return null;
+    const status = String(row.status || '').trim();
+    const notFullyIdle = Boolean(row.not_fully_idle);
+    const updatedAtMs = parseAgyTimestampMs(row.last_modified_time);
+    const active = notFullyIdle || AGY_ACTIVE_RUN_STATUSES.has(status);
+    // An empty `status` means AGY has not populated/flushed a run status yet
+    // (common on brand-new conversations) — never treat unknown as confirmed idle.
+    const confirmedIdle = status === 'CASCADE_RUN_STATUS_IDLE' && !notFullyIdle;
+    return { status, notFullyIdle, active, confirmedIdle, updatedAtMs };
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
 export function findLiveAgySession(id, { excludePids = [], dir = logDir() } = {}) {
   if (!id || !existsSync(dir)) return null;
   // Verify both the process identity and its start time before trusting a log.

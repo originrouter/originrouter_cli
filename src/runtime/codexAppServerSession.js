@@ -1,14 +1,16 @@
 import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
 import { NativeModelControl } from './nativeModelControl.js';
-import { CodexTurnState } from '../adapters/codex/turnState.js';
+import { CodexTurnState, CodexAuthoritativeThreadTracker } from '../adapters/codex/turnState.js';
 import { RuntimeOutputSampler, codexStreamDelta } from "./runtimeOutputSampler.js";
 import { createAgentPermissionStateTracker } from "./agentPermissionStateTracker.js";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import {
   CodexAppServerClient,
   isCodexAppServerAvailable,
+  isOriginrouterCodexProviderId,
 } from "../adapters/codex/appServerClient.js";
 import { mapCodexAppServerEvent } from "../adapters/codex/eventMapper.js";
 import {
@@ -16,11 +18,12 @@ import {
   safeTitleText,
 } from "../agent/agentTitleSource.js";
 import { applyConfiguredPricing } from "../collaboration/configuredPricing.js";
-import { workspaceDisplayPath, isCurrentNativeRename } from "../persistence/agentCatalog.js";
+import { AgentCatalog, workspaceDisplayPath, isCurrentNativeRename } from "../persistence/agentCatalog.js";
 import { checkNativeAgentResume } from "../agent/agentConversationDeletion.js";
 import {
   findCodexTranscript,
   readCodexConversationHistory,
+  readCodexThreadResumeInfo,
 } from "../adapters/codex/jsonlScanner.js";
 import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
 import {
@@ -99,7 +102,11 @@ import {
   resolveAgentDetailProfile,
 } from "./agentDetailProfile.js";
 import { AiApprovalReviewer } from "./aiApprovalReviewer.js";
-import { inheritedPermissionConfiguration, resolveAgentAutonomyConfiguration } from "./agentAutonomyConfiguration.js";
+import {
+  inheritedPermissionConfiguration,
+  resolveAgentAutonomyConfiguration,
+  resumedPermissionConfiguration,
+} from "./agentAutonomyConfiguration.js";
 import { resolveDefaultAgentAutonomy } from "./agentDefaults.js";
 import {
   aiReviewPolicyFromEnvironment,
@@ -167,6 +174,20 @@ export async function runCodexAppServerSession(rawArgs) {
   const options = extractOptions(rawArgs);
   checkNativeAgentResume(relayAccount.stateDir, "codex", options.resume);
   if (options.nativeConfig && (options.provider || options.launchProvider)) throw new Error("--provider cannot be combined with --native-config");
+  const resumeInfo = options.resume ? readCodexThreadResumeInfo(options.resume) : null;
+  const savedModelProvider = resumeInfo?.modelProvider || null;
+  const savedProviderIsOriginrouter = isOriginrouterCodexProviderId(savedModelProvider);
+  if (savedModelProvider) {
+    if (savedProviderIsOriginrouter && options.nativeConfig === true) {
+      // Upstream Codex forbids switching away from the thread's recorded
+      // model_provider on resume; restore routed mode automatically.
+      options.nativeConfig = false;
+    } else if (!savedProviderIsOriginrouter && options.nativeConfig !== true && !options.provider && !options.launchProvider) {
+      // Persisted thread used a native/non-OriginRouter provider (e.g. "openai").
+      // Automatically inherit native-config mode so thread/resume succeeds.
+      options.nativeConfig = true;
+    }
+  }
   const collaborationWorker = isCollaborationSessionPayload({
     ...options, sessionId: options.session,
   });
@@ -370,22 +391,33 @@ export async function runCodexAppServerSession(rawArgs) {
     threadLock = null;
     lockedNativeSessionId = "";
   };
-  const claimManagedThreadLock = (nativeId) => {
+  const claimManagedThreadLock = (nativeId, { required = false } = {}) => {
     const id = String(nativeId || "").trim();
     if (!id || lockedNativeSessionId === id) return;
     if (threadLock) releaseManagedThreadLock();
+    let lock;
     try {
-      const lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
-      if (lock.ok) {
-        threadLock = lock;
-        lockedNativeSessionId = id;
-        releaseThreadLockOnExit(lock);
-      }
-    } catch {}
+      lock = acquireThreadLock(id, { dir: threadLocksDir(stateDir) });
+    } catch {
+      return;
+    }
+    if (lock.ok) {
+      threadLock = lock;
+      lockedNativeSessionId = id;
+      releaseThreadLockOnExit(lock);
+      return;
+    }
+    if (required && lock.holder) {
+      const error = new Error("This Codex conversation is already open in another process on this device.");
+      error.code = "CONVERSATION_ALREADY_ACTIVE";
+      throw error;
+    }
   };
-  let transcriptPath = null;
+  let transcriptPath = resumeInfo?.rolloutPath || null;
+  let codexStderrTail = "";
   let currentTurnId = null;
   const nativeTurnState = new CodexTurnState();
+  const threadStatusTracker = new CodexAuthoritativeThreadTracker();
   let compactRequest = null;
   let currentMode = "default";
   const nativeControl = new NativeModelControl({
@@ -396,8 +428,12 @@ export async function runCodexAppServerSession(rawArgs) {
     })),
     apply: async value => {
       if (!threadId) throw new Error('native_session_not_ready');
+      const nextModelEntry = nativeControl.models?.find(item => item.id === value);
+      const nextEffort = sessionEffort && nextModelEntry?.efforts?.includes(sessionEffort)
+        ? sessionEffort
+        : null;
       await client.updateThreadSettings(withCodexTurnPermission({ threadId, model: value,
-        collaborationMode: buildCodexCollaborationMode(currentMode, value, null) }));
+        collaborationMode: buildCodexCollaborationMode(currentMode, value, nextEffort) }));
       model = value;
     },
   });
@@ -406,6 +442,7 @@ export async function runCodexAppServerSession(rawArgs) {
   // routed to the side stream instead of the main transcript.
   let sideThreadId = null;
   let sideTurnId = null;
+  const ignoredSideThreadIds = new Set();
   const sessionCommands = commandsForSession({
     agent: "codex",
     runtime: "codex-app-server",
@@ -432,7 +469,8 @@ export async function runCodexAppServerSession(rawArgs) {
   let sessionEffort = null;
   const requestedLaunchEffort = options.nativeConfig === true
     ? null : normalizeAgentEffort(options.effort);
-  // A level the reader picked before the thread was up. Applied when it is.
+  // A mode or level the reader picked before the thread was up. Applied when it is.
+  let pendingModePayload = null;
   let pendingEffortPayload = null;
   // The model whose levels this session is judged by.
   //
@@ -500,12 +538,15 @@ export async function runCodexAppServerSession(rawArgs) {
       "--originrouter-auto-allow requires --originrouter-autonomy custom or no explicit profile",
     );
   }
-  const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir });
   const hasExplicitAutonomy = Boolean(
     options.autonomyProfile
     || (options.autonomyAllowedScopes || []).length
     || options.approvalPolicyReference,
   );
+  const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir })
+    || (!hasExplicitAutonomy && options.resume
+      ? resumedPermissionConfiguration("codex", options.resume, { stateDir })
+      : null);
   const deviceDefaultPermission = !inheritedPermission && !hasExplicitAutonomy
     ? resolveDefaultAgentAutonomy(config, {
         stateDir,
@@ -556,6 +597,7 @@ export async function runCodexAppServerSession(rawArgs) {
     ? Promise.resolve({ ok: true, skipped: true })
     : reportAgentConversationMetadata(
       {
+        sessionId,
         conversationId: options.conversationId || sessionId,
         agentType: "codex",
         nativeSessionId: threadId,
@@ -821,7 +863,7 @@ export async function runCodexAppServerSession(rawArgs) {
     await reportSessionEffort();
   };
 
-  const reportMode = (requestId = null) =>
+  const reportMode = (requestId = null, { accepted = null, reason = null } = {}) =>
     sendAgentEvent({
       type: "agent.mode.status",
       provider: "codex",
@@ -830,6 +872,8 @@ export async function runCodexAppServerSession(rawArgs) {
       modeControl: "supported",
       availableModes: CODEX_MODES,
       requestId,
+      ...(accepted !== null ? { accepted } : {}),
+      ...(reason ? { reason } : {}),
     });
   // Per-session model selection. Codex keeps asking the proxy for the route
   // alias; the compatibility gateway substitutes the concrete model this
@@ -939,7 +983,7 @@ export async function runCodexAppServerSession(rawArgs) {
   };
   const permissionState = createAgentPermissionStateTracker({
     stateDir, sessionId, cwd, deviceId: effectiveDeviceId,
-    workspaceId: options.workspaceId, agent: "codex", title: sessionTitle,
+    workspaceId: options.workspaceId, agent: "codex", title: sessionTitle(),
     conversationId: options.conversationId || sessionId,
   });
   const reportAutonomy = (
@@ -1020,9 +1064,16 @@ export async function runCodexAppServerSession(rawArgs) {
     sendResult:(event) => localAgentBridge?.sendDeviceToolApprovalResult(event) || Promise.resolve(false),
   });
 
+  const pendingFileChanges = new Map();
+
   client.onServerRequest(async ({ id, method, params }) => {
-    const interaction = codexInteraction(method, params, {
-      sessionId, runtime: "codex-app-server", interactionId: requestInteractionId(method, params, id),
+    let effectiveParams = params;
+    if (method === "item/fileChange/requestApproval" && !params?.fileChanges && params?.itemId) {
+      const cached = pendingFileChanges.get(JSON.stringify([params.threadId || threadId || null, params.itemId]));
+      if (cached) effectiveParams = { ...params, fileChanges: cached };
+    }
+    const interaction = codexInteraction(method, effectiveParams, {
+      sessionId, runtime: "codex-app-server", interactionId: requestInteractionId(method, effectiveParams, id),
       expiresAt: codexApprovalExpiresAt(),
     });
     if (interaction) {
@@ -1061,6 +1112,19 @@ export async function runCodexAppServerSession(rawArgs) {
   });
 
   client.onEvent((rawEvent) => {
+    if (rawEvent.type === "codex.stderr" && rawEvent.data) {
+      codexStderrTail = (codexStderrTail + String(rawEvent.data)).slice(-4096);
+    }
+    if (rawEvent.type === "patch_apply_begin" && rawEvent.call_id) {
+      pendingFileChanges.set(
+        JSON.stringify([rawEvent.thread_id || threadId || null, rawEvent.call_id]),
+        rawEvent.changes,
+      );
+    } else if (rawEvent.type === "patch_apply_end" && rawEvent.call_id) {
+      pendingFileChanges.delete(
+        JSON.stringify([rawEvent.thread_id || threadId || null, rawEvent.call_id]),
+      );
+    }
     // The app-server transport is initialized before the managed thread and
     // OriginRouter session exist. Emit one ready event only after thread/start.
     if (rawEvent.type === "codex.initialized") return;
@@ -1070,6 +1134,41 @@ export async function runCodexAppServerSession(rawArgs) {
     if (isSideEvent(rawEvent)) {
       handleSideEvent(rawEvent);
       return;
+    }
+    // Authoritative level-triggered thread status from Codex app-server
+    // covers both the root thread and any spawned subagent child threads.
+    if (rawEvent.type === "codex.notification" && rawEvent.method === "thread/status/changed") {
+      const notifiedThreadId = rawEvent.params?.threadId || rawEvent.params?.thread?.id || null;
+      const observed = threadStatusTracker.observeStatus(
+        notifiedThreadId,
+        rawEvent.params?.status,
+        { ignoreThreadIds: [...ignoredSideThreadIds, ...(sideThreadId ? [sideThreadId] : [])] },
+      );
+      if (observed.changed) {
+        void agentEventQueue.enqueue({
+          type: "agent.turn.state",
+          provider: "codex",
+          state: observed.state,
+          source: "codex_thread_status",
+        });
+      }
+      if (threadId && notifiedThreadId && notifiedThreadId !== threadId) return;
+    }
+    if (rawEvent.type === "codex.notification"
+        && (rawEvent.method === "thread/closed" || rawEvent.method === "thread/archived")) {
+      const notifiedThreadId = rawEvent.params?.threadId || rawEvent.params?.thread?.id || null;
+      if (notifiedThreadId && notifiedThreadId !== threadId && notifiedThreadId !== sideThreadId) {
+        const observed = threadStatusTracker.clearChild(notifiedThreadId);
+        if (observed.changed) {
+          void agentEventQueue.enqueue({
+            type: "agent.turn.state",
+            provider: "codex",
+            state: observed.state,
+            source: "codex_thread_status",
+          });
+        }
+        return;
+      }
     }
     const eventThread = rawEvent.thread_id || rawEvent.params?.threadId;
     if (threadId && eventThread && eventThread !== threadId && rawEvent.type !== "token_count") return;
@@ -1115,6 +1214,10 @@ export async function runCodexAppServerSession(rawArgs) {
       }
     }
     for (let event of mapCodexAppServerEvent(rawEvent)) {
+      if (event.type === "agent.task.complete" && !event.isError && threadStatusTracker.hasActiveChildren()) {
+        // Main thread paused while spawned subagent child threads are still active.
+        event = { ...event, fullyIdle: false, backgroundActive: true };
+      }
       if (compactRequest && event.operationId && ['context_compacting', 'context_compacted'].includes(event.activity)) {
         if (Date.now() - compactRequest.at < 300_000 &&
             (!compactRequest.operationId || compactRequest.operationId === event.operationId ||
@@ -1210,6 +1313,8 @@ export async function runCodexAppServerSession(rawArgs) {
     const forkedId = fork?.thread?.id;
     if (!forkedId) return { opened: false, reason: "fork_failed" };
     sideThreadId = forkedId;
+    ignoredSideThreadIds.add(String(forkedId));
+    threadStatusTracker.clearChild(forkedId);
     sideTurnId = null;
     try {
       await client.injectItems(sideThreadId, [codexSideBoundaryItem()]);
@@ -1232,6 +1337,8 @@ export async function runCodexAppServerSession(rawArgs) {
   const closeSide = async () => {
     if (!sideThreadId) return { closed: false };
     const closing = sideThreadId;
+    ignoredSideThreadIds.add(String(closing));
+    threadStatusTracker.clearChild(closing);
     if (sideTurnId) {
       await client.interruptTurn(closing, sideTurnId).catch(() => {});
     }
@@ -1380,10 +1487,14 @@ export async function runCodexAppServerSession(rawArgs) {
         const usage = await client.accountUsage().catch((error) => ({
           error: String(error?.message || "usage_read_failed"),
         }));
+        const ok = !usage?.error;
         await agentEventQueue.enqueue(commandResult(command, {
-          accepted: true, action: "usage", data: usage,
+          accepted: ok,
+          action: "usage",
+          data: usage,
+          ...(usage?.error ? { reason: usage.error } : {}),
         }));
-        return true;
+        return ok;
       }
       case "diff": {
         const result = await client.gitDiff(cwd);
@@ -1398,10 +1509,14 @@ export async function runCodexAppServerSession(rawArgs) {
         const servers = await client.mcpServerStatus().catch((error) => ({
           error: String(error?.message || "mcp_status_failed"),
         }));
+        const ok = !servers?.error;
         await agentEventQueue.enqueue(commandResult(command, {
-          accepted: true, action: "mcp", data: servers,
+          accepted: ok,
+          action: "mcp",
+          data: servers,
+          ...(servers?.error ? { reason: servers.error } : {}),
         }));
-        return true;
+        return ok;
       }
       case "goal": {
         // The goal record reduces to its objective text; "no goal" and
@@ -1421,7 +1536,7 @@ export async function runCodexAppServerSession(rawArgs) {
           return true;
         }
         if (command.args === "clear") {
-          await client.clearThreadGoal(threadId);
+          await client.clearThreadGoal(threadId, { origin: "user" });
           await agentEventQueue.enqueue(commandResult(command, {
             accepted: true,
             action: "goal_cleared",
@@ -1432,7 +1547,7 @@ export async function runCodexAppServerSession(rawArgs) {
         const result = await client.setThreadGoal(threadId, {
           objective: command.args,
           status: "active",
-          origin: { type: "user" },
+          origin: "user",
         });
         await agentEventQueue.enqueue(commandResult(command, {
           accepted: true,
@@ -1515,12 +1630,23 @@ export async function runCodexAppServerSession(rawArgs) {
       eventId: messageId ? `local-message-${messageId}` : undefined,
     });
     if (currentTurnId) {
-      await client.request("turn/steer", {
-        threadId,
-        expectedTurnId: currentTurnId,
-        input: textInput(text),
-      });
-      return true;
+      try {
+        await client.request("turn/steer", {
+          threadId,
+          expectedTurnId: currentTurnId,
+          input: textInput(text),
+        });
+        return true;
+      } catch (error) {
+        const messageText = String(error?.message || "");
+        // If the previous turn finished just before turn/completed was parsed
+        // on stdout, turn/steer rejects with "no active turn to steer" or an
+        // expected-turn mismatch; clear the stale id and start a new turn.
+        if (!/no active turn to steer|expected.*turn.*id|turn.*not.*active/i.test(messageText)) {
+          throw error;
+        }
+        currentTurnId = null;
+      }
     }
     // Re-pin on every turn. `turn/start` documents all three permission fields
     // as applying "for this turn and subsequent turns", so the thread carries
@@ -1584,6 +1710,8 @@ export async function runCodexAppServerSession(rawArgs) {
     // is unsubscribed here, so nothing of it is left running after the session.
     if (sideThreadId) {
       const closing = sideThreadId;
+      ignoredSideThreadIds.add(String(closing));
+      threadStatusTracker.clearChild(closing);
       sideThreadId = null;
       if (sideTurnId)
         await client.interruptTurn(closing, sideTurnId).catch(() => {});
@@ -1615,7 +1743,7 @@ export async function runCodexAppServerSession(rawArgs) {
       preserveActivityAt: isIdleTimeout,
     });
     await runtimeReporter.flush();
-    await telemetry.uploader.flush().catch(() => {});
+    await telemetry.uploader?.flush().catch(() => {});
     telemetry.queue.close();
     if (exitProcess) {
       setImmediate(() => process.exit(code ? 1 : 0));
@@ -1686,19 +1814,31 @@ export async function runCodexAppServerSession(rawArgs) {
       try {
         return interactions.resolve(payload).accepted;
       } catch (error) {
-        await send("agent.interaction.result", {
+        const failedResult = {
+          type: "agent.interaction.result",
           interactionId: payload?.interactionId,
           responseId: payload?.responseId,
           status: "failed",
           reason: error.message,
-        });
+        };
+        await localAgentBridge?.sendEvent(failedResult);
+        await send("agent.interaction.result", failedResult);
         return false;
       }
     }
     if (payload.type === "agent.mode.set") {
       const mode = String(payload.mode || "");
-      if (!CODEX_MODES.some((item) => item.id === mode) || !threadId)
+      if (!CODEX_MODES.some((item) => item.id === mode)) {
+        await reportMode(payload.requestId || null, {
+          accepted: false,
+          reason: "mode_unsupported",
+        });
         return false;
+      }
+      if (!threadId) {
+        pendingModePayload = payload;
+        return true;
+      }
       // The permission pin rides along: `thread/settings/update` replaces the
       // values it carries, so a settings update that named only the
       // collaboration mode would leave the thread's approvals wherever the last
@@ -1707,13 +1847,21 @@ export async function runCodexAppServerSession(rawArgs) {
       // The reasoning level rides along too, for the same reason: a mode
       // replaces the previous mode's settings, so a mode that left the level
       // out would clear the one the reader chose.
-      await client.updateThreadSettings(withCodexTurnPermission({
-        threadId,
-        collaborationMode: buildCodexCollaborationMode(mode, model, sessionEffort),
-      }));
-      currentMode = mode;
-      await reportMode(payload.requestId || null);
-      return true;
+      try {
+        await client.updateThreadSettings(withCodexTurnPermission({
+          threadId,
+          collaborationMode: buildCodexCollaborationMode(mode, model, sessionEffort),
+        }));
+        currentMode = mode;
+        await reportMode(payload.requestId || null, { accepted: true });
+        return true;
+      } catch (error) {
+        await reportMode(payload.requestId || null, {
+          accepted: false,
+          reason: String(error?.message || "mode_change_failed").slice(0, 256),
+        });
+        return false;
+      }
     }
     if (payload.type === "agent.model.set") {
       return applySessionModel(payload);
@@ -1781,19 +1929,36 @@ export async function runCodexAppServerSession(rawArgs) {
   };
 
 
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+    const handler = () =>
+      void stopSession(signal).catch(() => {}).finally(() =>
+        process.exit(signal === "SIGINT" ? 130 : 0),
+      );
+    signalHandlers.set(signal, handler);
+    process.on(signal, handler);
+  }
+
   try {
+    const routedBaseUrl = providerResult.env.OPENAI_BASE_URL || process.env.OPENAI_BASE_URL;
+    if (options.resume && savedProviderIsOriginrouter && !routedBaseUrl) {
+      throw new Error(
+        "This Codex conversation was created with an OriginRouter route, but no Codex route is currently configured on this device.",
+      );
+    }
     await client.connect({
       cwd,
       env: { ...process.env, ...providerResult.env },
+      throwOnInitError: true,
       configArgs: [
         ...(String(options.runId || "").startsWith("acr_") ? codexAgentGatewayConfigArgs(sessionId, {stateDir}) : []),
         ...codexAgentGatewayConfigArgs(sessionId, {deviceTools:true,stateDir}),
       ],
-      modelProvider: options.nativeConfig !== true && (providerResult.env.OPENAI_BASE_URL || process.env.OPENAI_BASE_URL)
+      modelProvider: options.nativeConfig !== true && routedBaseUrl
         ? {
             id: "originrouter_proxy",
+            ...(savedProviderIsOriginrouter ? { exactId: savedModelProvider, cwd } : {}),
             name: "OriginRouter Route",
-            baseUrl: providerResult.env.OPENAI_BASE_URL || process.env.OPENAI_BASE_URL,
+            baseUrl: routedBaseUrl,
             envKey: "OPENAI_API_KEY",
             wireApi: "responses",
           }
@@ -1802,14 +1967,60 @@ export async function runCodexAppServerSession(rawArgs) {
     // The thread-level pin. `thread/resume` takes the same fields, and a
     // resumed thread inherits whatever settings it was last written with, so
     // both paths send the full set rather than only the freshly started one.
+    const isZeroTurnCodexConversation = () => {
+      if (resumeInfo?.rolloutPath && existsSync(resumeInfo.rolloutPath)) return false;
+      const lookupId = options.conversationId || "";
+      if (!lookupId) return false;
+      let catalog = null;
+      try {
+        catalog = new AgentCatalog({ stateDir: relayAccount.stateDir });
+        const conv = catalog.getConversation(lookupId);
+        if (!conv) return false;
+        if (conv.transcript_locator && existsSync(conv.transcript_locator)) return false;
+        return !String(conv.first_prompt_preview || "").trim()
+          && !String(conv.last_message_preview || "").trim();
+      } catch {
+        return false;
+      } finally {
+        try { catalog?.close(); } catch {}
+      }
+    };
     const threadOptions = withCodexThreadPermission({ cwd, model });
-    if (options.resume) claimManagedThreadLock(options.resume);
-    const thread = options.resume
-      ? await client.resumeThread(options.resume, threadOptions)
-      : await client.startThread({ ...threadOptions, ephemeral: false });
+    if (options.resume) claimManagedThreadLock(options.resume, { required: true });
+    let thread;
+    if (options.resume) {
+      if (resumeInfo?.archived) {
+        await client.request("thread/unarchive", { threadId: options.resume }).catch(() => {});
+      }
+      try {
+        thread = await client.resumeThread(options.resume, threadOptions);
+      } catch (resumeError) {
+        const msg = String(resumeError?.message || "");
+        if (/is archived/i.test(msg)) {
+          await client.request("thread/unarchive", { threadId: options.resume });
+          thread = await client.resumeThread(options.resume, threadOptions);
+        } else if (/no rollout found for thread id/i.test(msg)) {
+          if (isZeroTurnCodexConversation()) {
+            // Codex defers rollout file creation until the first turn; a
+            // zero-turn session closed before any message has no rollout on
+            // disk, so reopening it starts a fresh backing thread cleanly.
+            thread = await client.startThread({ ...threadOptions, ephemeral: false });
+          } else {
+            throw new Error(
+              "The local Codex rollout file for this conversation is missing on disk and cannot be resumed.",
+            );
+          }
+        } else {
+          throw resumeError;
+        }
+      }
+    } else {
+      thread = await client.startThread({ ...threadOptions, ephemeral: false });
+    }
     threadId = thread?.thread?.id;
     if (!threadId)
       throw new Error("Codex app-server did not return a thread id.");
+    const initialThreadStatus = threadStatusTracker.reset(threadId, thread?.thread?.status);
     claimManagedThreadLock(threadId);
     // A resumed thread already carries its name, and a fresh one may too.
     // The App-server answers `thread/start` and `thread/resume` with the
@@ -1823,6 +2034,9 @@ export async function runCodexAppServerSession(rawArgs) {
     model = model || thread?.model || thread?.thread?.model;
     if (!model)
       throw new Error("Codex app-server did not return a resolved model.");
+    if (thread?.thread?.path && existsSync(thread.thread.path)) {
+      transcriptPath = thread.thread.path;
+    }
     await refreshTranscriptPath();
 
     await send("session.started", {
@@ -1921,7 +2135,7 @@ export async function runCodexAppServerSession(rawArgs) {
       supportsDeviceTools: true,
       provider: providerResult.provider?.name,
       model,
-      permissionProfile: "workspace-write:on-request",
+      permissionProfile: autonomyProfile,
       startedBy: collaborationWorker ? "collaboration-runtime"
         : process.env.ORIGINROUTER_MANAGED_AGENT === "1"
           ? (options.resume ? "app-resume" : "app-remote")
@@ -1982,24 +2196,28 @@ export async function runCodexAppServerSession(rawArgs) {
     // the choice at all.
     await reportSessionEffort(null, requestedLaunchEffort && sessionEffort !== requestedLaunchEffort
       ? { accepted: false, reason: "effort_level_unsupported" } : {});
+    if (pendingModePayload) {
+      const payload = pendingModePayload;
+      pendingModePayload = null;
+      await handleRemoteEvent(payload);
+    }
     if (pendingEffortPayload) {
       const payload = pendingEffortPayload;
       pendingEffortPayload = null;
       await applyEffort(payload);
     }
     await sendAgentEvent({ type: "agent.ready", provider: "codex" });
+    if (initialThreadStatus.state !== "idle") {
+      await sendAgentEvent({
+        type: "agent.turn.state",
+        provider: "codex",
+        state: initialThreadStatus.state,
+        source: "codex_thread_status",
+      });
+    }
     process.stderr.write("[originrouter] Managed Codex session ready.\n");
     if (options.initialMessage) {
       await sendMessage(options.initialMessage, `launch:${sessionId}`);
-    }
-
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
-      const handler = () =>
-        void stopSession(signal).finally(() =>
-          process.exit(signal === "SIGINT" ? 130 : 0),
-        );
-      signalHandlers.set(signal, handler);
-      process.on(signal, handler);
     }
 
     const appServerExit = await new Promise((resolve, reject) => {
@@ -2013,26 +2231,52 @@ export async function runCodexAppServerSession(rawArgs) {
     }
   } catch (error) {
     if (!stopped) {
+      const rawMessage = String(error?.message || error?.code || "codex_app_server_failed");
+      const stderrDetail = codexStderrTail.trim();
+      const detailedMessage = (stderrDetail && !rawMessage.includes(stderrDetail.slice(0, 80))
+        ? `${rawMessage}\n${stderrDetail}`
+        : rawMessage).slice(0, 2048);
+      if (detailedMessage && error instanceof Error && detailedMessage !== error.message) {
+        error.message = detailedMessage;
+      }
       const stampedError = turnTracker.stampEvent({
         type: "session.error",
-        message: error.message,
+        message: detailedMessage,
+      });
+      await localAgentBridge?.sendEvent({
+        type: "agent.task.failed",
+        provider: "codex",
+        error: detailedMessage,
+      });
+      await localAgentBridge?.sendEvent({
+        type: "session.error",
+        provider: "codex",
+        runtime: "codex-app-server",
+        sessionId,
+        message: detailedMessage,
+        turn_state: stampedError.turn_state,
+        turn_seq: stampedError.turn_seq,
       });
       await send("session.error", {
-        message: error.message,
+        message: detailedMessage,
         turn_state: stampedError.turn_state,
         turn_seq: stampedError.turn_seq,
       });
       await report("session.error", {
-        message: error.message,
+        message: detailedMessage,
         turn_state: stampedError.turn_state,
         turn_seq: stampedError.turn_seq,
       });
-      await stopSession(null, 1);
+      await stopSession(null, 1).catch(() => {});
     }
     throw error;
   } finally {
     releaseManagedThreadLock();
+    await remoteCodingProxyManager?.stop().catch(() => {});
     await originrouterCodingProxy?.stop().catch(() => {});
+    if (!stopped) {
+      try { telemetry.queue.close(); } catch {}
+    }
     for (const [signal, handler] of signalHandlers)
       process.off(signal, handler);
   }

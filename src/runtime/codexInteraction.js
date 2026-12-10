@@ -48,15 +48,21 @@ export function codexInteraction(method, params, context) {
   const file = method === "item/fileChange/requestApproval" || method === "applyPatchApproval";
   if (!command && !file) return null;
   const legacy = method === "execCommandApproval" || method === "applyPatchApproval";
+  const rawFileChanges = params.fileChanges || params.changes;
+  const affectedFiles = file
+    ? (Array.isArray(rawFileChanges)
+      ? rawFileChanges.slice(0, 64).map(change => String(change?.path || "").slice(0, 1024)).filter(Boolean)
+      : rawFileChanges && typeof rawFileChanges === "object"
+        ? Object.keys(rawFileChanges).slice(0, 64).map(p => String(p || "").slice(0, 1024)).filter(Boolean)
+        : [])
+    : [];
   return card(INTERACTION_KINDS.PERMISSION, command ? "Run this command?" : "Apply these file changes?",
     params.reason || "Review this action before continuing.", {
       tool: command ? "command" : "file_change",
       command: typeof params.command === "string" ? params.command.slice(0, 2048) : "",
       cwd: String(params.cwd || "").slice(0, 1024),
-      ...(file && Array.isArray(params.fileChanges) ? {
-        affectedFiles: params.fileChanges.slice(0, 64).map(change => String(change?.path || "").slice(0, 1024)).filter(Boolean),
-      } : {}),
-      file_changes: file ? displaySafeToolInput(params.fileChanges || params.changes || {}, { maxEncodedLength: 32_768 }) : undefined,
+      ...(affectedFiles.length ? { affectedFiles } : {}),
+      file_changes: file ? displaySafeToolInput(rawFileChanges || {}, { maxEncodedLength: 32_768 }) : undefined,
       additional_permissions: command ? displaySafeToolInput(params.additionalPermissions || {}) : undefined,
       network_approval_context: command ? displaySafeToolInput(params.networkApprovalContext || {}) : undefined,
       ...(command && !legacy ? codexCommandApprovalPresentation(params) : { remember_allowed: true }),

@@ -147,6 +147,17 @@ function resolveTurnState(session, publicStatus) {
   // A process that is gone cannot own a turn, whatever the latch last saw.
   if (publicStatus !== "running") return "idle";
   const latched = safeText(session?.turnState, 32);
+  if (normalizeTurnSeq(session?.turnSeq) > 0) {
+    if (
+      latched === "running"
+      || latched === "waiting_approval"
+      || latched === "waiting_input"
+      || latched === "waiting_device"
+    ) {
+      return latched;
+    }
+    return "idle";
+  }
   return latched === "running" ? "running" : "idle";
 }
 
@@ -525,6 +536,9 @@ export class ExternalAgentRegistry {
       });
       eventIds.add(launchEventId);
     }
+    const persistedTranscriptPath = payload?.isResume
+      ? safeText(this.catalog?.getConversationTranscriptLocator?.(conversationId), 4096)
+      : "";
     const session = {
       sessionId,
       sessionKind: isCollaborationSessionPayload({ ...payload, sessionId })
@@ -546,7 +560,7 @@ export class ExternalAgentRegistry {
       conversationId,
       conversationLabel: conversationId,
       nativeSessionId: safeText(payload?.nativeSessionId, 191),
-      transcriptPath: "",
+      transcriptPath: safeText(payload?.transcriptPath, 4096) || persistedTranscriptPath || "",
       startedAt: nowIso(),
       lastSeenAtMs: nowMs,
       lastActivityAtMs: nowMs,
@@ -689,6 +703,12 @@ export class ExternalAgentRegistry {
       transcriptPath:
         safeText(payload?.transcriptPath, 4096) ||
         existing?.transcriptPath ||
+        safeText(
+          this.catalog?.getConversationTranscriptLocator?.(
+            incomingConversationId || existing?.conversationId || sessionId,
+          ),
+          4096,
+        ) ||
         "",
       startedAt:
         safeText(payload?.startedAt, 64) || existing?.startedAt || nowIso(),
@@ -848,11 +868,21 @@ export class ExternalAgentRegistry {
       const existingConversation = this.catalog?.listConversations?.({
         conversationId: session.conversationId, includeArchived: true, limit: 1,
       })?.[0];
+      const incomingTitle = safeText(payload?.title, 191);
+      const reusingExistingAutoTitle = Boolean(
+        existingConversation
+        && !existingConversation.title_is_custom
+        && incomingTitle
+        && incomingTitle === safeText(existingConversation.title, 191),
+      );
       const conversation = this.catalog?.upsertSession({
         ...payload, sessionKind: session.sessionKind,
-        // A registration can carry an old launch title across reconnects.
-        // It may name a new conversation, but it cannot undo a later rename.
-        titleIsCustom: payload.titleIsCustom === true && !existingConversation?.title_is_custom,
+        // A registration can carry an old launch title across reconnects or
+        // resumes. It may name a new conversation, but it must neither undo a
+        // later rename nor promote an existing automatic title to custom.
+        titleIsCustom: payload.titleIsCustom === true
+          && !existingConversation?.title_is_custom
+          && !reusingExistingAutoTitle,
       });
       // The catalog may know a better label for this conversation: a
       // resumed conversation is the row that already holds it, and every run
@@ -931,6 +961,9 @@ export class ExternalAgentRegistry {
     }
     if (payload.transcriptPath) {
       session.transcriptPath = safeText(payload.transcriptPath, 4096);
+    }
+    if (Number.isInteger(Number(payload.pid)) && Number(payload.pid) > 0) {
+      session.pid = Number(payload.pid);
     }
     if (payload.status) session.status = safeText(payload.status, 32);
     // The title the agent produced, once it has one. The session's own copy

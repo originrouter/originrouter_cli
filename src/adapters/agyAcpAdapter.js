@@ -18,12 +18,14 @@ function optionsFor(config) {
 
 export class AgyAcpAdapter extends AgyAdapter {
   constructor(options = {}) {
-    super(options); this.supportsRawTerminal = false; this.configOptions = []; this.approvals = new Map(); this.client = options.client || new AgyAcpClient();
-    this.initialMessage = null; this.resumeId = null; this.accountConfigHome = options.accountConfigHome;
+    super(options); this.supportsRawTerminal = false; this.state = 'idle'; this.configOptions = []; this.approvals = new Map(); this.client = options.client || new AgyAcpClient();
+    this.resumeId = null; this.accountConfigHome = options.accountConfigHome;
     this.commands = []; this.activePrompts = new Set(); this.toolCalls = new Map(); this.turnId = null;
     for (let i = 0; i < this.args.length; i++) {
       const arg = this.args[i];
-      if (arg === '--prompt') this.initialMessage = this.args[++i];
+      if (arg === '--prompt' || arg === '--prompt-interactive') this.initialMessage = this.args[++i];
+      else if (arg.startsWith('--prompt=')) this.initialMessage = arg.slice(9);
+      else if (arg.startsWith('--prompt-interactive=')) this.initialMessage = arg.slice(21);
       else if (arg === '--conversation') this.resumeId = this.args[++i];
       else if (arg.startsWith('--conversation=')) this.resumeId = arg.slice(15);
       else if (arg === '--model') this.launchModel = this.args[++i];
@@ -31,11 +33,12 @@ export class AgyAcpAdapter extends AgyAdapter {
     }
   }
   describe() { return { adapter: 'agy-acp', runtime: 'agy-acp', structuredSources: ['agy-acp', 'agy-transcript'] }; }
-  async beforeStart({ sessionId, stateDir, historyStateDir }) {
+  async beforeStart({ sessionId, stateDir, historyStateDir, onEventsReady }) {
     assertAgyAccountConfig([], { home: this.accountConfigHome });
     this.sessionId = sessionId;
     this.stateDir = stateDir;
     this.historyStateDir = historyStateDir ?? stateDir;
+    this.onEventsReady = onEventsReady || null;
   }
   buildLaunch() { return { command: 'agy', args: ['acp'], env: {} }; }
   configure(result) {
@@ -92,7 +95,13 @@ export class AgyAcpAdapter extends AgyAdapter {
     if (starting) { this.turnId = randomUUID(); this.turnError = null; this.canceled = false; this.toolCalls.clear(); }
     const turnId = this.turnId, request = {};
     this.activePrompts.add(request);
+    this.everInvoked = true;
     this.busy = true;
+    this.fullyIdle = false;
+    this.authoritativeTurnState = 'running';
+    this.lastHookStartedAt = Date.now();
+    this.lastStopIdleAt = 0;
+    this.dbIdleSince = 0;
     const commandName = payload.isCommand ? /^\/([^\s]+)/.exec(message)?.[1] : null;
     if (commandName === 'compact') {
       let step = -1;
@@ -129,6 +138,10 @@ export class AgyAcpAdapter extends AgyAdapter {
     }
     if (this.activePrompts.size) return;
     this.busy = false;
+    this.fullyIdle = true;
+    this.authoritativeTurnState = 'idle';
+    this.lastStopIdleAt = Date.now();
+    this.dbIdleSince = 0;
     const canceled = this.interrupting || this.canceled; this.interrupting = false;
     for (const [id, tool] of this.toolCalls) if (!tool.ended) {
       tool.ended = true;
@@ -138,6 +151,7 @@ export class AgyAcpAdapter extends AgyAdapter {
     this.cancelInteractions('native_request_aborted');
     this.pendingEvents.push({ type: canceled ? 'agent.task.aborted' : this.turnError ? 'agent.task.failed' : 'agent.task.complete',
       provider: 'agy', supervisorTurnId: turnId, stopReason, ...(this.turnError ? { error: this.turnError } : {}) });
+    this.onEventsReady?.();
     for (const resolve of this.cancelWaiters || []) resolve(true);
     this.cancelWaiters = [];
   }
@@ -185,6 +199,12 @@ export class AgyAcpAdapter extends AgyAdapter {
   notification(message) {
     if (message.method !== 'session/update' || message.params.sessionId !== this.nativeSessionId) return;
     const update = message.params.update || {};
+    if (!this.busy && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(update.sessionUpdate)) {
+      this.everInvoked = true;
+      this.lastHookStartedAt = Date.now();
+      this.dbIdleSince = 0;
+      this.publishAuthoritativeTurnState('running', 'acp_background_update');
+    }
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
         const text = update.content?.text || '';
@@ -239,6 +259,11 @@ export class AgyAcpAdapter extends AgyAdapter {
       terminal: null,
       async start({ cwd, env, onExit, onError }) {
         let launched = false;
+        let diagnosticTail = '';
+        adapter.client.on('diagnostic', chunk => {
+          const text = String(chunk || '');
+          if (text) diagnosticTail = (diagnosticTail + text).slice(-2048);
+        });
         adapter.client.on('exit', result => { if (launched) onExit?.(result); });
         adapter.client.on('protocolError', onError);
         adapter.client.on('notification', message => adapter.notification(message));
@@ -276,7 +301,7 @@ export class AgyAcpAdapter extends AgyAdapter {
           const result = await adapter.client.request(adapter.resumeId ? 'session/resume' : 'session/new', params);
           adapter.nativeSessionId = result.sessionId || adapter.resumeId;
           if (!adapter.nativeSessionId) throw new Error('Antigravity did not return a native session id');
-          adapter.transcriptPath = agyTranscriptPath(adapter.nativeSessionId);
+          adapter.transcriptPath = agyTranscriptPath(adapter.nativeSessionId, adapter.home);
           adapter.configure(result);
           adapter.pendingEvents.push({ type: 'agent.capabilities', provider: 'agy', promptCapabilities: adapter.client.capabilities?.promptCapabilities || {} });
           if (!adapter.model) throw new Error('Antigravity returned no available model; check the official agy login and account availability');
@@ -285,7 +310,14 @@ export class AgyAcpAdapter extends AgyAdapter {
           adapter.ready = true;
           launched = true;
           return { pid: adapter.client.child.pid, executor: 'acp' };
-        } catch (error) { adapter.client.close(); throw error; }
+        } catch (error) {
+          adapter.client.close();
+          const detail = diagnosticTail.trim();
+          if (detail && error instanceof Error && !error.message.includes(detail.slice(0, 80))) {
+            error.message = `${error.message}\n${detail}`.slice(0, 2048);
+          }
+          throw error;
+        }
       },
       write() { return false; }, resize() {},
       submitMessage(message) { return adapter.submitRemoteMessage(null, message); },
@@ -294,6 +326,9 @@ export class AgyAcpAdapter extends AgyAdapter {
     };
   }
   scanStructuredEvents() {
+    if (!this.busy && this.nativeSessionId) {
+      this.reconcileNativeRunState();
+    }
     const events = this.pendingEvents.splice(0);
     const compact = this.acpCompaction;
     if (!compact) return events;

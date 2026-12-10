@@ -123,6 +123,43 @@ export function resolveWindowsCommand(command, env = process.env) {
     return command;
 }
 
+// Standard npm `cmd-shim` scripts invoke `%_prog% "%dp0%\node_modules\...\bin.js" %*`.
+// Resolving that JS entrypoint directly onto node.exe avoids routing complex
+// arguments (such as Codex `-c key="value"` or JSON arrays) through cmd.exe,
+// where `\"` is not an escape and `%VAR%` expands inside double quotes, and
+// prevents cmd.exe from orphaning grandchild processes on kill.
+export function resolveNpmNodeShim(shimPath, env = process.env) {
+  let content;
+  try {
+    content = fs.readFileSync(shimPath, "utf8");
+  } catch {
+    return null;
+  }
+  if (!content || !/%dp0%|%~dp0/i.test(content)) return null;
+  const match = content.match(/"(?:%dp0%|%~dp0)\\([^"\r\n]+\.(?:c|m)?js)"\s+%\*/i);
+  if (!match) return null;
+  const shimDir = path.win32.dirname(shimPath);
+  const relativeScript = match[1].replaceAll("\\", path.sep);
+  const scriptPath = path.join(shimDir, relativeScript);
+  try {
+    if (!fs.statSync(scriptPath).isFile()) return null;
+  } catch {
+    return null;
+  }
+  const siblingNode = path.join(shimDir, "node.exe");
+  let nodeBinary = null;
+  try {
+    if (fs.statSync(siblingNode).isFile()) nodeBinary = siblingNode;
+  } catch {}
+  if (!nodeBinary) {
+    const resolvedNode = resolveWindowsCommand("node", env);
+    if (resolvedNode !== "node") nodeBinary = resolvedNode;
+    else if (process.platform === "win32") nodeBinary = process.execPath;
+    else nodeBinary = "node.exe";
+  }
+  return { command: nodeBinary, scriptPath };
+}
+
 // Pure helper shared by spawnCommand and execCommandFile: on Windows, resolves
 // bare names against PATH/PATHEXT and routes .cmd/.bat shims through an
 // absolute cmd.exe with windowsVerbatimArguments so Node does not escape the
@@ -141,6 +178,14 @@ export function resolveChildProcessTarget(
     const resolved = resolveWindowsCommand(command, env);
     if (!CMD_SHIM_PATTERN.test(resolved)) {
         return { command: resolved, args, options: mergedOptions };
+    }
+    const npmShim = resolveNpmNodeShim(resolved, env);
+    if (npmShim) {
+        return {
+            command: npmShim.command,
+            args: [npmShim.scriptPath, ...args],
+            options: mergedOptions,
+        };
     }
     // Route the shim through cmd.exe. windowsVerbatimArguments passes our
     // pre-quoted single /c argument through untouched; /s tells cmd to strip

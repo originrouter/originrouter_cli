@@ -310,7 +310,7 @@ export function gatewayResponseIdsFromTurnResult(result = {}) {
 }
 
 function requestInteractionId(method, params, id) {
-  return String(params?.itemId || params?.elicitationId || `${method}:${id}`);
+  return String(params?.approvalId || params?.itemId || params?.elicitationId || `${method}:${id}`);
 }
 
 export function codexQuestions(params) {
@@ -322,7 +322,9 @@ export function codexQuestions(params) {
         header: String(question?.header || "Question").slice(0, 64),
         question: String(question?.question || "").slice(0, 2048),
         multiple: Boolean(question?.multiSelect || question?.multiple),
-        allow_other: question?.allowOther !== false,
+        allow_other: question?.isOther !== undefined
+          ? Boolean(question.isOther)
+          : question?.allowOther !== false,
         secret: Boolean(question?.isSecret),
         options: (Array.isArray(question?.options) ? question.options : [])
           .slice(0, 16)

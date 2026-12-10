@@ -63,6 +63,15 @@ function compactHistoryEvent(event) {
   return content === event.content ? event : { ...event, content };
 }
 
+function truncateUtf8Bytes(value, maxBytes) {
+  const text = String(value ?? "");
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  // Buffer.write stops cleanly before a partial multi-byte UTF-8 sequence.
+  const buffer = Buffer.allocUnsafe(maxBytes);
+  const written = buffer.write(text, 0, maxBytes, "utf8");
+  return buffer.toString("utf8", 0, written);
+}
+
 function parseMessages(text) {
   const messages = [];
   const commands = new Map();
@@ -81,9 +90,7 @@ function parseMessages(text) {
         ? { ...message, event: compactHistoryEvent(message.event), sequence: messages.length }
         : {
             ...message,
-            text: Buffer.from(message.text, "utf8")
-              .subarray(0, MAX_MESSAGE_BYTES)
-              .toString("utf8"),
+            text: truncateUtf8Bytes(message.text, MAX_MESSAGE_BYTES),
             sequence: messages.length,
           });
     }

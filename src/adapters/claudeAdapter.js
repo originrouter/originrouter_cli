@@ -470,6 +470,11 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.effortWaiter = null;
     this.taskActive = false;
     this.sessionReady = false;
+    this.nativeSessionState = null;
+    this.authoritativeTurnState = "idle";
+    this.activeBackgroundTasks = 0;
+    this.runningSubagents = new Set();
+    this.lastIdleAt = 0;
   }
 
   availableModes() {
@@ -933,6 +938,11 @@ export class ClaudeAdapter extends TerminalAdapter {
         this.promptId = null;
         this.nativeTurnId = null;
         this.taskActive = false;
+        this.nativeSessionState = null;
+        this.authoritativeTurnState = "idle";
+        this.activeBackgroundTasks = 0;
+        this.runningSubagents.clear();
+        this.lastIdleAt = 0;
         const transcriptPath = payload.transcript_path || null;
         if (transcriptPath) {
           this.scanner.setTranscriptPath(transcriptPath, this.startedAt);
@@ -1118,11 +1128,27 @@ export class ClaudeAdapter extends TerminalAdapter {
           }
         }
         this.observeMode(payload.permission_mode || payload.permissionMode);
+        if (hookEvent === "OriginRouterSessionState") {
+          this.observeNativeSessionState(payload);
+          return;
+        }
         if (hookEvent === "OriginRouterTurn") {
           this.observeNativeTurn(payload);
           return;
         }
         const event = mapClaudeHookEvent(payload);
+        if (hookEvent === "SubagentStart") {
+          const subId = safeText(payload.agent_id || payload.task_id || payload.tool_use_id, 195);
+          if (subId) this.runningSubagents.add(subId);
+        } else if (hookEvent === "SubagentStop") {
+          const subId = safeText(payload.agent_id || payload.task_id || payload.tool_use_id, 195);
+          if (subId) this.runningSubagents.delete(subId);
+          if (Array.isArray(payload.background_tasks)) {
+            this.activeBackgroundTasks = payload.background_tasks.filter((task) =>
+              !["shell", "bash", "local_bash", "monitor"].includes(String(task?.type || "").trim().toLowerCase()),
+            ).length;
+          }
+        }
         if (hookEvent === "UserPromptSubmit") {
           this.previousPrompt = typeof payload.prompt === "string" ? payload.prompt : "";
           this.checkInterruptedDraft = false;
@@ -1130,13 +1156,47 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.promptId = payload.prompt_id || null;
           this.turnStartedMs = Date.now();
           this.taskActive = true;
-        } else if (hookEvent === "Stop" || hookEvent === "StopFailure") {
+          this.authoritativeTurnState = "running";
+        } else if (hookEvent === "Stop") {
+          if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
+          const hasExplicitBg = Array.isArray(payload.background_tasks);
+          // Match Claude Code's own `session.state` definition: background agents
+          // and workflows keep the session active; background shells/monitors alone
+          // (such as dev servers) do not hold the turn open indefinitely.
+          const bgCount = hasExplicitBg
+            ? payload.background_tasks.filter((task) =>
+                !["shell", "bash", "local_bash", "monitor"].includes(String(task?.type || "").trim().toLowerCase()),
+              ).length
+            : this.runningSubagents.size;
+          this.activeBackgroundTasks = bgCount;
+          if (hasExplicitBg && bgCount === 0) this.runningSubagents.clear();
+          if (bgCount > 0 && this.nativeSessionState !== "idle") {
+            // Claude Code paused the foreground turn while background agents or
+            // workflows are still running and will wake it. Keep the turn active
+            // and do not emit a premature `agent.task.complete`.
+            this.taskActive = true;
+            this.publishAuthoritativeTurnState("running", "claude_stop_background_tasks");
+            return;
+          }
+          if (!this.taskActive && this.turnStartedMs) return;
+          this.taskActive = false;
+          this.authoritativeTurnState = "idle";
+          this.lastIdleAt = Date.now();
+        } else if (hookEvent === "StopFailure") {
           if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
           if (!this.taskActive && this.turnStartedMs) return;
           this.taskActive = false;
+          this.activeBackgroundTasks = 0;
+          this.runningSubagents.clear();
+          this.authoritativeTurnState = "idle";
+          this.lastIdleAt = Date.now();
         } else if (hookEvent === "SessionEnd") {
           this.taskActive = false;
           this.nativeTurnId = null;
+          this.activeBackgroundTasks = 0;
+          this.runningSubagents.clear();
+          this.authoritativeTurnState = "idle";
+          this.lastIdleAt = Date.now();
         }
         if (event) this.pendingEvents.push(event);
         if (event?.type.startsWith("agent.task.")) this.onEventsReady?.();
@@ -1196,38 +1256,121 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.childPid = pid;
   }
 
-  observeNativeTurn({ turnId, phase }) {
-    if (!this.turnPlugin || !this.taskActive || typeof turnId !== "string" || !turnId) return;
-    if (phase === "start") {
-      this.nativeTurnId ??= turnId;
+  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false } = {}) {
+    if (!["running", "idle", "waiting_approval", "waiting_input"].includes(nextState)) return;
+    if (nextState === this.authoritativeTurnState) return;
+    this.authoritativeTurnState = nextState;
+    if (nextState === "running" && emitTaskStart) {
+      this.pendingEvents.push({ type: "agent.task.started", provider: "claude", source });
+    } else {
+      this.pendingEvents.push({ type: "agent.turn.state", provider: "claude", state: nextState, source });
+    }
+    this.onEventsReady?.();
+  }
+
+  // Authoritative level-triggered session state from Claude Code's own
+  // `session.state` hook (`busy` covers both active turns and running
+  // background agents; `waiting` covers user prompts; `idle` means done).
+  observeNativeSessionState({ status, waitingFor } = {}) {
+    if (!this.turnPlugin) return;
+    const normalized = safeText(status, 32).toLowerCase();
+    if (!["busy", "waiting", "idle"].includes(normalized)) return;
+    this.nativeSessionState = normalized;
+    if (normalized === "busy") {
+      this.taskActive = true;
+      this.turnStartedMs ||= Date.now();
+      this.publishAuthoritativeTurnState("running", "claude_session_state", {
+        emitTaskStart: this.authoritativeTurnState === "idle",
+      });
       return;
     }
-    if (turnId !== this.nativeTurnId) return;
+    if (normalized === "waiting") {
+      this.taskActive = true;
+      this.turnStartedMs ||= Date.now();
+      const target = safeText(waitingFor, 64).toLowerCase() === "permission prompt"
+        ? "waiting_approval"
+        : "waiting_input";
+      this.publishAuthoritativeTurnState(target, "claude_session_state");
+      return;
+    }
+    // `idle`: Claude Code itself confirms neither a turn nor a background agent is running.
+    this.taskActive = false;
+    this.nativeTurnId = null;
+    this.activeBackgroundTasks = 0;
+    this.runningSubagents.clear();
+    this.lastIdleAt = Date.now();
+    this.publishAuthoritativeTurnState("idle", "claude_session_state");
+  }
+
+  observeNativeTurn({ turnId, phase }) {
+    if (!this.turnPlugin || typeof turnId !== "string" || !turnId) return;
+    if (phase === "start") {
+      // Background agent wakeups and system-triggered turns can start without a
+      // preceding UserPromptSubmit; never drop `turn.start` when `!this.taskActive`.
+      const wasActive = this.taskActive || this.authoritativeTurnState !== "idle";
+      this.taskActive = true;
+      this.turnStartedMs ||= Date.now();
+      this.nativeTurnId = turnId;
+      if (!wasActive) {
+        this.publishAuthoritativeTurnState("running", "claude_turn_start", { emitTaskStart: true });
+      }
+      return;
+    }
+    if (!this.taskActive || turnId !== this.nativeTurnId) return;
     const type = { aborted: "agent.task.aborted", answer: "agent.task.complete",
       refusal: "agent.task.failed", error: "agent.task.failed" }[phase];
     if (typeof type !== "string") return;
+    this.nativeTurnId = null;
+    if (phase === "answer" && (this.activeBackgroundTasks > 0 || this.runningSubagents.size > 0)) {
+      // The foreground answer paused while background subagents/tasks are still
+      // running; wait for `session.state("idle")` or a clean Stop to close the turn.
+      this.publishAuthoritativeTurnState("running", "claude_turn_background_active");
+      return;
+    }
     this.taskActive = false;
     this.checkInterruptedDraft = phase === "aborted";
-    this.nativeTurnId = null;
+    this.authoritativeTurnState = "idle";
+    this.lastIdleAt = Date.now();
+    if (phase !== "answer") {
+      this.activeBackgroundTasks = 0;
+      this.runningSubagents.clear();
+    }
     this.pendingEvents.push({ type, provider: "claude", id: this.promptId || turnId,
       eventId: `claude_turn_${turnId}_end`, reason: phase === "aborted" ? "user_interrupted" : phase });
     this.onEventsReady?.();
   }
 
   reconcileIdleTurn() {
-    if (!this.taskActive || !this.childPid || !this.nativeSessionId || this.pendingInteractionInputs.size) return;
+    if (!this.childPid || !this.nativeSessionId || this.pendingInteractionInputs.size) return;
     let record;
     try {
       record = JSON.parse(readFileSync(join(claudeSessionsDir(), `${this.childPid}.json`), "utf8"));
     } catch { return; }
+    if (record.pid !== this.childPid || record.sessionId !== this.nativeSessionId
+        || !Number.isFinite(record.statusUpdatedAt)) return;
+    if (record.status === "busy") {
+      if (!this.taskActive && record.statusUpdatedAt > this.lastIdleAt) {
+        this.taskActive = true;
+        this.turnStartedMs = record.statusUpdatedAt;
+        this.publishAuthoritativeTurnState("running", "claude_session_file");
+      }
+      return;
+    }
+    if (!this.taskActive) return;
+    // If Claude's own live `session.state` hook explicitly says `busy`, do not
+    // let an older or asynchronous session file snapshot force idle.
+    if (this.nativeSessionState === "busy") return;
     // Allow the native completion to report the outcome first. An older
     // idle snapshot (including the initial one) cannot close a newer turn.
-    if (record.pid !== this.childPid || record.sessionId !== this.nativeSessionId ||
-        record.status !== "idle" || !Number.isFinite(record.statusUpdatedAt) ||
+    if (record.status !== "idle" ||
         record.statusUpdatedAt <= this.turnStartedMs || Date.now() - record.statusUpdatedAt < 2000) return;
     this.taskActive = false;
     this.nativeTurnId = null;
+    this.activeBackgroundTasks = 0;
+    this.runningSubagents.clear();
     this.checkInterruptedDraft = true;
+    this.authoritativeTurnState = "idle";
+    this.lastIdleAt = Date.now();
     this.pendingEvents.push({ type: "agent.ready", provider: "claude" });
   }
 
@@ -1238,6 +1381,10 @@ export class ClaudeAdapter extends TerminalAdapter {
       this.taskActive = false;
       this.checkInterruptedDraft = true;
       this.nativeTurnId = null;
+      this.activeBackgroundTasks = 0;
+      this.runningSubagents.clear();
+      this.authoritativeTurnState = "idle";
+      this.lastIdleAt = Date.now();
       return true;
     });
     const events = this.pendingEvents.splice(0);
