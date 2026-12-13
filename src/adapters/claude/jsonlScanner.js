@@ -52,6 +52,7 @@ function mapClaudeRaw(raw, options) {
         type: "agent.text",
         text: message.text,
         eventId: message.messageId,
+        ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         createdAt: message.createdAt,
       });
     }
@@ -137,7 +138,7 @@ export function mapClaudeJsonLineSince(line, startedAtMs, options) {
   if (startedAtMs != null && typeof raw.timestamp === "string") {
     const ts = Date.parse(raw.timestamp);
     if (Number.isFinite(ts) && ts < startedAtMs) {
-      if (raw.type === "user" && options?.commands) claudeConversationMessagesFromRaw(raw, options);
+      if (raw.type === "user" && options?.commands) claudeConversationMessagesFromRaw(raw, { ...options, attachmentContext: null });
       return [];
     }
   }
@@ -187,7 +188,7 @@ export class ClaudeJsonlScanner {
       this.lineIndex++;
       if (!line.trim()) continue;
       for (const event of mapClaudeJsonLineSince(line, this.startedAt, {
-        commands: this.commands, lineIndex: this.lineIndex,
+        commands: this.commands, lineIndex: this.lineIndex, attachmentContext: this.attachmentContext?.(),
       })) {
         if (event.type === "agent.session_id") {
           if (this.emittedSessionIds.has(event.sessionId)) continue;

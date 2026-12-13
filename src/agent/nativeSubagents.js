@@ -1,3 +1,4 @@
+import { historyBodyChunk, projectHistoryItem, historyItemsBytes } from './historyBody.js';
 // A subagent view is scoped to the registered run. No caller-supplied path or
 // provider session ID is ever used to open native history.
 import { existsSync, readdirSync, readFileSync, lstatSync } from 'node:fs';
@@ -117,13 +118,15 @@ function messageRows(items) {
       if (item.event?.type !== 'agent.tool_call.start') return [];
       text = item.event.tool;
     } else if (!['assistant', 'user'].includes(item.role)) return [];
-    return text ? [{ id: String(item.messageId || item.id), role: item.role, text }] : [];
+    return text ? [{ id: String(item.messageId || item.id), role: item.role, text,
+      ...(item.bodyRef ? { bodyRef: item.bodyRef } : {}), ...(item.sourceIncomplete ? { sourceIncomplete: true } : {}) }] : [];
   });
 }
 
-function codexPage(path, id, cursor) {
+function codexPage(path, id, cursor, request, budget) {
   if (!existsSync(path)) throw new Error('Codex paginated history is unavailable');
   return withDb(path, (db) => {
+    const byMessage = request.historyVersion === 2 && request.body;
     const rows = db
       .prepare(
         `SELECT turn_id, item_id, item_type, rollout_ordinal,
@@ -133,9 +136,10 @@ function codexPage(path, id, cursor) {
       json_extract(item_json,'$.status') AS status
       FROM thread_items WHERE thread_id=? AND rollout_ordinal < ? AND item_type IN
       ('userMessage','agentMessage','commandExecution','fileChange','mcpToolCall','webSearch','collabAgentToolCall')
+      ${byMessage ? "AND turn_id || ':' || item_id = ?" : ''}
       ORDER BY rollout_ordinal DESC`,
       )
-      .iterate(id, cursor ?? Number.MAX_SAFE_INTEGER);
+      .iterate(id, cursor ?? Number.MAX_SAFE_INTEGER, ...(byMessage ? [request.body.messageId] : []));
     const messages = [];
     let bytes = 0,
       lastOrdinal = null;
@@ -154,21 +158,24 @@ function codexPage(path, id, cursor) {
       if (!content) continue;
       // Same single-message budget as the native JSONL history readers.
       let text = content;
-      if (Buffer.byteLength(content) > 65536) {
+      if ((request.historyVersion !== 2 || role === 'event') && Buffer.byteLength(content) > 65536) {
         // Buffer.write stops before a partial UTF-8 code point.
         const prefix = Buffer.allocUnsafe(65536 - Buffer.byteLength('…'));
         const length = prefix.write(content);
         text = prefix.toString('utf8', 0, length) + '…';
       }
-      const message = { id: row.turn_id + ':' + row.item_id, role, text };
-      const size = Buffer.byteLength(JSON.stringify(message));
-      if (messages.length && (messages.length >= pageSize || bytes + size > maxPageBytes)) {
+      let message = { id: row.turn_id + ':' + row.item_id, role, text };
+      if (request.historyVersion === 2 && request.body) return historyBodyChunk(message, request.body);
+      if (request.historyVersion === 2) message = projectHistoryItem(message, budget);
+      const size = Buffer.byteLength(JSON.stringify(message)) + 1;
+      if (messages.length && (messages.length >= pageSize || bytes + size > (request.historyVersion === 2 ? budget : maxPageBytes))) {
         return { messages: messages.reverse(), nextCursor: String(lastOrdinal) };
       }
       bytes += size;
       lastOrdinal = row.rollout_ordinal;
       messages.push(message);
     }
+    if (request.body) throw new Error('History body unavailable');
     return { messages: messages.reverse(), nextCursor: null };
   });
 }
@@ -198,8 +205,18 @@ export function nativeSubagentPage(
   const cursor = request.before == null || request.before === '' ? undefined : Number(request.before);
   if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0))
     throw new Error('Invalid history cursor');
-  if (child.historyMode === 'paginated')
-    return { agents, ...codexPage(join(codexHome, 'thread_history_1.sqlite'), child.id, cursor) };
+  // Discovery has its own read. A very large directory need not travel
+  // with every selected child's page; its own status still travels with it.
+  const largeDirectory = request.historyVersion === 2 &&
+    Buffer.byteLength(JSON.stringify(agents)) > historyItemsBytes / 4;
+  const directory = largeDirectory
+    ? { agents: agents.filter(agent => agent.id === child.id), partialDirectory: true }
+    : { agents };
+  const budget = historyItemsBytes - Buffer.byteLength(JSON.stringify(directory));
+  if (child.historyMode === 'paginated') {
+    const page = codexPage(join(codexHome, 'thread_history_1.sqlite'), child.id, cursor, request, budget);
+    return page.bodyChunk ? page : { ...directory, ...page };
+  }
   const reader =
     session.agent === 'agy'
       ? readAgyConversationHistory
@@ -211,9 +228,13 @@ export function nativeSubagentPage(
   // A page can consist entirely of usage and private reasoning. Walk past
   // those records so a poll cannot replace a visible conversation with a blank page.
   for (;;) {
-    const page = reader(path, { beforeCursor: before, limit: pageSize });
+    const page = reader(path, { beforeCursor: before, limit: pageSize, historyVersion: request.historyVersion, historyBudget: budget, body: request.body });
+    if (request.body && request.historyVersion === 2) {
+      if (!page.bodyChunk) throw new Error("History body unavailable");
+      return page;
+    }
     const messages = messageRows(page.messages);
-    if (messages.length || !page.nextCursor) return { agents, messages, nextCursor: page.nextCursor };
+    if (messages.length || !page.nextCursor) return { ...directory, messages, nextCursor: page.nextCursor };
     before = page.nextCursor;
   }
 }
@@ -252,6 +273,7 @@ function askWrapper(registry, sessionId, command, timeoutMs) {
 async function livePage(registry, request) {
   const page = nativeSubagentPage(registry, request);
   const session = registry.require(request.sessionId);
+  if (page.bodyChunk) return page;
   const selected = page.agents.find((c) => c.id === request.childId && c.canSend);
   for (const child of page.agents) child.canSend = false;
   if (selected) {

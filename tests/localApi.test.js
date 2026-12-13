@@ -1561,6 +1561,15 @@ try {
       "hello from Claude",
     ]);
 
+    const pageRoute = "/agent/local/sessions/external-claude-1/history?historyVersion=2";
+    const v2 = (await getJson(pageRoute)).body;
+    assert.equal(v2.historyVersion, 2);
+    const message = v2.messages[1];
+    const range = new URLSearchParams({ bodyMessageId: message.messageId, bodyOffset: "0" });
+    const chunk = (await getJson(pageRoute + "&" + range)).body.bodyChunk;
+    assert.equal(Buffer.from(chunk.data, "base64").toString(), message.text);
+    assert.equal(chunk.messageId, message.messageId);
+
     const localAudit = new LocalAuditStore({ stateDir: home });
     localAudit.appendEvent(
       { sessionId: "external-claude-1", cwd: home, agent: "claude" },

@@ -126,6 +126,17 @@ test('Codex paginated history, delivery receipts, and both routes share the same
   const longPage = nativeSubagentPage(registry('codex'), { ...parent, childId: 'child' });
   assert.ok(longPage.messages.at(-1).text.endsWith('…'));
   assert.ok(!longPage.messages.at(-1).text.includes('�'));
+  const v2 = { ...parent, childId: 'child', historyVersion: 2 };
+  assert.equal(nativeSubagentPage(registry('codex'), v2).messages.at(-1).text, '😀'.repeat(18000));
+  const bodyText = '😀'.repeat(36000);
+  history.prepare('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=105').run(JSON.stringify({ text: bodyText }));
+  const { bodyRef } = nativeSubagentPage(registry('codex'), v2).messages.at(-1);
+  const body = { ...bodyRef, offset: 0 };
+  const { bodyChunk } = nativeSubagentPage(registry('codex'), { ...v2, body });
+  assert.equal(bodyChunk.byteLength, Buffer.byteLength(bodyText));
+  assert.equal(bodyChunk.sha256, bodyRef.sha256);
+  assert.throws(() => nativeSubagentPage(registry('codex'), { ...v2, childId: 'other', body }), /belong/);
+  assert.throws(() => nativeSubagentPage(registry('codex'), { ...v2, body: { ...body, messageId: 't:secret' } }), /unavailable/);
   history.prepare('DELETE FROM thread_items WHERE rollout_ordinal=105').run();
   history.close();
   const reg = registry('codex', { supportsSubagentInput: true });

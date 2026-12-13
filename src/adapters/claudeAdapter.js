@@ -1,3 +1,4 @@
+import { buildPtyPromptText } from "../attachments/attachmentDelivery.js";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -655,7 +656,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       buffer.baseY + buffer.cursorY > row || buffer.cursorX > prompt[0].length));
   }
 
-  async submitRemoteMessage(executor, message, { onRefusal } = {}) {
+  async submitRemoteMessage(executor, message, { onRefusal, stagedAttachments = [] } = {}) {
     if (this.checkInterruptedDraft) {
       await this.screen?.flush;
       if (this.hasRestoredDraft()) {
@@ -664,6 +665,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       }
     }
     if (this.disposed || this.nativeControlActive) return false;
+    if (stagedAttachments.length) message = buildPtyPromptText(message, stagedAttachments);
     if (typeof executor?.submitMessage === 'function') return (await executor.submitMessage(message)) !== false;
     executor.write(message);
     await delay(30);
@@ -916,7 +918,9 @@ export class ClaudeAdapter extends TerminalAdapter {
     return args.includes("-p") || args.includes("--print");
   }
 
-  async beforeStart({ sessionId, send, onEventsReady }) {
+  async beforeStart({ sessionId, send, onEventsReady, attachmentContext }) {
+    this.attachmentContext = attachmentContext;
+    this.scanner.attachmentContext = attachmentContext;
     this.onEventsReady = onEventsReady;
     this.sessionId = sessionId ?? null;
     this.startedAt = Date.now();
@@ -1202,7 +1206,9 @@ export class ClaudeAdapter extends TerminalAdapter {
         if (event?.type.startsWith("agent.task.")) this.onEventsReady?.();
       },
     });
+    const attachment = attachmentContext?.();
     this.hookSettingsPath = generateClaudeHookSettings({
+      attachmentDir: attachment?.store.ensureSessionDir(attachment.conversationKey),
       port: this.hookServer.port,
       registerPermissionRequest: true,
       registerElicitation: true,
@@ -1408,7 +1414,7 @@ export class ClaudeAdapter extends TerminalAdapter {
   }
 
   readConversationHistory(options = {}) {
-    return readClaudeConversationHistory(this.getTranscriptPath(), options);
+    return readClaudeConversationHistory(this.getTranscriptPath(), { ...options, attachmentContext: this.attachmentContext?.() });
   }
 
   // Both pending indexes have to move together, or a resolved call id would

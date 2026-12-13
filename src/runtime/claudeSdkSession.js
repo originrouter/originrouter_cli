@@ -1,3 +1,5 @@
+import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
+import { buildClaudeSdkUserContent, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { NativeModelControl } from './nativeModelControl.js';
 import { RuntimeOutputSampler, claudeStreamPart } from "./runtimeOutputSampler.js";
@@ -797,6 +799,7 @@ export async function runClaudeSdkSession(rawArgs) {
   let stopHeartbeat = () => {};
   const signalHandlers = new Map();
   let conversationId = options.conversationId || sessionId;
+  const attachmentStore = new SessionAttachmentStore(relayAccount.stateDir);
   const syncCatalog = (status, { preserveActivityAt = false } = {}) => {
     // The agent may have named the conversation since the last sync. Reading
     // it here means every sync carries the newest name, however often it
@@ -1912,17 +1915,24 @@ export async function runClaudeSdkSession(rawArgs) {
     }
     if (payload.type === "agent.message" || payload.type === "terminal.input") {
       const text = normalizeRemoteText(payload.message || payload.data);
-      if (!text) return false;
+      let staged = [];
+      if (payload.attachments?.length || payload.content?.length) {
+        try {
+          staged = await stageMessageAttachments(text, payload, { store: attachmentStore, conversationKey: conversationId });
+        } catch { return false; }
+      }
+      if (!text && !staged.length) return false;
       await sendAgentEvent({
         type: "agent.task.started",
         provider: "claude",
         id: payload.messageId || payload.commandId,
       });
-      messageQueue.push(toUserMessage(text));
+      messageQueue.push(toUserMessage(staged.length ? buildClaudeSdkUserContent(text, staged) : text));
       await sendAgentEvent({
         type: "user.text",
         provider: "claude",
         text,
+        ...stagedClientRefs(staged),
         ...(payload.origin === "supervisor" ? { origin: "supervisor" } : {}),
         eventId:
           payload.messageId || payload.commandId
@@ -1976,6 +1986,9 @@ export async function runClaudeSdkSession(rawArgs) {
   };
 
   const canUseTool = async (toolName, input, toolOptions = {}) => {
+    if (toolName === "Read" && resolveControlledWorkspacePath(input?.file_path, {
+      sessionDir: attachmentStore.sessionDir(conversationId),
+    })) return { behavior: "allow", updatedInput: input };
     const interactionId = toolOptions.toolUseID || `${toolName}-${Date.now()}`;
     if (toolName === "AskUserQuestion") {
       const resolved = await requestInteraction(
@@ -2380,6 +2393,7 @@ export async function runClaudeSdkSession(rawArgs) {
     // the choice at all.
     await reportSessionEffort(null, requestedLaunchEffort && sessionEffort !== requestedLaunchEffort
       ? { accepted: false, reason: "effort_level_unsupported" } : {});
+    await sendAgentEvent({ type: "agent.capabilities", provider: "claude", promptCapabilities: ATTACHMENT_CAPABILITIES });
     await sendAgentEvent({ type: "agent.ready", provider: "claude" });
     process.stderr.write("[originrouter] Managed Claude session ready.\n");
     if (initialMessage) {

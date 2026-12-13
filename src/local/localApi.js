@@ -1,3 +1,6 @@
+import { handleLocalAttachmentRoute, isLocalAttachmentPath, LocalAttachmentGrants } from "./localAttachmentRoutes.js";
+import { SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
+import { validateIncomingAttachmentRefs } from "../attachments/ossAttachmentTransfer.js";
 import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { deleteLocalAgentConversation } from "../agent/agentConversationDeletion.js";
@@ -355,6 +358,8 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     collaborationCoordinator,
     collaborationRuntime: ctx.collaborationRuntime || null,
     agentCatalog: ctx.agentCatalog || null,
+    attachmentGrants: new LocalAttachmentGrants(),
+    attachmentStore: ctx.attachmentStore || new SessionAttachmentStore(ctx.agentCatalog?.stateDir || ctx.stateDir || getStateDir()),
     syncAgentDeletions: ctx.syncAgentDeletions,
     managedAgentSupervisor: ctx.managedAgentSupervisor || null,
     deviceE2eeLocalGateway: ctx.deviceE2eeLocalGateway || null,
@@ -366,7 +371,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     remoteCodingBridge: ctx.remoteCodingBridge || null,
     externalAgentRegistry:
       ctx.externalAgentRegistry ||
-      new ExternalAgentRegistry({ catalog: ctx.agentCatalog || null }),
+      new ExternalAgentRegistry({ catalog: ctx.agentCatalog || null, attachmentStore: ctx.attachmentStore || new SessionAttachmentStore(ctx.agentCatalog?.stateDir || ctx.stateDir || getStateDir()) }),
     startedAt: ctx.startedAt || new Date().toISOString(),
     pid: ctx.pid || process.pid,
     version: ctx.version || "0.1.0",
@@ -425,7 +430,9 @@ async function dispatch(ctx, req, res) {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Headers": isLocalAttachmentPath((req.url || "").split("?")[0])
+        ? "Content-Type, Authorization, X-Attachment-Name, X-Attachment-Mime, X-Attachment-Id, X-Attachment-Sha256"
+        : "Content-Type, Authorization",
       "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       "Access-Control-Max-Age": "600",
     });
@@ -437,7 +444,7 @@ async function dispatch(ctx, req, res) {
   // Authorization on preflight) and BEFORE the URL parse. Discovery,
   // the pairing redeem endpoint and encrypted bootstrap are public.
   // /local/status requires a bearer token.
-  const auth = requireAuth(req, ctx);
+  const auth = ctx.attachmentGrants.take(req) ? { ok: true } : requireAuth(req, ctx);
   if (!auth.ok) {
     return sendError(res, auth.status, auth.error, { reason: auth.reason, wwwAuth: true });
   }
@@ -446,6 +453,7 @@ async function dispatch(ctx, req, res) {
   const pathname = url.pathname;
 
   try {
+    if (await handleLocalAttachmentRoute(ctx, req, res, url)) return;
     // Static routes first.
     if (req.method === "GET" && pathname === "/local/status") {
       return sendOk(res, await handleLocalStatus(ctx));
@@ -1559,6 +1567,7 @@ async function dispatch(ctx, req, res) {
       const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
       if (body.__error) return sendError(res, 400, body.__error);
       try {
+        validateIncomingAttachmentRefs(body.initialAttachments, { allowOss: false });
         const result = await ctx.managedAgentSupervisor.start(body);
         return sendOk(res, { launch: result });
       } catch (error) {
@@ -1745,6 +1754,12 @@ async function dispatch(ctx, req, res) {
             ctx.externalAgentRegistry.history(sessionId, {
               beforeCursor: url.searchParams.get("before"),
               limit: url.searchParams.get("limit"),
+              historyVersion: Number(url.searchParams.get("historyVersion")),
+              body: url.searchParams.has("bodyMessageId") ? {
+                messageId: url.searchParams.get("bodyMessageId"),
+                sha256: url.searchParams.get("bodySha256"), offset: Number(url.searchParams.get("bodyOffset")),
+              } : null,
+              localAttachments: true,
             }),
           );
         }
@@ -1840,15 +1855,18 @@ async function dispatch(ctx, req, res) {
         }
         if (action === "message") {
           const message = String(body.message || "").trim();
-          if ((!message && !body.content?.length) || message.length > 8192) return sendError(res, 400, "invalid agent message");
-          if (body.content != null && (!['agy-acp', 'agy-pty'].includes(ctx.externalAgentRegistry.sessionFacts(sessionId)?.runtime) ||
-              !agyPromptContent(message, body.content, { image: true, embeddedContext: true }))) return sendError(res, 400, 'unsupported agent content');
+          const attachments = validateIncomingAttachmentRefs(body.attachments, { allowOss: false });
+          if ((!message && !body.content?.length && !attachments.length) || message.length > 8192) return sendError(res, 400, "invalid agent message");
+          if (body.content?.length && !agyPromptContent(message, body.content, { image: true, embeddedContext: true })) {
+            return sendError(res, 400, 'unsupported agent content');
+          }
           const command = ctx.externalAgentRegistry.enqueueCommand(sessionId, {
             type: "agent.message",
             sessionId,
             message,
             messageId: body.messageId,
-            ...(body.content != null ? { content: body.content } : {}),
+            ...(body.content?.length ? { content: body.content } : {}),
+            ...(attachments.length ? { attachments } : {}),
           });
           return sendOk(res, {
             session_id: sessionId,

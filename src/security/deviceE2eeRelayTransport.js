@@ -53,6 +53,10 @@ export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   "agent.interaction.result",
   "agent.history.request",
   "agent.history.page",
+  "agent.attachments.list",
+  "agent.attachments.list.result",
+  "agent.attachment.fetch",
+  "agent.attachment.fetch.result",
   // The daemon's answer for a session it has not registered: it names the
   // session and is a reply on the same pairwise route as the page.
   "agent.history.delivery",

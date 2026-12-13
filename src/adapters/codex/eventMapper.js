@@ -1,3 +1,4 @@
+import { attachmentDataUrl } from "../../attachments/transcriptAttachments.js";
 import { displaySafeToolInput } from "../../runtime/displaySafeToolInput.js";
 import { contextCompactionEvent } from "../../agent/slashCommands.js";
 
@@ -580,4 +581,18 @@ export function mapCodexApprovalRequest(request) {
       decisions: ["approved", "approved_for_session", "denied", "abort"],
     },
   };
+}
+
+export function codexMessageAttachmentInputs(payload, item) {
+  const paths = Array.isArray(payload.local_images) ? payload.local_images.slice(0, 8) : [];
+  const inline = [];
+  for (const part of Array.isArray(item?.content) ? item.content : []) {
+    if (part?.type === "localImage" || part?.type === "LocalImage" || part?.type === "local_image") paths.push(part.path);
+    if (part?.type === "input_image" || part?.type === "image" || part?.type === "Image") {
+      const data = part.image_url || part.url;
+      if (attachmentDataUrl(data)) inline.push(data);
+    }
+    if (paths.length + inline.length >= 16) break;
+  }
+  return { paths, inline };
 }

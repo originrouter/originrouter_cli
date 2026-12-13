@@ -97,6 +97,24 @@ async function resolveRelayAuth({
   return { credential, token };
 }
 
+export function createAttachmentGrantClient(account) {
+  return async (kind, body) => {
+    const auth = await resolveRelayAuth({ ...account, readCodingAuthFn: readCodingAuth,
+      ensureFreshAccessTokenFn: ensureFreshAccessToken });
+    if (auth.error) throw new Error(auth.error);
+    const response = await fetch(`${apiBase()}/cli/v1/attachments/${kind}-grant`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${auth.token}`, "X-OriginRouter-Device-Id": auth.credential.deviceId,
+        "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`attachment_${kind}_grant_http_${response.status}`);
+    return response.json();
+  };
+}
+
 export async function requestAgentDeletionSync({ action, id, identity }, account) {
   const auth = await resolveRelayAuth({ ...account, readCodingAuthFn: readCodingAuth,
     ensureFreshAccessTokenFn: ensureFreshAccessToken });

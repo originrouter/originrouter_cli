@@ -1,3 +1,5 @@
+import { versionedHistory } from "../../agent/historyBody.js";
+import { collectTranscriptAttachments, transcriptAttachmentCacheKey } from "../../attachments/transcriptAttachments.js";
 import { completeJsonlChunk } from "../../utils/jsonl.js";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
@@ -6,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { displaySafeToolInput } from "../../runtime/displaySafeToolInput.js";
-import { mapCodexAssistantText, mapCodexNotification } from "./eventMapper.js";
+import { codexMessageAttachmentInputs, mapCodexAssistantText, mapCodexNotification } from "./eventMapper.js";
 
 function codexHomeDir(codexHome = null) {
   return codexHome || process.env.CODEX_HOME || join(homedir(), ".codex");
@@ -51,7 +53,7 @@ function eventId(raw, lineIndex, suffix = "") {
     .slice(0, 24)}`;
 }
 
-export function mapCodexJsonLine(line, lineIndex = 0) {
+export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
   let raw;
   try {
     raw = JSON.parse(line);
@@ -101,7 +103,15 @@ export function mapCodexJsonLine(line, lineIndex = 0) {
     const itemText = () => (Array.isArray(item?.content) ? item.content : [])
       .filter(part => part?.type === "text" || part?.type === "Text").map(part => part.text).join("\n");
     if (payload.type === "user_message" || item?.type === "UserMessage") {
-      return [{ ...base, type: "user.text", text: String(item ? itemText() : payload.message || "").trim(), eventId: eventId(raw, lineIndex, "user") }];
+      const text = String(item ? itemText() : payload.message || "").trim();
+      const messageId = eventId(raw, lineIndex, "user");
+      const { paths, inline } = codexMessageAttachmentInputs(payload, item);
+      const attachments = collectTranscriptAttachments({
+        context: attachmentOptions.context, local: attachmentOptions.local, messageId,
+        text, paths, inline: [...inline, ...(attachmentOptions.inline || [])],
+      });
+      return [{ ...base, type: "user.text", text, eventId: messageId,
+        ...(attachments.length ? { attachments } : {}) }];
     }
     if (payload.type === "agent_message" || item?.type === "AgentMessage") {
       return mapCodexAssistantText(item ? itemText() : payload.message).map((event) => ({
@@ -513,10 +523,51 @@ let cachedCodexTranscript = null;
 
 // A rollout can store both the context replacement and a completed native
 // item. Prefer the item identity so the live app-server copy dedupes with it.
-function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd = false) {
-  for (const line of lines) {
+function codexAttachmentRecord(line) {
+  if (!line.includes('"user_message"') && !line.includes('"UserMessage"') && !line.includes('"input_image"')
+      && !line.includes('"task_started"') && !line.includes('"task_complete"')) return {};
+  try {
+    const { type, payload } = JSON.parse(line);
+    if (type === "event_msg") {
+      return {
+        boundary: ["task_started", "task_complete", "turn_aborted"].includes(payload.type),
+        user: payload.type === "user_message" || payload.item?.type === "UserMessage",
+        turnId: payload.turn_id,
+      };
+    }
+    if (type === "response_item" && payload.role === "user") {
+      return { turnId: payload.turn_id, inline: codexMessageAttachmentInputs(payload, payload).inline };
+    }
+  } catch {}
+  return {};
+}
+
+function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd = false, attachmentOptions = {}) {
+  const records = attachmentOptions.context ? lines.map(codexAttachmentRecord) : [];
+  const consumed = new Set();
+  for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue;
-    for (let event of mapCodexJsonLine(line, state.lineIndex++).filter(accept)) {
+    const record = records[index];
+    let inline;
+    if (record?.boundary) state.inlineAttachments = null;
+    if (record?.inline?.length && !consumed.has(index)) state.inlineAttachments = record;
+    if (record?.user) {
+      const prior = state.inlineAttachments;
+      if (prior && (!prior.turnId || !record.turnId || prior.turnId === record.turnId)) {
+        inline = prior.inline;
+      } else {
+        for (let next = index + 1; next < Math.min(index + 12, records.length); next++) {
+          const candidate = records[next];
+          if (candidate.boundary || candidate.user) break;
+          if (!candidate.inline?.length || (candidate.turnId && record.turnId && candidate.turnId !== record.turnId)) continue;
+          inline = candidate.inline;
+          consumed.add(next);
+          break;
+        }
+      }
+      state.inlineAttachments = null;
+    }
+    for (let event of mapCodexJsonLine(line, state.lineIndex++, { ...attachmentOptions, inline }).filter(accept)) {
       if (event.activity === "context_compacted") {
         const turnId = event.nativeTurnId || state.turnId;
         if (turnId && state.turnId && turnId !== state.turnId) {
@@ -559,9 +610,11 @@ function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd =
   }
 }
 
-function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
+function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, local) {
+  const cacheKey = transcriptAttachmentCacheKey(context, local);
   if (cachedCodexTranscript
       && cachedCodexTranscript.transcriptPath === transcriptPath
+      && cachedCodexTranscript.cacheKey === cacheKey
       && cachedCodexTranscript.size === size
       && cachedCodexTranscript.mtimeMs === mtimeMs) {
     return cachedCodexTranscript.items;
@@ -569,15 +622,16 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
   const lines = readFileSync(transcriptPath, "utf8").split("\n");
   const all = [];
   const state = { lineIndex: 0 };
-  const events = [...codexRolloutEvents(lines, state)];
+  const events = [...codexRolloutEvents(lines, state, undefined, false, { context, local })];
   if (state.pendingCompaction) events.push(state.pendingCompaction);
   for (const event of events) {
-    if ((event.type === "user.text" || event.type === "agent.text") && String(event.text || "").trim()) {
+    if ((event.type === "user.text" || event.type === "agent.text") && (event.attachments?.length || String(event.text || "").trim())) {
       all.push({
         messageId: event.eventId,
         role: event.type === "user.text" ? "user" : "assistant",
-        text: sliceWellFormed(String(event.text).trim(), MAX_HISTORY_TEXT_CHARS),
+        text: String(event.text).trim(),
         createdAt: event.createdAt,
+        ...(event.attachments?.length ? { attachments: event.attachments } : {}),
         sequence: all.length,
       });
       continue;
@@ -602,27 +656,29 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs) {
       });
     }
   }
-  cachedCodexTranscript = { transcriptPath, size, mtimeMs, items: all };
+  cachedCodexTranscript = { transcriptPath, size, mtimeMs, items: all, cacheKey };
   return all;
 }
 
-export function readCodexConversationHistory(path, { beforeCursor, limit = 50 } = {}) {
+export function readCodexConversationHistory(path, { beforeCursor, limit = 50, historyVersion, body, historyBudget, attachmentContext, localAttachments } = {}) {
   if (!path || !existsSync(path)) return { messages: [], nextCursor: null, hasMore: false };
   const stat = statSync(path);
   if (stat.size > MAX_HISTORY_TRANSCRIPT_BYTES) {
     throw new Error("Codex transcript exceeds the local history size limit");
   }
-  const all = parsedCodexHistoryItemsFor(path, stat.size, stat.mtimeMs);
+  const all = parsedCodexHistoryItemsFor(path, stat.size, stat.mtimeMs, attachmentContext, localAttachments);
   const end = beforeCursor != null && beforeCursor !== "" && Number.isFinite(Number(beforeCursor))
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
   const pageSize = Math.max(1, Math.min(Number(limit) || 50, 100));
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, body, undefined, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;
   let encodedBytes = 0;
   for (let index = end - 1; index >= minimumStart; index -= 1) {
-    const item = all[index];
+    const raw = all[index];
+    const item = raw.event ? raw : { ...raw, text: sliceWellFormed(raw.text, MAX_HISTORY_TEXT_CHARS) };
     const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
     if (messages.length > 0 && encodedBytes + itemBytes > MAX_HISTORY_PAGE_BYTES) break;
     messages.unshift(item);
@@ -660,7 +716,7 @@ export class CodexJsonlScanner {
         if (event.type === "agent.session.start") return true;
         const timestamp = Date.parse(event.createdAt || "");
         return !Number.isFinite(timestamp) || timestamp >= this.startedAt - 1000;
-    }, true)];
+    }, true, { context: this.attachmentContext?.() })];
     const pending = this.rollout.pendingCompaction;
     if (pending && pending !== previousFallback) this.fallbackReadyAt = this.now() + 1000;
     if (pending && this.now() >= this.fallbackReadyAt) {
@@ -668,6 +724,6 @@ export class CodexJsonlScanner {
       this.rollout.emittedCompaction = pending;
       events.push(pending);
     }
-    return events.filter((event) => event.text == null || event.text.length > 0);
+    return events.filter((event) => event.text == null || event.text.length > 0 || event.attachments?.length);
   }
 }

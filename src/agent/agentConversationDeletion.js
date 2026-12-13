@@ -1,3 +1,4 @@
+import { SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
@@ -122,6 +123,10 @@ function mark(catalog, id, remote, fromLookup) {
 function cleanDevice(catalog, deletion) {
   if (deletion.local_cleaned) return;
   removeSessionLogEntries(catalog.stateDir, deletion.session_ids);
+  const attachments = new SessionAttachmentStore(catalog.stateDir);
+  for (const key of new Set([deletion.conversation_id, ...deletion.conversation_ids, ...deletion.session_ids])) {
+    attachments.deleteConversationAttachments(key);
+  }
   for (const id of deletion.session_ids) {
     const digest = createHash("sha256").update(id).digest("hex");
     rmSync(join(catalog.stateDir, "audit", "sessions", `${digest}.jsonl`), { force: true });

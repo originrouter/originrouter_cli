@@ -1,0 +1,22 @@
+[
+  {
+    "blobId": "b_0123456789abcdef0123456789abcdef",
+    "keyB64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "nonceB64": "EBESExQVFhcYGRob",
+    "plaintextHex": "4f726967696e526f7574657220e99984e4bbb60a4145532d47434d20616e6420677a69700a",
+    "encoding": "raw",
+    "ciphertextHex": "328cf17120a768dcbf016d6f2f90f0d733ebf8045a87049ca0baaf473f3a30fb37933e73ffc88952ce9da1f52aef6e91b7b3070de0",
+    "sha256": "2198b8d61e4355f29e92d7ba461073fc5a69da89b6aff27de94b5aabbf99d46c",
+    "cipherSha256": "8d27daf226e2d1ba247137bd01eba344ca605a288075926917b7a843bccf8af7"
+  },
+  {
+    "blobId": "b_0123456789abcdef0123456789abcdef",
+    "keyB64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "nonceB64": "EBESExQVFhcYGRob",
+    "plaintextHex": "4f726967696e526f7574657220e99984e4bbb60a4145532d47434d20616e6420677a69700a",
+    "encoding": "gzip",
+    "ciphertextHex": "6275901649c93ab3ca66fb32c535a69fdc9a612352ef05c9de4a07aeb0390855fe28eded3b186466071f98b8df01164713b8986ffeae59f2bc6d2479314dcedad5305bb2edee56b11f",
+    "sha256": "2198b8d61e4355f29e92d7ba461073fc5a69da89b6aff27de94b5aabbf99d46c",
+    "cipherSha256": "beb4cb464a3b5ab27287a0a278e4adf31cc9fb886fe26a348b9d9afebebcb69d"
+  }
+]

@@ -1,3 +1,4 @@
+import { collectTranscriptAttachments } from "../attachments/transcriptAttachments.js";
 import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 
@@ -96,7 +97,25 @@ function claudeTextMessage(raw, text, blockIndex, { role, lineIndex, commands, i
   return { ...message, role: "assistant", text: rendered, commandName, commandOutput: true };
 }
 
-export function claudeConversationMessagesFromRaw(raw, { lineIndex = 0, commands } = {}) {
+function withUserAttachments(messages, raw, { attachmentContext, localAttachments, lineIndex }) {
+  if (!attachmentContext || raw.type !== "user" || raw.isMeta || raw.isSidechain) return messages;
+  const first = messages.find(message => message.role === "user");
+  const content = raw.message?.content;
+  const inline = Array.isArray(content) ? content
+    .filter(block => ["image", "document"].includes(block?.type) && block.source?.type === "base64")
+    .map(block => ({ mime: block.source.media_type, data: block.source.data, name: block.name || block.title })) : [];
+  const messageId = first?.messageId || stableMessageId(raw, lineIndex, "user", 0, "attachments");
+  const attachments = collectTranscriptAttachments({
+    context: attachmentContext, messageId, inline, local: localAttachments,
+    text: messages.filter(message => message.role === "user").map(message => message.text).join("\n"),
+  });
+  if (!attachments.length) return messages;
+  return first ? messages.map(message => message === first ? { ...message, attachments } : message)
+    : [...messages, { messageId, role: "user", text: "", createdAt: raw.timestamp || null, attachments }];
+}
+
+export function claudeConversationMessagesFromRaw(raw, options = {}) {
+  const { lineIndex = 0, commands } = options;
   const isLocalCommandOutput = raw?.type === "system" && raw?.subtype === "local_command_output";
   const role = raw?.type === "assistant" || isLocalCommandOutput
     ? "assistant"
@@ -105,10 +124,11 @@ export function claudeConversationMessagesFromRaw(raw, { lineIndex = 0, commands
       : null;
   if (!role) return [];
   const content = isLocalCommandOutput ? raw.content : raw.message?.content;
-  return textEntries(content)
+  const messages = textEntries(content)
     .map(({ text, blockIndex }) => claudeTextMessage(raw, text, blockIndex,
       { role, lineIndex, commands, isLocalCommandOutput }))
     .filter(Boolean);
+  return withUserAttachments(messages, raw, { ...options, lineIndex });
 }
 
 function safeToolResult(content) {
@@ -122,7 +142,8 @@ function safeToolResult(content) {
   return displaySafeToolInput(content && typeof content === "object" ? content : {});
 }
 
-export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0, commands } = {}) {
+export function claudeConversationTimelineItemsFromRaw(raw, options = {}) {
+  const { lineIndex = 0, commands } = options;
   const compact = claudeCompactionFromRecord(raw);
   if (compact) return [{
     messageId: compact.eventId || stableMessageId(raw, lineIndex, "event", 0, "context_compacted"),
@@ -137,7 +158,7 @@ export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0, com
   if (!role) return [];
   const content = isLocalCommandOutput ? raw.content : raw?.message?.content;
   if (!Array.isArray(content)) {
-    return claudeConversationMessagesFromRaw(raw, { lineIndex, commands });
+    return claudeConversationMessagesFromRaw(raw, options);
   }
   const items = [];
   for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
@@ -176,5 +197,5 @@ export function claudeConversationTimelineItemsFromRaw(raw, { lineIndex = 0, com
       });
     }
   }
-  return items;
+  return withUserAttachments(items, raw, { ...options, lineIndex });
 }

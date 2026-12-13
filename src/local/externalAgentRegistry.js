@@ -77,7 +77,7 @@ export function hasRenderableHistoryMessages(messages) {
     if (!msg || typeof msg !== "object") return false;
     const role = safeText(msg.role, 32).trim().toLowerCase();
     if (role === "user" || role === "assistant") {
-      return String(msg.text ?? msg.content ?? "").trim().length > 0;
+      return Boolean(msg.attachments?.length) || String(msg.text ?? msg.content ?? "").trim().length > 0;
     }
     const event = msg.event && typeof msg.event === "object" ? msg.event : msg;
     const type = safeText(event.type || event.eventType || event.event_type, 96).trim();
@@ -228,9 +228,10 @@ const historyReaders = new Map([
 ]);
 
 export class ExternalAgentRegistry {
-  constructor({ now = () => Date.now(), catalog = null, runtimeTaskStore = null } = {}) {
+  constructor({ now = () => Date.now(), catalog = null, runtimeTaskStore = null, attachmentStore = null } = {}) {
     this.now = now;
     this.catalog = catalog;
+    this.attachmentStore = attachmentStore;
     this.runtimeTaskStore = runtimeTaskStore;
     this.sessions = new Map();
     // Cursors are process-local. Consumers use this id to detect a daemon
@@ -1111,7 +1112,15 @@ export class ExternalAgentRegistry {
     }
     session.eventSequence += 1;
     if (event?.type === 'agent.capabilities') {
-      session.promptCapabilities = { image: event.promptCapabilities?.image === true, embeddedContext: event.promptCapabilities?.embeddedContext === true };
+      const capabilities = event.promptCapabilities || {};
+      session.promptCapabilities = {
+        image: capabilities.image === true, embeddedContext: capabilities.embeddedContext === true,
+        ...(capabilities.attachments === true ? {
+          attachments: true, file: capabilities.file === true,
+          maxAttachmentBytes: Number(capabilities.maxAttachmentBytes) || 0,
+          maxAttachments: Number(capabilities.maxAttachments) || 0,
+        } : {}),
+      };
     }
     if (event?.type === 'agent.commands' && Array.isArray(event.commands)) session.commandMenu = event.commands.slice(0, 128);
     if (event?.type === 'agent.usage') session.usage = { ...event };
@@ -1424,12 +1433,51 @@ export class ExternalAgentRegistry {
     return { commands, cursor: session.commandSequence, streamId: session.commandStreamId };
   }
 
+  #readSessionTranscript(session, options) {
+    const reader = historyReaders.get(session.agent);
+    return reader
+      ? reader(session.transcriptPath, {
+          ...options, stateDir: this.catalog?.stateDir,
+          ...(this.attachmentStore ? { attachmentContext: {
+            store: this.attachmentStore, conversationKey: session.conversationId, cwd: session.cwd,
+          } } : {}),
+        })
+      : { messages: [], nextCursor: null, hasMore: false };
+  }
+
+  attachmentConversation(sessionId, { scanTranscript = false } = {}) {
+    let session;
+    try {
+      session = this.require(sessionId);
+    } catch (error) {
+      if (error.code !== "SESSION_NOT_FOUND") throw error;
+      const saved = this.catalog?.getConversation?.(sessionId);
+      if (!saved) throw error;
+      const conversationId = saved.conversation_id;
+      this.catalog?.requireUndeletedIdentity?.({ conversationId, sessionId });
+      session = {
+        conversationId, agent: saved.agent_type, cwd: saved.workspace_path,
+        transcriptPath: this.catalog?.getConversationTranscriptLocator?.(conversationId),
+      };
+    }
+    if (session.sessionKind === "collaboration" ||
+        this.catalog?.isCollaborationConversation?.(session.conversationId)) {
+      throw Object.assign(new Error("collaboration_session_only"), { code: "collaboration_session_only" });
+    }
+    if (scanTranscript) {
+      try { this.#readSessionTranscript(session, { limit: 1 }); }
+      catch { /* Staged attachments remain available if the native transcript cannot be reopened. */ }
+    }
+    return session.conversationId;
+  }
+
   history(sessionId, options) {
     const session = this.require(sessionId);
-    const reader = historyReaders.get(session.agent);
-    const history = reader
-      ? reader(session.transcriptPath, { ...options, stateDir: this.catalog?.stateDir })
-      : { messages: [], nextCursor: null, hasMore: false };
+    const history = this.#readSessionTranscript(session, options);
+    if (options?.historyVersion === 2 && options.body) {
+      if (!history.bodyChunk) throw new Error("History body unavailable");
+      return history;
+    }
     // An empty first page is two different facts the App must not confuse:
     // "the transcript exists and holds nothing" (a live session the user has
     // not spoken to yet) and "the transcript is not written yet" (a session

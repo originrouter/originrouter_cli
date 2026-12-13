@@ -897,3 +897,27 @@ test("presence forwarding preserves clean exitStatus on unregister, omits it on 
   assert.equal(sent.at(-1).payload.sessionId, "evicted-sess-1");
   assert.equal(sent.at(-1).payload.attached, false);
 });
+
+test("encrypted history body replies keep the request ID and requesting device session", async () => {
+  const registry = new ExternalAgentRegistry(), sent = [];
+  const router = new ExternalAgentRelayRouter({ registry,
+    relayClient: { send: async (type, payload, options) => sent.push({ type, payload, options }) } });
+  const { mkdtemp, writeFile, rm } = fs;
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(path.join(tmpdir(), "relay-history-"));
+  try {
+    const text = "汉".repeat(52000), transcriptPath = path.join(dir, "native.jsonl");
+    await writeFile(transcriptPath, JSON.stringify({ type: "assistant", uuid: "reply", message: { content: text } }));
+    registry.register({ sessionId: "owner", agent: "claude", transcriptPath });
+    registry.unregister("owner", { status: "stopped" });
+    const request = { type: "agent.history.request", historyVersion: 2, sessionId: "owner",
+      __originrouterSourceDeviceId: "phone", __originrouterE2eeSessionId: "pair" };
+    await router.handle({ ...request, requestId: "page" });
+    const bodyRef = sent[0].payload.messages[0].bodyRef;
+    await router.handle({ ...request, requestId: "part", body: { ...bodyRef, offset: 0 } });
+    assert.equal(sent[1].payload.bodyChunk.sha256, bodyRef.sha256);
+    assert.equal(sent[1].payload.requestId, "part");
+    assert.equal(sent[1].payload.targetDeviceId, "phone");
+    assert.equal(sent[1].options.replySessionId, "pair");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

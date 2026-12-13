@@ -1,3 +1,5 @@
+import { ATTACHMENT_CAPABILITIES, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
+import { stagedClientRefs } from "../attachments/attachmentDelivery.js";
 import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { createAgentPermissionStateTracker } from "../runtime/agentPermissionStateTracker.js";
@@ -151,13 +153,6 @@ export {
   normalizePtyInteraction,
 } from "./agentSessionPrimitives.js";
 
-// Fallback mode vocabularies for terminal adapters that do not expose their
-// own structured mode controller. Native Claude supplies a Hook-confirmed
-// controller through ClaudeAdapter; other terminal runtimes remain read-only.
-function writeLocal(data) {
-  process.stdout.write(data);
-}
-
 export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedRuntime = null } = {}) {
   const stateDir = ensureStateDir();
   const relayAccount = captureRelayAccountContext(stateDir);
@@ -223,6 +218,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // 8 + 32 = 40 characters stays well inside the server's 64-character limit.
   const sessionId = options.session || `${agent}-${randomUUID().replaceAll("-", "")}`;
   let conversationId = options.conversationId || sessionId;
+  const attachmentStore = new SessionAttachmentStore(relayAccount.stateDir);
+  const attachmentContext = () => ({ store: attachmentStore, conversationKey: conversationId, cwd });
   const sessionStartedAt = new Date().toISOString();
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
@@ -1186,15 +1183,22 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     structuredScanTail = pending.catch(() => {});
     return pending;
   };
+  let terminalDisconnected = false;
+  const writeLocal = (data) => {
+    if (!terminalDisconnected) process.stdout.write(data);
+  };
   const terminalOutputPump = createTerminalOutputPump({ write: writeLocal });
   let outerTtyRawOutput = false;
   const restoreOuterTtyOutput = () => {
     if (!outerTtyRawOutput) return;
     outerTtyRawOutput = false;
     process.off("exit", restoreOuterTtyOutput);
-    restoreOuterTtyOutputPostprocessing();
+    // The shell may already own this TTY. Running stty in the old process
+    // group can suspend it during shutdown or change the shell's settings.
+    if (!terminalDisconnected) restoreOuterTtyOutputPostprocessing();
   };
   const writeLocalErrorLine = (text) => {
+    if (terminalDisconnected) return;
     terminalOutputPump.flush();
     if (outerTtyRawOutput) {
       process.stderr.write(`${String(text).replace(/\r?\n/g, "\r\n")}\r\n`);
@@ -1222,7 +1226,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       adapter.cleanup();
     }
     terminalOutputPump.stop();
-    if (process.stdin.isTTY) {
+    if (!terminalDisconnected && process.stdin.isTTY) {
       process.stdin.setRawMode(false);
     }
     // Restore outer TTY OPOST after setRawMode(false): libuv restores the
@@ -1256,6 +1260,19 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       signalFallbackTimer = null;
     }
     const terminalStatus = (idleTimeoutStop || signal) ? "stopped" : code === 0 ? "completed" : "failed";
+    let exitedAt;
+    const recordSessionExit = () => {
+      if (exitedAt) return;
+      exitedAt = new Date().toISOString();
+      try {
+        patchSessionExit({ sessionId, status: "exited", code, signal, exitedAt });
+      } catch (error) {
+        writeLocalErrorLine(`[session-log] ${error.message}`);
+      }
+    };
+    // A terminal disconnect must be recorded even if the bridge or the
+    // runtime reporter outlives the wrapper's shutdown deadline.
+    if (terminalDisconnected) recordSessionExit();
     // Official agy already persisted its transcript. Detach its control
     // channel before cloud reporting can spend the process-exit budget;
     // otherwise the App can retain an attached row for a dead ACP process.
@@ -1343,13 +1360,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     });
     await localAgentBridge?.close(terminalStatus);
     localAgentBridge = null;
-    const exitedAt = new Date().toISOString();
-    try {
-      patchSessionExit({ sessionId, status: "exited", code, signal, exitedAt });
-    } catch (error) {
-      terminalOutputPump.flush();
-      console.error(`[session-log] ${error.message}`);
-    }
+    recordSessionExit();
     send("session.exited", { code, signal });
     await Promise.allSettled([catalogSyncPromise, reportExitPromise]);
     await telemetry.uploader?.flush().catch(() => {});
@@ -1394,7 +1405,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // The reader does not have to do anything: the terminal comes back with
   // the other conversation already open.
   const performHandover = async (switchInfo) => {
-    if (handoverStarted) return;
+    if (handoverStarted || terminalDisconnected) return;
     handoverStarted = true;
     const { fromNativeSessionId, toNativeSessionId } = switchInfo;
 
@@ -1437,6 +1448,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     // Close this run, so the App sees it end rather than keep a live dot on
     // a run whose process has gone.
     await finalizeSession({ code: 0, signal: "SIGTERM", handover: handoverInfo });
+    if (terminalDisconnected) return;
 
     const note = target.reason === "target-open"
       ? conversationSwitchBlockedMessage({ holder: target.holder, agent })
@@ -1505,7 +1517,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   }
   if (typeof adapter.beforeStart === "function") {
     try {
-      await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, relayClient: null, send,
+      await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, attachmentContext, relayClient: null, send,
         onEventsReady: () => {
           if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
         },
@@ -1669,15 +1681,36 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
 
   let startupComplete = false;
   let earlyExit = null;
-  const finishChildExit = ({ code, signal }) => {
-    if (handoverStarted) return;
-    terminalOutputPump.flush();
-    process.exitCode = code ?? (signal ? 1 : 0);
-    Promise.race([
+  let exitPending = false;
+  const finalizeAndExit = ({ code, signal }) => {
+    if (exitPending) return;
+    exitPending = true;
+    if (terminalDisconnected && !signal) signal = "SIGHUP";
+    process.exitCode = terminalDisconnected ? 1 : code ?? (signal ? 1 : 0);
+    void Promise.race([
       finalizeSession({ code, signal }),
       new Promise(resolve => setTimeout(resolve, agent === 'agy' ? 4500 : 1500)),
-    ]).finally(() => process.exit(process.exitCode || 0));
+    ]).catch(error => writeLocalErrorLine(error.message)).finally(() => process.exit(process.exitCode || 0));
   };
+  const finishChildExit = (result) => {
+    if (handoverStarted && !terminalDisconnected) return;
+    terminalOutputPump.flush();
+    finalizeAndExit(result);
+  };
+  const watchTerminal = runtime === "agy-pty" && process.stdin.isTTY;
+  const disconnectTerminal = () => {
+    if (terminalDisconnected) return;
+    terminalDisconnected = true;
+    process.stdin.pause();
+    if (startupComplete) requestSignalShutdown("SIGHUP");
+  };
+  if (watchTerminal) {
+    process.stdin.on("end", disconnectTerminal);
+    for (const stream of [process.stdin, process.stdout, process.stderr]) {
+      stream.on("error", disconnectTerminal);
+      stream.on("close", disconnectTerminal);
+    }
+  }
   const started = await executor.start({
     command: launch.command,
     args: launch.args,
@@ -1812,6 +1845,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           applySessionModel,
           applyEffort,
           sessionCommands,
+          attachmentContext: attachmentContext(),
         };
         const compactCommand = payload?.type === "agent.command" &&
           (agent === "claude" || (agent === "codex" && !adapter.nativeBridge))
@@ -1844,11 +1878,12 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       }
       if (payload?.type === "agent.message") {
         const message = String(payload.message || "").replace(/[\r\n]+$/g, "");
-        if (agent !== 'agy' && applied !== false && message) {
+        if (agent !== 'agy' && applied !== false && (message || agentCommandCtx?.stagedAttachments?.length)) {
           await sendTransientEvent({
             type: "user.text",
             provider: agent,
             text: message,
+            ...stagedClientRefs(agentCommandCtx?.stagedAttachments || []),
             ...(payload.origin === "supervisor" ? { origin: "supervisor" } : {}),
             eventId:
               payload.messageId || payload.commandId
@@ -1983,18 +2018,16 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     if (finalizing || shutdownRequested) return;
     shutdownRequested = true;
     process.exitCode = 1;
-    signalFallbackTimer = setTimeout(() => {
-      void finalizeSession({ code: null, signal }).finally(() =>
-        process.exit(1),
-      );
-    }, 1000);
+    const finish = () => {
+      if (watchTerminal) finalizeAndExit({ code: null, signal });
+      else void finalizeSession({ code: null, signal }).finally(() => process.exit(1));
+    };
+    signalFallbackTimer = setTimeout(finish, 1000);
     try {
       if (signal === "SIGINT") executor.interrupt();
       else executor.stop();
     } catch {
-      void finalizeSession({ code: null, signal }).finally(() =>
-        process.exit(1),
-      );
+      finish();
     }
   };
   for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
@@ -2014,6 +2047,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   void localAgentBridge?.sendEvent(initialModeStatus);
   void sendTransientEvent(autonomyStatus());
   void sendTransientEvent(detailStatus());
+  if (agent !== "agy") void sendTransientEvent({ type: "agent.capabilities", provider: agent, promptCapabilities: ATTACHMENT_CAPABILITIES });
   // The session states its model as soon as it starts. A session nobody has
   // touched yet still answers on the device route, and the App needs to hear
   // that — including whether this transport can change it — before it can
@@ -2055,6 +2089,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     finishChildExit(earlyExit);
     return;
   }
+  if (terminalDisconnected) {
+    requestSignalShutdown("SIGHUP");
+    return;
+  }
   if (typeof adapter.scanStructuredEvents === "function") {
     void drainStructuredEvents().catch(() => {});
     scanTimer = setInterval(() => {
@@ -2069,7 +2107,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   }, 1000);
 
   if (process.stdin.isTTY) {
-    process.stdin.setRawMode(true);
+    try {
+      process.stdin.setRawMode(true);
+    } catch (error) {
+      if (!watchTerminal) throw error;
+      disconnectTerminal();
+      return;
+    }
   }
   process.stdin.resume();
   process.stdin.on("data", (data) => {
@@ -2079,6 +2123,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   });
 
   process.stdout.on("resize", () => {
+    if (terminalDisconnected) return;
     executor.resize(process.stdout.columns || 100, process.stdout.rows || 30);
     if (agent === "claude") adapter.resizeScreen?.(process.stdout.columns || 100, process.stdout.rows || 30);
     send("terminal.resize.local", {

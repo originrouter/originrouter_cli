@@ -1,3 +1,6 @@
+import { versionedHistory } from "../../agent/historyBody.js";
+import { plannerOmission, plannerTextReader } from './plannerText.js';
+import { agyNativeAttachmentPaths, collectTranscriptAttachments, transcriptAttachmentCacheKey } from "../../attachments/transcriptAttachments.js";
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -82,7 +85,8 @@ export function agyTranscriptRows(text) {
   return rows;
 }
 
-export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '' } = {}) {
+export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '', attachmentContext, transcriptPath, localAttachments } = {}) {
+  const nativeDir = transcriptPath ? join(dirname(dirname(dirname(transcriptPath))), '.user_uploaded') : null;
   const rows = agyTranscriptRows(text);
   const sortedRows = [...rows.values()].sort((a, b) => a.step_index - b.step_index);
   // Pair each PLANNER_RESPONSE's tool calls locally against its own trailing
@@ -162,7 +166,11 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
           commandName: 'compact', operationId: compactOperationId(nativeSessionId, compactStep),
         }));
       } else {
-        items.push({ ...base, role: 'user', text: input });
+        const attachments = collectTranscriptAttachments({
+          context: attachmentContext, text: input, messageId: `${nativeSessionId}:${base.id}`, local: localAttachments,
+          nativeDir, nativeFiles: attachmentContext ? agyNativeAttachmentPaths(nativeDir, content, row.created_at) : [],
+        });
+        items.push({ ...base, role: 'user', text: input, ...(attachments.length ? { attachments } : {}) });
       }
     } else if (row.type === 'CHECKPOINT' && row.status === 'DONE' && row.source === 'SYSTEM'
         && String(row.content || '').startsWith('# Resuming from a compaction')) {
@@ -178,7 +186,11 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
     } else if (row.type === 'PLANNER_RESPONSE') {
       compactStep = null;
       if (typeof row.thinking === 'string' && row.thinking) eventItem(':thinking', { type: 'agent.thinking', provider: 'agy', text: row.thinking.slice(0, 64000) });
-      if (row.content) items.push({ ...base, role: 'assistant', text: String(row.content), model: row.model });
+      if (row.content) {
+        const omission = plannerOmission(row);
+        items.push({ ...base, role: 'assistant', text: String(row.content), model: row.model,
+          ...(omission ? { omission } : {}) });
+      }
       for (const [index, tool] of (Array.isArray(row.tool_calls) ? row.tool_calls : []).entries()) {
         const callId = (includeToolStarts && pairedStartCallIds.get(`${row.step_index}:${index}`))
           || tool.id || `${base.id}:tool-${index}`;
@@ -235,7 +247,7 @@ function sliceWellFormed(value, maxChars) {
   return text.slice(0, end);
 }
 
-function compactAgyHistoryItem(item) {
+function compactAgyHistoryItem(item, legacyText = false) {
   if (item.event) {
     if (item.event.type === 'agent.tool_call.end') {
       const content = typeof item.event.content === 'string'
@@ -262,7 +274,7 @@ function compactAgyHistoryItem(item) {
     }
     return item;
   }
-  if (typeof item.text === 'string') {
+  if (legacyText && typeof item.text === 'string') {
     const text = sliceWellFormed(item.text, MAX_HISTORY_TEXT_CHARS);
     return text === item.text ? item : { ...item, text };
   }
@@ -274,31 +286,33 @@ function compactAgyHistoryItem(item) {
 // file's (path, size, mtimeMs) — the same contract as Claude history.
 let cachedAgyTranscript = null;
 
-function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs) {
+function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs, attachmentContext, localAttachments) {
+  const cacheKey = transcriptAttachmentCacheKey(attachmentContext, localAttachments);
   if (cachedAgyTranscript
       && cachedAgyTranscript.transcriptPath === transcriptPath
+      && cachedAgyTranscript.cacheKey === cacheKey
       && cachedAgyTranscript.size === size
       && cachedAgyTranscript.mtimeMs === mtimeMs) {
     return cachedAgyTranscript.items;
   }
   const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
-  const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8'), { nativeSessionId: nativeId }).map((item, sequence) =>
-    compactAgyHistoryItem({
-      ...item,
-      sequence,
-      messageId: `${nativeId}:${item.id}`,
-      ...(item.event ? { event: { ...item.event, eventId: `${nativeId}:${item.id}` } } : {}),
-    }),
-  );
-  cachedAgyTranscript = { transcriptPath, size, mtimeMs, items };
+  const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8'), {
+    nativeSessionId: nativeId, transcriptPath, attachmentContext, localAttachments,
+  }).map((item, sequence) => compactAgyHistoryItem({
+    ...item,
+    sequence,
+    messageId: `${nativeId}:${item.id}`,
+    ...(item.event ? { event: { ...item.event, eventId: `${nativeId}:${item.id}` } } : {}),
+  }));
+  cachedAgyTranscript = { transcriptPath, size, mtimeMs, items, cacheKey };
   return items;
 }
 
-export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50, stateDir } = {}) {
+export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50, historyVersion, body, historyBudget, stateDir, attachmentContext, localAttachments } = {}) {
   if (!transcriptPath || !existsSync(transcriptPath)) return { messages: [], nextCursor: null, hasMore: false };
   const stat = statSync(transcriptPath);
   if (stat.size > 32 * 1024 * 1024) throw new Error('Antigravity transcript exceeds the local history size limit');
-  const all = parsedAgyHistoryItemsFor(transcriptPath, stat.size, stat.mtimeMs);
+  const all = parsedAgyHistoryItemsFor(transcriptPath, stat.size, stat.mtimeMs, attachmentContext, localAttachments);
   const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
   const outcomes = stateDir ? readCompactionOutcomes(compactionStatePath(stateDir, nativeId)) : {};
   const resolved = Object.keys(outcomes).length
@@ -307,20 +321,32 @@ export function readAgyConversationHistory(transcriptPath, { beforeCursor = null
   const end = beforeCursor != null && beforeCursor !== '' && Number.isFinite(Number(beforeCursor))
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
-  const minimum = Math.max(0, end - Math.min(100, Math.max(1, Number(limit) || 50)));
-  const messages = [];
-  let bytes = 0, start = end;
-  for (let i = end - 1; i >= minimum; i--) {
-    let item = all[i];
+  const reader = plannerTextReader(transcriptPath, nativeId);
+  function resolve(item) {
+    if (item.omission) {
+      const { omission, ...visible } = item;
+      const text = reader.read(item.nativeStep, omission);
+      return text === null ? { ...visible, sourceIncomplete: true } : { ...visible, text };
+    }
     const phase = outcomes[item.nativeStep];
     if (item.event?.phase === 'submitted' &&
         ['failed', 'aborted'].includes(phase) && !resolved?.has(item.event.operationId)) {
       const event = agyCompactionOutcome(nativeId, item.nativeStep, phase);
       item = { ...item, messageId: event.eventId, event };
     }
-    const size = Buffer.byteLength(JSON.stringify(item));
-    if (messages.length && bytes + size > MAX_HISTORY_PAGE_BYTES) break;
-    messages.unshift(item); bytes += size; start = i;
+    return item;
   }
-  return { messages, nextCursor: start ? String(start) : null, hasMore: start > 0 };
+  try {
+    if (historyVersion === 2) return versionedHistory(all, end, Math.min(100, Math.max(1, Number(limit) || 50)), body, resolve, historyBudget);
+    const minimum = Math.max(0, end - Math.min(100, Math.max(1, Number(limit) || 50)));
+    const messages = [];
+    let bytes = 0, start = end;
+    for (let i = end - 1; i >= minimum; i--) {
+      const item = compactAgyHistoryItem(resolve(all[i]), true);
+      const size = Buffer.byteLength(JSON.stringify(item));
+      if (messages.length && bytes + size > MAX_HISTORY_PAGE_BYTES) break;
+      messages.unshift(item); bytes += size; start = i;
+    }
+    return { messages, nextCursor: start ? String(start) : null, hasMore: start > 0 };
+  } finally { reader.close(); }
 }

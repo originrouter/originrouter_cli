@@ -1,3 +1,6 @@
+import { agyPromptContent } from "../adapters/agy/acpContent.js";
+import { attachmentRefForClient } from "../attachments/sessionAttachmentStore.js";
+import { materializeIncomingAttachments } from "../attachments/ossAttachmentTransfer.js";
 import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 /** The code the App recognises for "this device does not have the session yet". */
 export const SESSION_NOT_REGISTERED = "session_not_registered";
@@ -42,11 +45,12 @@ function withoutUndefined(value) {
 }
 
 export class ExternalAgentRelayRouter {
-  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null }) {
+  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null }) {
     this.registry = registry;
     this.relayClient = relayClient;
     this.targetDeviceForSession = targetDeviceForSession;
     this.isCollaborationSession = isCollaborationSession;
+    this.attachmentTransfers = attachmentTransfers;
   }
 
   async handle(payload) {
@@ -122,6 +126,24 @@ export class ExternalAgentRelayRouter {
     }
 
     const sessionId = String(payload.sessionId || "").slice(0, 64);
+    if (payload.type === "agent.attachments.list" || payload.type === "agent.attachment.fetch") {
+      const { requestId, attachmentId, __originrouterE2eeSessionId, __originrouterSourceDeviceId } = payload;
+      if (!__originrouterE2eeSessionId || !__originrouterSourceDeviceId || typeof requestId !== "string" || !sessionId) return true;
+      const list = payload.type === "agent.attachments.list";
+      const base = { sessionId, requestId, ...(list ? {} : { attachmentId: String(attachmentId || "").slice(0, 96) }) };
+      let result;
+      try {
+        if (!this.attachmentTransfers || this.isCollaborationSession?.(sessionId)) throw new Error("attachment_not_found");
+        const conversationId = this.registry.attachmentConversation(sessionId, { scanTranscript: list });
+        result = list ? { attachments: this.attachmentTransfers.list(conversationId) }
+          : { attachment: await this.attachmentTransfers.fetch(conversationId, attachmentId, sessionId) };
+        result = { ...base, ...result, ok: true };
+      } catch (error) {
+        result = { ...base, ok: false, error: error.code === "SESSION_NOT_FOUND" ? SESSION_NOT_REGISTERED : "attachment_unavailable" };
+      }
+      await reply(`${payload.type}.result`, result);
+      return true;
+    }
     const replyControlDelivery = (result) => {
       const refusal = { sessionId, accepted: false, ...result };
       if (payload.type === "agent.message" && payload.messageId) {
@@ -182,6 +204,7 @@ export class ExternalAgentRelayRouter {
         history = this.registry.history(sessionId, {
           beforeCursor: payload.beforeCursor,
           limit: payload.limit,
+          historyVersion: payload.historyVersion, body: payload.body,
         });
       } catch (error) {
         await reply("agent.history.delivery", {
@@ -239,19 +262,27 @@ export class ExternalAgentRelayRouter {
       });
       return true;
     }
-    if (
-      payload.type === "agent.message"
-      && Array.isArray(payload.content)
-      && payload.content.length > 0
-      && facts?.runtime
-      && !["agy-acp", "agy-pty"].includes(facts.runtime)
-    ) {
-      await replyControlDelivery({
-        retryable: false,
-        code: "attachments_unsupported",
-        reason: "Attachments are not supported for this Agent runtime yet.",
-      });
+    if (payload.type === "agent.message" && payload.content?.length
+        && !agyPromptContent(payload.message, payload.content, { image: true, embeddedContext: true })) {
+      await replyControlDelivery({ retryable: false, code: "invalid_attachments" });
       return true;
+    }
+    if (payload.type === "agent.message" && payload.attachments != null) {
+      try {
+        if (!payload.__originrouterE2eeSessionId || !this.attachmentTransfers) throw new Error("encrypted_attachment_route_required");
+        const { conversationId } = this.registry.require(sessionId);
+        const staged = await materializeIncomingAttachments({
+          conversationKey: conversationId,
+          attachments: payload.attachments,
+          store: this.attachmentTransfers.store,
+          serverClient: this.attachmentTransfers.serverClient,
+          messageId: payload.messageId,
+        });
+        payload = { ...payload, attachments: staged.map(item => attachmentRefForClient(item, { local: true })) };
+      } catch {
+        await replyControlDelivery({ retryable: true, code: "attachment_unavailable" });
+        return true;
+      }
     }
     try {
       this.registry.enqueueCommand(sessionId, payload);

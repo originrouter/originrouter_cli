@@ -270,7 +270,7 @@ test("Windows npm .cmd shim resolves directly to node + JS script bypassing cmd.
   assert.equal(resolveNpmNodeShim(pnpmShim, { Path: dir, PATHEXT: ".EXE;.CMD" })?.scriptPath, script);
 });
 
-test("Cross-agent lifecycle fixes: sweeper sessionId, agyManagedCommand, registry pid/transcript/title, relay attachment refusal, codex resume argv", async (t) => {
+test("Cross-agent lifecycle fixes: sweeper sessionId, agyManagedCommand, registry pid/transcript/title, relay legacy content validation, codex resume argv", async (t) => {
   // 1. SessionLifecycleSweeper passes sessionId on session.stop
   const enqueued = [];
   const sweeper = new SessionLifecycleSweeper({
@@ -361,7 +361,7 @@ test("Cross-agent lifecycle fixes: sweeper sessionId, agyManagedCommand, registr
   registry.update("run-2", { pid: 2222 });
   assert.equal(registry.sessions.get("run-2").pid, 2222);
 
-  // 4. ExternalAgentRelayRouter explicitly rejects unsupported attachments for Codex/Claude
+  // 4. ExternalAgentRelayRouter rejects invalid legacy content, including client-owned paths
   const replies = [];
   const router = new ExternalAgentRelayRouter({
     registry,
@@ -375,7 +375,7 @@ test("Cross-agent lifecycle fixes: sweeper sessionId, agyManagedCommand, registr
     content: [{ type: "image", uri: "file:///tmp/a.png" }],
   });
   assert.equal(replies.at(-1)?.type, "agent.message.result");
-  assert.equal(replies.at(-1)?.payload.code, "attachments_unsupported");
+  assert.equal(replies.at(-1)?.payload.code, "invalid_attachments");
 
   // 5. parseResumeArgv handles `codex resume <id>`
   assert.equal(parseResumeArgv(["-m", "gpt-5.4", "resume", "thread-99"], { agent: "codex" }), "thread-99");

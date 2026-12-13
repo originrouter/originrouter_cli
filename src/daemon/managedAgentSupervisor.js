@@ -1,3 +1,7 @@
+import { readFileSync as readAttachmentFile } from "node:fs";
+import { attachmentRefForClient } from "../attachments/sessionAttachmentStore.js";
+import { materializeIncomingAttachments, validateIncomingAttachmentRefs } from "../attachments/ossAttachmentTransfer.js";
+import { initialAttachmentDraftKey } from "../local/localAttachmentRoutes.js";
 import { permissionStateForResume, resolvePersistedPermissionConfiguration } from "../runtime/agentAutonomyConfiguration.js";
 import { agentDefaultsFromConfig } from "../runtime/agentDefaults.js";
 import { spawn } from "node:child_process";
@@ -57,6 +61,7 @@ export class ManagedAgentSupervisor {
     deviceName = "",
     relayUrl,
     registry = null,
+    attachmentTransfers = null,
     reportLaunchingFn = null,
     agentBudgetStore = null,
     spawnFn = spawn,
@@ -69,6 +74,7 @@ export class ManagedAgentSupervisor {
     this.deviceName = deviceName;
     this.relayUrl = relayUrl;
     this.registry = registry;
+    this.attachmentTransfers = attachmentTransfers;
     this.reportLaunchingFn = reportLaunchingFn;
     this.agentBudgetStore = agentBudgetStore;
     this.spawnFn = spawnFn;
@@ -502,7 +508,27 @@ export class ManagedAgentSupervisor {
     if (effort && !nativeConfig && command !== 'agy') {
       args.push("--effort", effort);
     }
-    if (initialMessage) args.push(command === 'agy' ? '--prompt-interactive' : '--prompt', initialMessage);
+    const initialRefs = validateIncomingAttachmentRefs(payload.initialAttachments, {
+      allowOss: Boolean(payload.__originrouterE2eeSessionId),
+    });
+    const launchMessageId = `launch:${sessionId}`;
+    let initialAttachments = [];
+    if (initialRefs.length) {
+      const { store, serverClient } = this.attachmentTransfers || {};
+      if (!store || !this.registry || collaborationWorker) throw new Error("attachment_launch_unavailable");
+      for (const ref of initialRefs.filter(ref => ref.transport === "local")) {
+        if (store.getAttachment(conversationId, ref.attachmentId)) continue;
+        const draft = store.getAttachment(initialAttachmentDraftKey(sessionId), ref.attachmentId);
+        if (!draft || draft.ref.sha256 !== ref.sha256 || draft.ref.size !== ref.size) {
+          throw new Error("attachment_draft_unavailable");
+        }
+        store.stageBuffer({ ...draft.ref, conversationKey: conversationId, buffer: readAttachmentFile(draft.localPath), messageId: launchMessageId });
+      }
+      const staged = await materializeIncomingAttachments({
+        conversationKey: conversationId, attachments: initialRefs, store, serverClient, messageId: launchMessageId,
+      });
+      initialAttachments = staged.map(item => attachmentRefForClient(item, { local: true }));
+    } else if (initialMessage) args.push(command === 'agy' ? '--prompt-interactive' : '--prompt', initialMessage);
     const title = safeText(payload.title, 256) || resumeConversation?.title || `${agent} session`;
     if (title) args.push("--originrouter-title", title);
     if (nativeSessionId) args.push("--resume", nativeSessionId);
@@ -562,7 +588,6 @@ export class ManagedAgentSupervisor {
       launchStage: "process_started",
       duplicate: false,
     };
-    this.launches.set(launchId, result);
     this.catalog?.upsertSession({
       sessionId,
       sessionKind: collaborationWorker ? "collaboration" : "interactive",
@@ -584,7 +609,6 @@ export class ManagedAgentSupervisor {
       startedBy,
       status: "starting",
     });
-    this.catalog?.recordLaunchReceipt?.(result);
     try {
       this.registry?.registerLaunching?.({
         sessionId,
@@ -601,10 +625,26 @@ export class ManagedAgentSupervisor {
         nativeSessionId,
         nativeConfig,
         permissionProfile,
-        initialMessage,
+        initialMessage: initialAttachments.length ? "" : initialMessage,
         isResume: Boolean(resumeConversationId),
       });
-    } catch {}
+      if (initialAttachments.length) {
+        this.registry.enqueueCommand(sessionId, {
+          type: "agent.message", sessionId, message: initialMessage, messageId: launchMessageId, attachments: initialAttachments,
+        });
+        if (initialRefs.some(ref => ref.transport === "local")) {
+          try { this.attachmentTransfers.store.deleteConversationAttachments(initialAttachmentDraftKey(sessionId)); }
+          catch { /* The normal attachment cache policy removes an orphaned draft. */ }
+        }
+      }
+    } catch (error) {
+      if (initialAttachments.length) {
+        child.kill?.();
+        throw error;
+      }
+    }
+    this.catalog?.recordLaunchReceipt?.(result);
+    this.launches.set(launchId, result);
     if (!collaborationWorker && typeof this.reportLaunchingFn === "function") {
       try {
         void Promise.resolve(this.reportLaunchingFn({

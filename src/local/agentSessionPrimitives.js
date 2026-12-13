@@ -1,3 +1,4 @@
+import { stageMessageAttachments } from "../attachments/attachmentDelivery.js";
 import {
   displaySafeToolInput,
   toolInputContainsSecret,
@@ -54,14 +55,23 @@ export function handleRemoteEvent(payload, ctx) {
   if (payload.type === "agent.message") {
     if (ctx.adapter?.hasBlockingInput?.()) return false;
     const message = String(payload.message || "").replace(/\r\n/g, '\n').replace(/[\r\n]+$/g, "");
-    if (!message && !payload.content?.length) return false;
+    if (!message && !payload.content?.length && !payload.attachments?.length) return false;
     // Chat text is not a terminal-control channel. Structured ACP accepts
     // literal text; raw terminal input continues through its explicit path.
     if (ctx.adapter?.supportsRawTerminal !== false && /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(message)) return false;
-    if (payload.content != null && !['agy-acp', 'agy-pty'].includes(ctx.adapter?.describe?.().runtime)) return false;
-    if (typeof ctx.adapter?.submitRemoteMessage === 'function') return ctx.adapter.submitRemoteMessage(ctx.executor, message,
-      { ...payload, messageId: payload.messageId || payload.commandId,
-        isCommand: false, onRefusal: reason => { ctx.messageRefusal = reason; } });
+    if (typeof ctx.adapter?.submitRemoteMessage === 'function') {
+      const options = { ...payload, messageId: payload.messageId || payload.commandId,
+        isCommand: false, onRefusal: reason => { ctx.messageRefusal = reason; } };
+      if (!payload.attachments?.length && !payload.content?.length) return ctx.adapter.submitRemoteMessage(ctx.executor, message, options);
+      if (!ctx.attachmentContext) return false;
+      return stageMessageAttachments(message, options, ctx.attachmentContext).then(staged => {
+        ctx.stagedAttachments = staged;
+        return ctx.adapter.submitRemoteMessage(ctx.executor, message, { ...options, stagedAttachments: staged });
+      }, () => {
+        ctx.messageRefusal = "attachment_unavailable";
+        return false;
+      });
+    }
     return submitRemoteMessage(ctx.executor, message);
   }
   if (payload.type === AGENT_COMMAND_TYPE) {

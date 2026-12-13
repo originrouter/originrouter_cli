@@ -136,6 +136,7 @@ export function generateClaudeHookSettings({
   // same file because `--settings` is Claude Code's flagSettings layer, which
   // outranks every filesystem settings layer. Omitted under --native-config.
   settingsOverride = null,
+  attachmentDir = null,
   // How long the hook server may hold a permission open, in ms — the same
   // value the adapter hands startClaudeHookServer. Only used to size Claude
   // Code's own hook deadline above it. `0` (no deadline) falls back to
@@ -206,6 +207,15 @@ export function generateClaudeHookSettings({
   // user/project/local files, so this is the one place a session-wide pin
   // actually holds.)
   const payload = withClaudePermissionSafety({ ...(settingsOverride || {}), hooks });
+  if (attachmentDir) {
+    const normalized = platform() === "win32" ? attachmentDir.replaceAll("\\", "/") : attachmentDir;
+    const rule = `Read(//${normalized.replace(/^\/+/, "")}/**)`;
+    const allow = Array.isArray(payload.permissions.allow) ? payload.permissions.allow : [];
+    payload.permissions.allow = [...new Set([...allow, rule])];
+    const deny = Array.isArray(payload.permissions.deny) ? payload.permissions.deny : [];
+    const root = normalized.replace(/^\/+/, "");
+    payload.permissions.deny = [...new Set([...deny, `Read(//${root}/manifest.json)`, `Read(//${root}/.**)`])];
+  }
 
   // The file now carries ANTHROPIC_AUTH_TOKEN, so it is written 0600 like
   // every other credential-bearing file here. fs mode bits are close to a

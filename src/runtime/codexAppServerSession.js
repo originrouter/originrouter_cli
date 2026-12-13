@@ -1,3 +1,5 @@
+import { ATTACHMENT_CAPABILITIES, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
+import { buildCodexAppServerInputs, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
 import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
 import { NativeModelControl } from './nativeModelControl.js';
 import { CodexTurnState, CodexAuthoritativeThreadTracker } from '../adapters/codex/turnState.js';
@@ -170,6 +172,7 @@ export async function runCodexAppServerSession(rawArgs) {
   assertNoCodexBypassFlag(rawArgs);
   const stateDir = ensureStateDir();
   const relayAccount = captureRelayAccountContext(stateDir);
+  const attachmentStore = new SessionAttachmentStore(relayAccount.stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOptions(rawArgs);
   checkNativeAgentResume(relayAccount.stateDir, "codex", options.resume);
@@ -1607,9 +1610,19 @@ export async function runCodexAppServerSession(rawArgs) {
     }
   };
 
-  const sendMessage = async (message, messageId = null, origin = null, command = null) => {
+  const sendMessage = async (message, messageId = null, origin = null, command = null, payload = {}) => {
     const text = String(message || "").trim();
-    if (!text || !threadId) return false;
+    if (!threadId) return false;
+    let staged = [];
+    if (payload.attachments?.length || payload.content?.length) {
+      try {
+        staged = await stageMessageAttachments(text, payload, {
+          store: attachmentStore, conversationKey: localAgentBridge?.resolvedConversationId || options.conversationId || sessionId,
+        });
+      } catch { return false; }
+    }
+    if (!text && !staged.length) return false;
+    const input = staged.length ? buildCodexAppServerInputs(text, staged) : textInput(text);
     if (!currentTurnId) {
       await sendAgentEvent({
         type: "agent.task.started",
@@ -1621,6 +1634,7 @@ export async function runCodexAppServerSession(rawArgs) {
       type: "user.text",
       provider: "codex",
       text,
+      ...stagedClientRefs(staged),
       ...(origin === "supervisor" ? { origin: "supervisor" } : {}),
       ...(command ? {
         commandName: command.name,
@@ -1634,7 +1648,7 @@ export async function runCodexAppServerSession(rawArgs) {
         await client.request("turn/steer", {
           threadId,
           expectedTurnId: currentTurnId,
-          input: textInput(text),
+          input,
         });
         return true;
       } catch (error) {
@@ -1656,7 +1670,7 @@ export async function runCodexAppServerSession(rawArgs) {
     // pointed at the App for the whole session, not just its first request.
     const result = await client.startTurn(withCodexTurnPermission({
       threadId,
-      input: textInput(text),
+      input,
       // The level the reader chose rides inside the collaboration mode, which
       // is the only place the app-server reads it from when a mode is set.
       // A turn that starts right after a change must be on the new level
@@ -1807,7 +1821,7 @@ export async function runCodexAppServerSession(rawArgs) {
       return sendMessage(
         payload.message || payload.data,
         payload.messageId || payload.commandId || null,
-        payload.origin,
+        payload.origin, null, payload,
       );
     }
     if (payload.type === "agent.interaction.resolve") {
@@ -2206,6 +2220,7 @@ export async function runCodexAppServerSession(rawArgs) {
       pendingEffortPayload = null;
       await applyEffort(payload);
     }
+    await sendAgentEvent({ type: "agent.capabilities", provider: "codex", promptCapabilities: ATTACHMENT_CAPABILITIES });
     await sendAgentEvent({ type: "agent.ready", provider: "codex" });
     if (initialThreadStatus.state !== "idle") {
       await sendAgentEvent({

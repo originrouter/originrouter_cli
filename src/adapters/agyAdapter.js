@@ -1,4 +1,7 @@
-import { readFileSync, existsSync, realpathSync, statSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { projectHistoryItem } from '../agent/historyBody.js';
+import { plannerTextReader } from './agy/plannerText.js';
+import { collectTranscriptAttachments } from '../attachments/transcriptAttachments.js';
+import { readFileSync, existsSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { TerminalAdapter } from './terminalAdapter.js';
@@ -18,7 +21,9 @@ import { AgyConversationLog, agyConversationRoot, newAgyLogPath, readAgyConversa
 import { agyOption, agySessionArguments, replaceAgyFlags } from './agy/nativeLaunch.js';
 import { loadAgyCatalog, agyLaunchSelection, agyEffortVariants, agyFooterConfiguration, agyNativeMenusSupported } from './agy/nativeCatalog.js';
 import { agyQuestions, questionPanel, questionSelection } from './agy/nativeQuestions.js';
-import { prepareAgyAttachments, restoreAgyQueuedAttachment, AGY_NATIVE_PROMPT_CAPABILITIES } from './agy/nativeAttachments.js';
+import { buildPtyPromptText, stageMessageAttachments } from '../attachments/attachmentDelivery.js';
+import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath, SessionAttachmentStore } from '../attachments/sessionAttachmentStore.js';
+import { migrateAgyQueuedAttachment } from './agy/nativeAttachments.js';
 import { configureAgyDeviceMcp } from './agy/mcpSettings.js';
 import { fileURLToPath } from 'node:url';
 import { AgyNativeQueueStore, validAgyQueuedMessage } from './agy/nativeQueue.js';
@@ -304,7 +309,7 @@ export class AgyAdapter extends TerminalAdapter {
     this.publishAuthoritativeTurnState('idle', 'agy_db_reconcile');
   }
 
-  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, env, resolveInteraction, writeLocal, localTerminalAttached, onEventsReady }) {
+  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, attachmentContext, env, resolveInteraction, writeLocal, localTerminalAttached, onEventsReady }) {
     this.sessionId = sessionId; this.stateDir = stateDir; this.resolveInteraction = resolveInteraction;
     this.historyStateDir = historyStateDir ?? stateDir;
     this.catalogEnv = env;
@@ -315,9 +320,9 @@ export class AgyAdapter extends TerminalAdapter {
       && realpathSync(env.ORIGINROUTER_AGY_TRUSTED_CWD) === realpathSync(this.cwd); } catch {}
     this.refreshCatalog();
     this.timeoutMs = Math.min(285000, agentInteractionTimeoutMsFromConfig(readConfig()) || 285000);
-    if (stateDir) {
-      const parent = join(stateDir, 'agy-attachments'); mkdirSync(parent, { recursive: true, mode: 0o700 });
-      this.attachmentDirectory = mkdtempSync(join(parent, 'session-'));
+    if (this.historyStateDir) {
+      const store = new SessionAttachmentStore(this.historyStateDir);
+      this.attachmentContext = attachmentContext || (() => ({ store, conversationKey: this.queueOwner || conversationId || sessionId }));
     }
     await this.openBroker();
     try { await configureAgyHooks(); } catch (error) { this.hookServer.close(); throw error; }
@@ -328,7 +333,6 @@ export class AgyAdapter extends TerminalAdapter {
     if (stateDir && !this.bindQueueOwner(conversationId || sessionId)) {
       this.hookServer.close();
       this.screen.dispose();
-      rmSync(this.attachmentDirectory, { recursive: true, force: true });
       throw new Error('Native message queue is unavailable');
     }
     if (this.initialMessage && !validAgyQueuedMessage({ text: this.initialMessage })) throw new Error('native_message_too_large');
@@ -345,7 +349,6 @@ export class AgyAdapter extends TerminalAdapter {
     if (!this.stateDir || !conversationId || this.queueOwner === conversationId) return true;
     const store = new AgyNativeQueueStore(this.stateDir, conversationId);
     const previous = this.queueStore;
-    const restored = new Map();
     try {
       const saved = store.read();
       const confirmed = new Set([...(this.confirmedIds || []), ...saved.confirmed]);
@@ -357,9 +360,8 @@ export class AgyAdapter extends TerminalAdapter {
         if (entry.id && seen.has(entry.id)) continue;
         if (entry.attachmentRoot) {
           try {
-            const source = entry.attachmentRoot;
-            entry = restoreAgyQueuedAttachment(entry, this.attachmentDirectory);
-            if (entry.attachmentRoot !== source) restored.set(entry.attachmentRoot, source);
+            const store = this.attachmentContext?.().store || new SessionAttachmentStore(this.historyStateDir || this.stateDir);
+            entry = migrateAgyQueuedAttachment(entry, { store, conversationKey: conversationId, stateDir: this.stateDir });
           } catch (error) {
             if (error.code !== 'ENOENT' && !error.message.startsWith('invalid_attachment_')) throw error;
             this.pendingEvents.push({ type: 'agent.message.result', accepted: false, messageId: entry.id,
@@ -378,16 +380,12 @@ export class AgyAdapter extends TerminalAdapter {
       this.messageIds = new Set([...(this.messageIds || []), ...seen]);
       if (saved.inFlight) this.pendingEvents.push({ type: 'agent.message.result', provider: 'agy',
         messageId: saved.inFlight.id, accepted: false, reason: 'previous_delivery_unconfirmed', rejectedMessage: saved.inFlight.text });
-      // The canonical queue is durable before any old attachment or provisional file is retired.
-      for (const source of restored.values()) (this.retiredAttachmentRoots ||= new Set()).add(source);
-      restored.clear();
       if (previous && this.queueOwner === this.sessionId) {
         try { rmSync(previous.file, { force: true }); } catch { /* The durable owner already holds the intents. */ }
       }
       this.queueOwner = conversationId;
       return true;
     } catch (error) {
-      for (const staged of restored.keys()) rmSync(staged, { recursive: true, force: true });
       this.queueUnavailable = true;
       this.pendingEvents.push({ type: 'agent.adapter.status', provider: 'agy', state: 'queue_unavailable', reason: error.message });
       return false;
@@ -414,6 +412,12 @@ export class AgyAdapter extends TerminalAdapter {
         return epoch === this.epoch && !this.disposed && this.onHook(payload);
       },
       delegateTool: payload => payload.toolCall?.name === 'ask_question',
+      autoApproveTool: payload => {
+        if (payload.toolCall?.name !== 'read_file' || payload.conversationId !== this.nativeSessionId) return false;
+        const context = this.attachmentContext?.();
+        const path = payload.toolCall.args?.Path ?? payload.toolCall.args?.path;
+        return context && resolveControlledWorkspacePath(path, { sessionDir: context.store.sessionDir(context.conversationKey) });
+      },
       onPermission: (payload, id) => {
         if (epoch !== this.epoch) return;
         const tool = payload.toolCall || {};
@@ -438,7 +442,6 @@ export class AgyAdapter extends TerminalAdapter {
   }
   buildLaunch() {
     const args = [...this.args];
-    if (this.attachmentDirectory) args.push('--add-dir', this.attachmentDirectory);
     if (this.sessionId && !agyOption(args, '--log-file')) args.push('--log-file', newAgyLogPath(this.home));
     return { command: 'agy', args,
       env: { ...this.hookServer?.env, ...(this.supportsDeviceTools ? {
@@ -599,7 +602,7 @@ export class AgyAdapter extends TerminalAdapter {
   }
   promptCapabilitiesEvent() {
     return { type: 'agent.capabilities', provider: 'agy',
-      promptCapabilities: this.nativeMenus && this.attachmentDirectory ? AGY_NATIVE_PROMPT_CAPABILITIES : {} };
+      promptCapabilities: this.attachmentContext ? ATTACHMENT_CAPABILITIES : {} };
   }
   observeNativeVersion(version) {
     if (version === this.nativeVersion) return;
@@ -725,20 +728,17 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.hookServer?.pending.size) return refuse('native_waiting_permission');
     if (this.messages.length >= 16) return refuse('native_queue_full');
     if (['needs_login', 'needs_native_trust', 'native_panel', 'question'].includes(this.state)) return refuse(`native_${this.state}`);
-    let prepared;
-    if (payload.content && !this.nativeMenus) return refuse('native_content_unsupported');
-    try { prepared = payload.content ? prepareAgyAttachments(message, payload.content, this.attachmentDirectory) : { text: message }; }
-    catch { return refuse('native_content_unsupported'); }
-    prepared.text = prepared.text.replace(/\r\n/g, '\n');
-    if (!validAgyQueuedMessage({ text: prepared.text, id })) {
-      if (prepared.root) rmSync(prepared.root, { recursive: true, force: true });
-      return refuse('native_message_invalid');
+    let staged = payload.stagedAttachments || [];
+    if (!payload.stagedAttachments && (payload.content?.length || payload.attachments?.length)) {
+      try { staged = await stageMessageAttachments(message, payload, this.attachmentContext()); }
+      catch { return refuse('attachment_unavailable'); }
     }
+    const text = staged.length ? buildPtyPromptText(message, staged) : message;
+    if (!validAgyQueuedMessage({ text, id })) return refuse('native_message_invalid');
     if (id) this.messageIds.add(id);
-    this.messages.push({ text: prepared.text, id, isCommand: payload.isCommand === true, attachmentRoot: prepared.root });
+    this.messages.push({ text, id, isCommand: payload.isCommand === true });
     if (!this.saveQueue()) {
       this.messages.pop(); if (id) this.messageIds.delete(id);
-      if (prepared.root) rmSync(prepared.root, { recursive: true, force: true });
       return refuse('native_queue_unavailable');
     }
     this.pendingEvents.push({ type: 'agent.message.queued', provider: 'agy', messageId: id || null });
@@ -914,6 +914,13 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.submittedInputs.length > 16) this.submittedInputs.shift();
     if (receiptEventId) this.pendingEvents.push({
       type: 'user.text', provider: 'agy', text, eventId: receiptEventId, createdAt,
+      ...(() => {
+        if (!text.includes('[OriginRouter Attachment:')) return {};
+        const attachments = collectTranscriptAttachments({
+          text, context: this.attachmentContext?.(), messageId: receiptEventId,
+        });
+        return attachments.length ? { attachments } : {};
+      })(),
       ...(commandName ? { commandName } : {}),
     });
   }
@@ -1383,7 +1390,7 @@ export class AgyAdapter extends TerminalAdapter {
   }
   getTranscriptPath() { return this.transcriptPath; }
   readConversationHistory(options) {
-    return readAgyConversationHistory(this.transcriptPath, { ...options, stateDir: this.historyStateDir });
+    return readAgyConversationHistory(this.transcriptPath, { ...options, stateDir: this.historyStateDir, attachmentContext: this.attachmentContext?.(), nativeSessionId: this.nativeSessionId });
   }
   scanStructuredEvents() {
     this.observeConversationLog();
@@ -1395,53 +1402,81 @@ export class AgyAdapter extends TerminalAdapter {
       try {
         const stat = statSync(this.transcriptPath);
         const stamp = `${stat.mtimeMs}:${stat.size}`;
-        if (stamp === this.transcriptStamp || stat.size > 32 * 1024 * 1024) return events;
-        const bytes = readFileSync(this.transcriptPath);
-        if (this.baselinePending) this.seedTranscript(bytes, stat);
-        const items = agyTranscriptItems(bytes.toString('utf8'), {
+        const pending = this.pendingPlannerText ??= new Map();
+        const unchanged = stamp === this.transcriptStamp;
+        if ((unchanged && !pending.size) || stat.size > 32 * 1024 * 1024) return events;
+        const bytes = unchanged ? null : readFileSync(this.transcriptPath);
+        if (bytes && this.baselinePending) this.seedTranscript(bytes, stat);
+        const items = unchanged ? Array.from(pending.values(), x => x.item) : agyTranscriptItems(bytes.toString('utf8'), {
           includeToolStarts: false, nativeSessionId: this.nativeSessionId,
+          attachmentContext: this.attachmentContext?.(), transcriptPath: this.transcriptPath,
         });
+        if (!unchanged && pending.size) {
+          const present = new Set(items.filter(item => item.omission).map(item => `${this.nativeSessionId}:${item.id}`));
+          for (const id of pending.keys()) if (!present.has(id)) pending.delete(id);
+        }
         this.baselinePending = false;
         this.transcriptStamp = stamp;
-        for (const item of items) {
-          const id = `${this.nativeSessionId}:${item.id}`, fingerprint = JSON.stringify(item);
-          if (this.seen.get(id) === fingerprint) continue;
-          this.seen.set(id, fingerprint);
-          const createdAt = Math.floor(Date.parse(item.createdAt) / 1000) || undefined;
-          const input = item.role === 'user' ? item.text.trim()
-            : item.event?.phase === 'submitted' && item.event?.commandName === 'compact' ? '/compact' : null;
-          const submissions = this.submittedInputs || [];
-          const matches = submission => (!submission.nativeSessionId || submission.nativeSessionId === this.nativeSessionId)
-            && submission.text === input && createdAt >= submission.createdAt - 1 && createdAt <= submission.createdAt + 30;
-          const inFlight = this.inFlightMessage;
-          const trackedFlight = inFlight && submissions.some(candidate => candidate.messageId === inFlight.id);
-          const matchIndex = input === null ? -1 : submissions.findIndex(matches);
-          const submission = matchIndex < 0 ? null : submissions.splice(matchIndex, 1)[0];
-          const flightInput = isAgyCompactInput(inFlight?.text) ? '/compact' : inFlight?.text.trim();
-          if (input !== null && flightInput === input &&
-              (submission ? submission.messageId === inFlight.id : !trackedFlight)) {
-            const message = this.inFlightMessage; clearTimeout(message.timer); this.inFlightMessage = null;
-            if (message.id) this.confirmedIds = [...(this.confirmedIds || []), message.id].slice(-128);
-            this.saveQueue();
-            if (!message.isCommand) events.push({ type: 'agent.message.result', provider: 'agy', messageId: message.id, accepted: true });
+        const reader = plannerTextReader(this.transcriptPath, this.nativeSessionId);
+        try {
+          for (const item of items) {
+            const id = `${this.nativeSessionId}:${item.id}`, fingerprint = JSON.stringify(item);
+            if (this.seen.get(id) === fingerprint) continue;
+            let text = item.text, sourceIncomplete = false, bodyRef;
+            if (item.omission) {
+              const complete = reader.read(item.nativeStep, item.omission);
+              const firstSeen = pending.get(id)?.since ?? Date.now();
+              if (complete === null && Date.now() - firstSeen < 1500 && pending.size < 32) {
+                pending.set(id, { since: firstSeen, item });
+                continue;
+              }
+              sourceIncomplete = complete === null;
+              if (complete !== null) {
+                // An unusually large restored reply must still pass through the
+                // wrapper's bounded local event POST. History owns its full text.
+                ({ text, bodyRef } = projectHistoryItem({ role: 'assistant', messageId: id, text: complete }));
+              }
+            }
+            pending.delete(id);
+            this.seen.set(id, fingerprint);
+            const createdAt = Math.floor(Date.parse(item.createdAt) / 1000) || undefined;
+            const input = item.role === 'user' ? item.text.trim()
+              : item.event?.phase === 'submitted' && item.event?.commandName === 'compact' ? '/compact' : null;
+            const submissions = this.submittedInputs || [];
+            const matches = submission => (!submission.nativeSessionId || submission.nativeSessionId === this.nativeSessionId)
+              && submission.text === input && createdAt >= submission.createdAt - 1 && createdAt <= submission.createdAt + 30;
+            const inFlight = this.inFlightMessage;
+            const trackedFlight = inFlight && submissions.some(candidate => candidate.messageId === inFlight.id);
+            const matchIndex = input === null ? -1 : submissions.findIndex(matches);
+            const submission = matchIndex < 0 ? null : submissions.splice(matchIndex, 1)[0];
+            const flightInput = isAgyCompactInput(inFlight?.text) ? '/compact' : inFlight?.text.trim();
+            if (input !== null && flightInput === input &&
+                (submission ? submission.messageId === inFlight.id : !trackedFlight)) {
+              const message = this.inFlightMessage; clearTimeout(message.timer); this.inFlightMessage = null;
+              if (message.id) this.confirmedIds = [...(this.confirmedIds || []), message.id].slice(-128);
+              this.saveQueue();
+              if (!message.isCommand) events.push({ type: 'agent.message.result', provider: 'agy', messageId: message.id, accepted: true });
+            }
+            const compact = submission?.compaction;
+            if (compact) {
+              compact.nativeStep = item.nativeStep;
+              compact.operationId = item.event.operationId;
+            }
+            if (this.activeCompaction?.operationId === item.event?.operationId && item.event?.operationId &&
+                ['completed', 'failed'].includes(item.event.phase)) {
+              this.activeCompaction = null;
+            }
+            const requestId = compact?.requestId ?? submission?.requestId;
+            events.push({ ...(item.event || { type: item.role === 'user' ? 'user.text' : 'agent.text', text,
+              ...(sourceIncomplete ? { sourceIncomplete: true } : {}), ...(bodyRef ? { bodyRef } : {}),
+              ...(item.attachments?.length ? { attachments: item.attachments } : {}) }),
+              provider: 'agy', eventId: id, createdAt, nativeStep: item.nativeStep,
+              ...(submission?.receiptEventId ? { receiptEventId: submission.receiptEventId } : {}),
+              ...(requestId ? { commandRequestId: requestId } : {}),
+              ...(submission?.commandName ? { commandName: submission.commandName } : {}) });
+            if (compact?.phase) this.publishCompactionOutcome(compact, events);
           }
-          const compact = submission?.compaction;
-          if (compact) {
-            compact.nativeStep = item.nativeStep;
-            compact.operationId = item.event.operationId;
-          }
-          if (this.activeCompaction?.operationId === item.event?.operationId && item.event?.operationId &&
-              ['completed', 'failed'].includes(item.event.phase)) {
-            this.activeCompaction = null;
-          }
-          const requestId = compact?.requestId ?? submission?.requestId;
-          events.push({ ...(item.event || { type: item.role === 'user' ? 'user.text' : 'agent.text', text: item.text }),
-            provider: 'agy', eventId: id, createdAt, nativeStep: item.nativeStep,
-            ...(submission?.receiptEventId ? { receiptEventId: submission.receiptEventId } : {}),
-            ...(requestId ? { commandRequestId: requestId } : {}),
-            ...(submission?.commandName ? { commandName: submission.commandName } : {}) });
-          if (compact?.phase) this.publishCompactionOutcome(compact, events);
-        }
+        } finally { reader.close(); }
       } catch { /* A partial write is retried on the next scan. */ }
     }
     return events;
@@ -1454,7 +1489,5 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.queueUnavailable) return;
     this.failQueued('session_stopped');
     if (this.queueUnavailable) return;
-    if (this.attachmentDirectory) rmSync(this.attachmentDirectory, { recursive: true, force: true });
-    for (const root of this.retiredAttachmentRoots || []) rmSync(root, { recursive: true, force: true });
   }
 }

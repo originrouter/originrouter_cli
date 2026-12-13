@@ -1,3 +1,4 @@
+import { buildPtyPromptText } from "../attachments/attachmentDelivery.js";
 import { watch } from "node:fs";
 import { startCodexNativeBridge } from "./codex/nativeBridge.js";
 import { TerminalAdapter } from "./terminalAdapter.js";
@@ -127,13 +128,15 @@ export class CodexAdapter extends TerminalAdapter {
     return events;
   }
 
-  async beforeStart({ sessionId, cwd, env, interactions, onEventsReady }) {
+  async beforeStart({ sessionId, cwd, env, interactions, onEventsReady, attachmentContext }) {
     // Stage 8.9: capture sessionId for dual-emit. The Codex event
     // mapper never sees sessionId; the adapter enriches here.
     this.sessionId = sessionId ?? null;
     this.cwd = cwd || this.cwd;
     this.startedAt = Date.now();
+    this.attachmentContext = attachmentContext;
     this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
+    this.scanner.attachmentContext = this.attachmentContext;
     if (interactions && this.appServerAvailable === null) {
       this.nativeBridge = await startCodexNativeBridge({
         launch: this.buildLaunch(), sessionId, cwd: this.cwd, env, interactions,
@@ -210,6 +213,7 @@ export class CodexAdapter extends TerminalAdapter {
             this.closeRolloutWatcher();
             this.previousThread = this.nativeThread;
             this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
+            this.scanner.attachmentContext = this.attachmentContext;
             const initialStatus = this.threadStatusTracker.reset(thread.id, thread.status);
             if (initialStatus.changed) {
               this.pendingEvents.push({
@@ -324,8 +328,9 @@ export class CodexAdapter extends TerminalAdapter {
   // Keep the TUI in control of its composer, queue and native shortcuts.
   // Bracketed paste gives multiline and burst input an explicit end before
   // Enter. A successful PTY write alone cannot confirm native submission.
-  async submitRemoteMessage(executor, message, { isCommand, onRefusal, requestId } = {}) {
+  async submitRemoteMessage(executor, message, { isCommand, onRefusal, requestId, stagedAttachments = [] } = {}) {
     if (this.submission) return false;
+    if (stagedAttachments.length) message = buildPtyPromptText(message, stagedAttachments);
     const write = async options => {
       if (executor.submitMessage) return (await executor.submitMessage(message, options)) !== false;
       executor.write(message);
@@ -423,7 +428,7 @@ export class CodexAdapter extends TerminalAdapter {
   }
 
   readConversationHistory(options = {}) {
-    return readCodexConversationHistory(this.getTranscriptPath(), options);
+    return readCodexConversationHistory(this.getTranscriptPath(), { ...options, attachmentContext: this.attachmentContext?.() });
   }
 
   hasBlockingInput() {

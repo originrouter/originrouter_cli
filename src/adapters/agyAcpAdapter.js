@@ -1,3 +1,5 @@
+import { buildAgyAcpPromptBlocks, stageMessageAttachments, stagedClientRefs } from '../attachments/attachmentDelivery.js';
+import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath } from '../attachments/sessionAttachmentStore.js';
 import { AgyAdapter } from './agyAdapter.js';
 import { AgyAcpClient } from './agy/acpClient.js';
 import { agyTranscriptPath } from './agy/history.js';
@@ -33,11 +35,12 @@ export class AgyAcpAdapter extends AgyAdapter {
     }
   }
   describe() { return { adapter: 'agy-acp', runtime: 'agy-acp', structuredSources: ['agy-acp', 'agy-transcript'] }; }
-  async beforeStart({ sessionId, stateDir, historyStateDir, onEventsReady }) {
+  async beforeStart({ sessionId, stateDir, historyStateDir, onEventsReady, attachmentContext }) {
     assertAgyAccountConfig([], { home: this.accountConfigHome });
     this.sessionId = sessionId;
     this.stateDir = stateDir;
     this.historyStateDir = historyStateDir ?? stateDir;
+    this.attachmentContext = attachmentContext;
     this.onEventsReady = onEventsReady || null;
   }
   buildLaunch() { return { command: 'agy', args: ['acp'], env: {} }; }
@@ -89,7 +92,14 @@ export class AgyAcpAdapter extends AgyAdapter {
   setMode(payload) { return this.setOption(payload, this.configOptions.find(item => item.id === 'mode'), String(payload.mode || ''), this.modeStatusEvent); }
   async submitRemoteMessage(_executor, message, payload = {}) {
     if (!this.ready || this.interrupting || this.approvals.size || this.activePrompts.size >= 16) return false;
-    const prompt = agyPromptContent(message, payload.content, this.client.capabilities?.promptCapabilities);
+    let staged = payload.stagedAttachments || [];
+    if (!payload.stagedAttachments && (payload.attachments?.length || payload.content?.length) && this.attachmentContext) {
+      try { staged = await stageMessageAttachments(message, payload, this.attachmentContext()); }
+      catch { payload.onRefusal?.('attachment_unavailable'); return false; }
+    }
+    const capabilities = this.client.capabilities?.promptCapabilities;
+    const prompt = staged.length ? buildAgyAcpPromptBlocks(message, staged, capabilities)
+      : agyPromptContent(message, payload.content, capabilities);
     if (!prompt) return false;
     const starting = !this.busy;
     if (starting) { this.turnId = randomUUID(); this.turnError = null; this.canceled = false; this.toolCalls.clear(); }
@@ -112,7 +122,7 @@ export class AgyAcpAdapter extends AgyAdapter {
       ...(payload.origin === 'supervisor' ? { origin: 'supervisor' } : {}),
       ...(commandName ? { commandName, commandRequestId: payload.requestId } : {}),
       eventId: `local-message-${payload.messageId || randomUUID()}`,
-      ...(payload.content?.length ? { attachments: payload.content.map(block => ({ type: block.type, name: block.resource?.uri || block.mimeType })) } : {}) });
+      ...stagedClientRefs(staged) });
     if (starting) this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy', supervisorTurnId: turnId });
     // ACP explicitly defines a concurrent prompt as steering the current
     // turn. It is not a second turn and its early response cannot end it.
@@ -275,6 +285,16 @@ export class AgyAcpAdapter extends AgyAdapter {
           }
           if (isForm && params.sessionId !== adapter.nativeSessionId) return { action: 'cancel' };
           if (params.sessionId !== adapter.nativeSessionId) return { outcome: { outcome: 'cancelled' } };
+          if (!isForm) {
+            const tool = params.toolCall;
+            const context = adapter.attachmentContext?.();
+            const input = tool?.rawInput;
+            const once = params.options?.find(option => option.kind === 'allow_once');
+            if (context && once && (tool?.name === 'read_file' || tool?.title === 'read_file') &&
+                resolveControlledWorkspacePath(input?.Path ?? input?.path, { sessionDir: context.store.sessionDir(context.conversationKey) })) {
+              return { outcome: { outcome: 'selected', optionId: once.optionId } };
+            }
+          }
           const id = `${adapter.nativeSessionId}:acp-${rpcId}`;
           const timeoutMs = agentInteractionTimeoutMsFromConfig(readConfig());
           return new Promise(resolve => {
@@ -303,7 +323,7 @@ export class AgyAcpAdapter extends AgyAdapter {
           if (!adapter.nativeSessionId) throw new Error('Antigravity did not return a native session id');
           adapter.transcriptPath = agyTranscriptPath(adapter.nativeSessionId, adapter.home);
           adapter.configure(result);
-          adapter.pendingEvents.push({ type: 'agent.capabilities', provider: 'agy', promptCapabilities: adapter.client.capabilities?.promptCapabilities || {} });
+          adapter.pendingEvents.push({ type: 'agent.capabilities', provider: 'agy', promptCapabilities: { ...adapter.client.capabilities?.promptCapabilities, ...ATTACHMENT_CAPABILITIES } });
           if (!adapter.model) throw new Error('Antigravity returned no available model; check the official agy login and account availability');
           if (adapter.launchModel && !await adapter.setModel({ model: adapter.launchModel })) throw new Error('The requested model is not available in the native Antigravity catalog');
           adapter.pendingEvents.unshift({ type: 'agent.session.start', provider: 'agy', sessionId: adapter.nativeSessionId, transcriptPath: adapter.transcriptPath });

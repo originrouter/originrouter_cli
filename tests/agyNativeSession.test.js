@@ -62,6 +62,69 @@ test("agy never selects an OriginRouter model provider", () => {
   }
 });
 
+test("interactive agy records terminal failures and exits without an uncaught error", {
+  skip: !["darwin", "linux"].includes(process.platform),
+  concurrency: true,
+}, async (t) => {
+  const { spawn } = await import("node-pty");
+  const bin = fileURLToPath(new URL("../bin/originrouter.js", import.meta.url));
+  await Promise.all(["stdin EOF", "stdout error"].map(failure => t.test(failure, { timeout: 12_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "originrouter-agy-tty-exit-"));
+    const state = join(root, "state");
+    const preload = join(root, "preload.cjs");
+    const agy = join(root, "agy");
+    let terminal;
+    let exited = false;
+    try {
+      mkdirSync(state);
+      writeFileSync(join(state, "local-api.json"), '{"relayMode":"off"}');
+      writeFileSync(agy, `#!${process.execPath}\nif (process.stdin.isTTY) setInterval(() => {}, 1000);\n`);
+      chmodSync(agy, 0o755);
+      writeFileSync(preload, `
+        require('node:os').homedir = () => ${JSON.stringify(root)};
+        require('node:module').syncBuiltinESMExports();
+        const input = process.stdin;
+        const resume = input.resume;
+        let scheduled = false;
+        input.resume = function () {
+          if (this.isRaw && !scheduled) {
+            scheduled = true;
+            setImmediate(() => {
+              ${failure === "stdin EOF"
+                ? "input.push(null);"
+                : "process.stdout.destroy(Object.assign(new Error('output disconnected'), {code: 'EPIPE'}));"}
+            });
+          }
+          return resume.call(this);
+        };
+      `);
+      terminal = spawn(process.execPath, ["-r", preload, bin, "agy"], {
+        cwd: root,
+        env: {
+          ...process.env,
+          PATH: `${root}:/usr/bin:/bin:${process.env.PATH}`,
+          ORIGINROUTER_HOME: state,
+          ORIGINROUTER_RELAY: "ws://127.0.0.1:9",
+          ORIGINROUTER_NO_PROXY: "1",
+          ORIGINROUTER_DISABLE_UPDATE_CHECK: "1",
+        },
+      });
+      let output = "";
+      terminal.onData(chunk => { output += chunk; });
+      const result = await new Promise(resolve => terminal.onExit(resolve));
+      exited = true;
+      assert.equal(result.exitCode, 1, output);
+      assert.doesNotMatch(output, /Unhandled 'error' event|node:events:/);
+      const session = JSON.parse(readFileSync(join(state, "sessions.jsonl"), "utf8").trim());
+      assert.equal(session.status, "exited");
+      assert.ok(session.exitedAt);
+    } finally {
+      if (!exited) terminal?.kill("SIGKILL");
+      rmSync(root, { recursive: true, force: true });
+    }
+  })));
+});
+
 test("clean CLI entry propagates OS proxy to the actual agy child", { skip: !["darwin", "linux"].includes(process.platform) }, () => {
   const root = mkdtempSync(join(tmpdir(), "originrouter-agy-native-"));
   const project = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -86,8 +149,8 @@ test("clean CLI entry propagates OS proxy to the actual agy child", { skip: !["d
     } catch (error) {
       assert.equal(error.status, 7);
       const result = JSON.parse(error.stdout.trim());
-      assert.deepEqual(result.args.slice(0, 2), ['--conversation=test', '--add-dir']);
-      assert.ok(result.args[2].startsWith(join(environment.ORIGINROUTER_HOME, 'agy-attachments')));
+      assert.equal(result.args[0], '--conversation=test');
+      assert.ok(!result.args.includes('--add-dir'));
       assert.equal(result.http, "http://127.0.0.1:7890");
       assert.equal(result.https, result.http);
       assert.equal(result.upper, result.https);

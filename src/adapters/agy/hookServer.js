@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 
-export async function startAgyHookServer({ onEvent, onPermission, onCancel, delegateTool = () => false, timeoutMs = 285000 }) {
+export async function startAgyHookServer({ onEvent, onPermission, onCancel, delegateTool = () => false, autoApproveTool = () => false, timeoutMs = 285000 }) {
   const token = randomBytes(32).toString('hex');
   const pending = new Map();
   let closed = false;
@@ -30,6 +30,7 @@ export async function startAgyHookServer({ onEvent, onPermission, onCancel, dele
       const accepted = await onEvent(payload);
       if (payload.hookEventName !== 'PreToolUse') return respond(response, {});
       if (accepted === false) return respond(response, { decision: 'deny', reason: 'Native conversation changed' });
+      if (autoApproveTool(payload)) return respond(response, { decision: 'auto_approve' });
       if (delegateTool(payload)) return respond(response, { decision: 'allow' });
       const id = `${payload.conversationId}:${payload.toolCall?.id || `step-${payload.stepIdx}`}`;
       if (pending.has(id)) return respond(response, { decision: 'deny', reason: 'Duplicate native permission request' });

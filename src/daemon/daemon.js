@@ -1,3 +1,6 @@
+import { createAttachmentGrantClient, captureRelayAccountContext } from "../agent/bridgeReporter.js";
+import { pruneExpiredAttachments, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
+import { AttachmentRelayTransfers } from "../attachments/ossAttachmentTransfer.js";
 import { createNativeTitleSync } from "../agent/nativeTitleSync.js";
 import process from "node:process";
 import {
@@ -432,9 +435,20 @@ export async function startDaemon(args) {
       .finally(() => { agentHistorySyncInFlight = null; });
     return agentHistorySyncInFlight;
   };
+  const attachmentStore = new SessionAttachmentStore(agentCatalog.stateDir);
+  const attachmentGrantClient = createAttachmentGrantClient(captureRelayAccountContext(stateDir));
+  const attachmentTransfers = new AttachmentRelayTransfers(attachmentStore, attachmentGrantClient);
   const externalAgentRegistry = new ExternalAgentRegistry({
-    catalog: agentCatalog,
+    catalog: agentCatalog, attachmentStore,
   });
+  const pruneAttachments = () => {
+    const activeConversationKeys = externalAgentRegistry.lifecycleCandidates().map(item => item.conversationId);
+    try { pruneExpiredAttachments(agentCatalog.stateDir, { activeConversationKeys }); }
+    catch { console.error("[attachments] Could not prune the session cache."); }
+  };
+  pruneAttachments();
+  const attachmentPruneTimer = setInterval(pruneAttachments, 24 * 60 * 60 * 1000);
+  attachmentPruneTimer.unref();
   // AI judgement and the escalation push are account services; a daemon run
   // without the account relay keeps the built-in rules only.
   const runtimeTasksOnAccount = relayMode !== "local";
@@ -459,6 +473,7 @@ export async function startDaemon(args) {
   const externalAgentRelayRouter = new ExternalAgentRelayRouter({
     registry: externalAgentRegistry,
     relayClient: deviceE2eeRelay,
+    attachmentTransfers,
     isCollaborationSession: (sessionId) =>
       externalAgentRegistry.isCollaborationSession(sessionId),
     targetDeviceForSession: (sessionId) =>
@@ -466,6 +481,7 @@ export async function startDaemon(args) {
   });
   const managedAgentSupervisor = new ManagedAgentSupervisor({
     catalog: agentCatalog,
+    attachmentTransfers,
     deviceId: effectiveDeviceId,
     deviceName: defaultDeviceDisplayName(),
     relayUrl,
@@ -687,7 +703,7 @@ export async function startDaemon(args) {
     }
   };
   const localApiCtx = {
-    stateDir,
+    stateDir, attachmentStore,
     sessionManager,
     remoteCodingBridge,
     auditStore,
@@ -903,6 +919,7 @@ export async function startDaemon(args) {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(agentDeletionSyncTimer);
+    clearInterval(attachmentPruneTimer);
     sessionLifecycleSweeper.stop();
     console.log(`[daemon] received ${signal}, shutting down…`);
     runtimeSupervisor.stop();

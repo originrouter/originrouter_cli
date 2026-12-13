@@ -1,3 +1,5 @@
+import { versionedHistory } from "../agent/historyBody.js";
+import { transcriptAttachmentCacheKey } from "../attachments/transcriptAttachments.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -72,7 +74,7 @@ function truncateUtf8Bytes(value, maxBytes) {
   return buffer.toString("utf8", 0, written);
 }
 
-function parseMessages(text) {
+function parseMessages(text, attachmentContext, localAttachments) {
   const messages = [];
   const commands = new Map();
   let lineIndex = 0;
@@ -85,12 +87,12 @@ function parseMessages(text) {
     } catch {
       continue;
     }
-    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex, commands })) {
+    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex, commands, attachmentContext, localAttachments })) {
       messages.push(message.event
         ? { ...message, event: compactHistoryEvent(message.event), sequence: messages.length }
         : {
             ...message,
-            text: truncateUtf8Bytes(message.text, MAX_MESSAGE_BYTES),
+            text: message.text,
             sequence: messages.length,
           });
     }
@@ -113,15 +115,17 @@ function cursorIndex(cursor, length) {
 // together, so a larger cache would only hold timestamps nothing asks for.
 let cachedTranscript = null;
 
-function parsedMessagesFor(transcriptPath, size, mtimeMs) {
+function parsedMessagesFor(transcriptPath, size, mtimeMs, attachmentContext, localAttachments) {
+  const cacheKey = transcriptAttachmentCacheKey(attachmentContext, localAttachments);
   if (cachedTranscript
       && cachedTranscript.transcriptPath === transcriptPath
+      && cachedTranscript.cacheKey === cacheKey
       && cachedTranscript.size === size
       && cachedTranscript.mtimeMs === mtimeMs) {
     return cachedTranscript.messages;
   }
-  const messages = parseMessages(readFileSync(transcriptPath, "utf8"));
-  cachedTranscript = { transcriptPath, size, mtimeMs, messages };
+  const messages = parseMessages(readFileSync(transcriptPath, "utf8"), attachmentContext, localAttachments);
+  cachedTranscript = { transcriptPath, size, mtimeMs, messages, cacheKey };
   return messages;
 }
 
@@ -135,7 +139,7 @@ export function claudeTranscriptPathForSession(cwd, sessionId) {
 
 export function readClaudeConversationHistory(
   transcriptPath,
-  { beforeCursor = null, limit = DEFAULT_LIMIT } = {},
+  { beforeCursor = null, limit = DEFAULT_LIMIT, historyVersion, body, historyBudget, attachmentContext, localAttachments } = {},
 ) {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return { messages: [], nextCursor: null, hasMore: false };
@@ -147,15 +151,17 @@ export function readClaudeConversationHistory(
     error.code = "TRANSCRIPT_TOO_LARGE";
     throw error;
   }
-  const all = parsedMessagesFor(transcriptPath, size, stat.mtimeMs);
+  const all = parsedMessagesFor(transcriptPath, size, stat.mtimeMs, attachmentContext, localAttachments);
   const end = cursorIndex(beforeCursor, all.length);
   const pageSize = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || DEFAULT_LIMIT));
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, body, undefined, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;
   let encodedBytes = 0;
   for (let index = end - 1; index >= minimumStart; index -= 1) {
-    const item = all[index];
+    const raw = all[index];
+    const item = raw.event ? raw : { ...raw, text: truncateUtf8Bytes(raw.text, MAX_MESSAGE_BYTES) };
     const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
     if (messages.length > 0 && encodedBytes + itemBytes > MAX_PAGE_BYTES) break;
     messages.unshift(item);

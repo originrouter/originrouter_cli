@@ -1,3 +1,4 @@
+import { SessionAttachmentStore } from "../src/attachments/sessionAttachmentStore.js";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { acquireThreadLock, setThreadLockChild, releaseThreadLock } from '../src/local/threadLock.js';
@@ -13,7 +14,7 @@ import { AgyNativeExecutor } from '../src/adapters/agy/nativeExecutor.js';
 import { agyQuestions, questionSelection } from '../src/adapters/agy/nativeQuestions.js';
 import { agyEffortVariants, parseAgyModels, agyFooterConfiguration, agyNativeMenusSupported } from '../src/adapters/agy/nativeCatalog.js';
 import { AgyNativeQueueStore } from '../src/adapters/agy/nativeQueue.js';
-import { prepareAgyAttachments } from '../src/adapters/agy/nativeAttachments.js';
+import { stageMessageAttachments, buildPtyPromptText } from '../src/attachments/attachmentDelivery.js';
 import { configureAgyDeviceMcp } from '../src/adapters/agy/mcpSettings.js';
 import { recordAgyConversation } from './fixtures/agyConversationFamily.js';
 import { AgyAdapter } from '../src/adapters/agyAdapter.js';
@@ -186,13 +187,24 @@ test('effort changes use only account-advertised model variants', () => {
   assert.deepEqual(agyEffortVariants(models, 'other'), []);
 });
 
-test('native attachments never read client paths, validate image signatures and keep files inside the private directory', () => {
+test('legacy content stages privately and refuses client paths and invalid image bytes', async () => {
   const root = fixture();
   try {
-    const text = prepareAgyAttachments('task', [{ type: 'resource', resource: { uri: 'originrouter-attachment:notes.txt', text: 'USER_CONTEXT' } }], root);
-    assert.ok(text.text.includes('USER_CONTEXT'));
-    assert.throws(() => prepareAgyAttachments('', [{ type: 'image', mimeType: 'image/png', data: Buffer.from('not png').toString('base64') }], root), /image_type/);
-    assert.throws(() => prepareAgyAttachments('', [{ type: 'resource', resource: { uri: '/etc/passwd', text: 'ignored' } }], root), /invalid_attachment/);
+    const store = new SessionAttachmentStore(root);
+    const context = { store, conversationKey: 'conversation' };
+    const staged = await stageMessageAttachments('task', { content: [
+      { type: 'resource', resource: { uri: 'originrouter-attachment:notes.txt', text: 'USER_CONTEXT' } },
+    ] }, context);
+    assert.equal(readFileSync(staged[0].localPath, 'utf8'), 'USER_CONTEXT');
+    const prompt = buildPtyPromptText('task', staged);
+    assert.ok(prompt.includes(staged[0].localPath));
+    assert.ok(!prompt.includes('USER_CONTEXT'));
+    await assert.rejects(stageMessageAttachments('', { content: [
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('not png').toString('base64') },
+    ] }, context), /invalid_attachments/);
+    await assert.rejects(stageMessageAttachments('', { content: [
+      { type: 'resource', resource: { uri: '/etc/passwd', text: 'ignored' } },
+    ] }, context), /invalid_attachments/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -594,9 +606,9 @@ test('the native version discovered after process start also publishes attachmen
   const home = fixture();
   const a = new AgyAdapter({ home, loadCatalog: async () => ({ models: [], version: '1.5.16' }) });
   try {
-    a.attachmentDirectory = join(home, 'attachments');
+    a.attachmentContext = () => ({ store: new SessionAttachmentStore(home), conversationKey: 'conv' });
     a.afterNativeStart({ pid: 321 }, 1);
-    assert.deepEqual(a.pendingEvents.find(e => e.type === 'agent.capabilities').promptCapabilities, {});
+    assert.equal(a.pendingEvents.find(e => e.type === 'agent.capabilities').promptCapabilities.attachments, true);
     a.pendingEvents = [];
     a.refreshCatalog();
     await delay(0);
@@ -604,7 +616,7 @@ test('the native version discovered after process start also publishes attachmen
   } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
 });
 
-test('a picker resume restores queued images inside the directory already granted to the native process', () => {
+test('a picker resume migrates queued images to the canonical conversation attachment directory', () => {
   const home = fixture();
   const a = new AgyAdapter({ home });
   try {
@@ -612,19 +624,24 @@ test('a picker resume restores queued images inside the directory already grante
     const base = join(home, 'agy-attachments');
     mkdirSync(base);
     const old = mkdtempSync(join(base, 'session-'));
-    a.attachmentDirectory = mkdtempSync(join(base, 'session-'));
+    const store = new SessionAttachmentStore(home);
+    a.attachmentContext = () => ({ store, conversationKey: a.queueOwner || a.sessionId });
     assert.ok(a.bindQueueOwner(a.sessionId));
     const launch = a.buildLaunch();
-    const dir = launch.args[launch.args.indexOf('--add-dir') + 1];
-    const png = Buffer.from([137,80,78,71,13,10,26,10]);
-    const prepared = prepareAgyAttachments('photo', [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }], old);
+    assert.ok(!launch.args.includes('--add-dir'));
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH1sAAAAASUVORK5CYII=', 'base64');
+    const oldRoot = mkdtempSync(join(old, 'agy-attachment-'));
+    const oldPath = join(oldRoot, 'image-1.png');
+    writeFileSync(oldPath, png);
+    const oldPrompt = `photo\n\nUser attached an image at ${JSON.stringify(oldPath)}. Inspect this image using your native file-reading tool when relevant.\n`;
     const queue = new AgyNativeQueueStore(home, 'canonical');
-    queue.write([{ id: 'image', text: prepared.text, attachmentRoot: prepared.root }]);
+    queue.write([{ id: 'image', text: oldPrompt, attachmentRoot: oldRoot }]);
     assert.ok(a.bindQueueOwner('canonical'));
     const [message] = queue.read().pending;
-    assert.equal(dirname(message.attachmentRoot), dir);
-    const path = join(message.attachmentRoot, 'image-1.png');
-    assert.ok(message.text.includes(JSON.stringify(path)));
+    assert.equal(message.attachmentRoot, undefined);
+    const [{ localPath: path }] = store.listAttachments('canonical');
+    assert.equal(dirname(path), store.sessionDir('canonical'));
+    assert.ok(message.text.includes(path));
     assert.deepEqual(readFileSync(path), png);
     assert.deepEqual(a.messages.map(m => m.id), ['image']);
   } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
