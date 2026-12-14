@@ -1,3 +1,4 @@
+import { usageEventTokens } from "../usage/usageTypes.js";
 import { randomUUID } from "node:crypto";
 import { defaultConversationTitle, looksLikePlaceholderTitle } from "../agent/agentTitleSource.js";
 import { redactAgentActivityText } from "../agent/bridgeProjections.js";
@@ -1123,7 +1124,17 @@ export class ExternalAgentRegistry {
       };
     }
     if (event?.type === 'agent.commands' && Array.isArray(event.commands)) session.commandMenu = event.commands.slice(0, 128);
-    if (event?.type === 'agent.usage') session.usage = { ...event };
+    if (event?.type === 'agent.usage') {
+      const tokenUsage = usageEventTokens(event);
+      if (tokenUsage) event = { ...event, tokenUsage };
+      // Runtime context reports and billed-token events can arrive separately.
+      for (const key of ["contextUsedTokens", "contextWindowTokens"]) {
+        if (event[key] == null && session.usage?.[key] != null) {
+          event = { ...event, [key]: session.usage[key] };
+        }
+      }
+      session.usage = { ...event };
+    }
     if (event?.type === 'agent.model.status') session.modelChangeStrategy = safeText(event.changeStrategy, 64);
     this.eventCursor += 1;
     session.lastSeenAtMs = this.now();
@@ -1568,7 +1579,10 @@ export class ExternalAgentRegistry {
       // The session's slash-command menu — the App renders exactly this list.
       commands: session.commandMenu || [],
       promptCapabilities: session.promptCapabilities || {},
-      ...(session.usage ? { usage: session.usage } : {}),
+      ...(session.usage ? {
+        usage: session.usage,
+        ...(session.usage.tokenUsage ? { tokenUsage: session.usage.tokenUsage } : {}),
+      } : {}),
       // The side conversation's liveness — the App's surface tracks it, and
       // a snapshot is the only place a late joiner can learn the thread is
       // already open. `null` never reaches the wire: a session that never

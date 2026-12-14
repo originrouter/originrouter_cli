@@ -6,7 +6,9 @@ import Database from "better-sqlite3";
 import { ensureStateDir } from "../persistence/state.js";
 import { activeAccountStateDir } from "../persistence/accounts.js";
 
-const AGENTS = new Set(["claude", "codex"]);
+import { validAgentType } from "../usage/usageTypes.js";
+
+const DEFAULT_AGENTS = ["claude", "codex", "agy"];
 const ENFORCEMENT = new Set(["block", "warn"]);
 
 function integerOrNull(value) {
@@ -124,13 +126,14 @@ export class AgentBudgetStore {
         enforcement = excluded.enforcement,
         updated_at = excluded.updated_at
     `);
+    const supported = new Set([...this.agents(), ...Object.keys(agents).filter(validAgentType)]);
     this.db.transaction(() => {
       upsert.run(
         "device", "", device.daily_token_limit, device.weekly_token_limit,
         device.daily_amount_limit_micros, device.weekly_amount_limit_micros,
         device.currency, device.enforcement, updatedAt,
       );
-      for (const agent of AGENTS) {
+      for (const agent of supported) {
         const policy = normalizePolicy(agents[agent] || {});
         upsert.run(
           "agent", agent, policy.daily_token_limit, policy.weekly_token_limit,
@@ -198,11 +201,19 @@ export class AgentBudgetStore {
     };
   }
 
+  agents() {
+    const stored = this.db.prepare(`
+      SELECT agent FROM agent_budget_policies WHERE scope = 'agent'
+      UNION SELECT agent FROM agent_budget_receipts
+    `).all();
+    return [...new Set([...DEFAULT_AGENTS, ...stored.map((row) => row.agent).filter(validAgentType)])];
+  }
+
   snapshot() {
     return {
       device: this.status("device"),
       agents: Object.fromEntries(
-        [...AGENTS].map((agent) => [agent, this.status("agent", agent)]),
+        this.agents().map((agent) => [agent, this.status("agent", agent)]),
       ),
     };
   }
@@ -211,7 +222,7 @@ export class AgentBudgetStore {
     const eventId = String(input.event_id ?? input.eventId ?? "").trim().slice(0, 195);
     const agent = String(input.agent || "").trim().toLowerCase();
     if (eventId.length < 8) throw new Error("budget usage event_id is required");
-    if (!AGENTS.has(agent)) return { duplicate: false, ignored: true, snapshot: this.snapshot() };
+    if (!validAgentType(agent)) return { duplicate: false, ignored: true, snapshot: this.snapshot() };
     const sampledTokens = Math.max(
       0,
       Math.floor(Number(input.sampled_tokens ?? input.sampledTokens) || 0),

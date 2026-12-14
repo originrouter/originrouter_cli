@@ -45,12 +45,13 @@ function withoutUndefined(value) {
 }
 
 export class ExternalAgentRelayRouter {
-  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null }) {
+  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null, usageIndexer = null }) {
     this.registry = registry;
     this.relayClient = relayClient;
     this.targetDeviceForSession = targetDeviceForSession;
     this.isCollaborationSession = isCollaborationSession;
     this.attachmentTransfers = attachmentTransfers;
+    this.usageIndexer = usageIndexer;
   }
 
   async handle(payload) {
@@ -63,6 +64,22 @@ export class ExternalAgentRelayRouter {
         targetDeviceId: payload.__originrouterSourceDeviceId,
       }, { replySessionId });
     };
+
+    if (payload.type === "agent.usage.session.request" || payload.type === "agent.usage.device.request") {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      let result;
+      try {
+        const usage = payload.type === "agent.usage.session.request"
+          ? await this.usageIndexer?.sessionUsage(payload.sessionId, payload.agentType)
+          : this.usageIndexer?.deviceUsage({ days: payload.days, agent: payload.agent, origin: payload.origin });
+        result = usage || { error: "usage_unavailable" };
+      } catch {
+        result = { error: "usage_unavailable" };
+      }
+      await reply(payload.type.replace(/request$/, "result"), { ...result, requestId: payload.requestId });
+      return true;
+    }
 
     if (payload.type === "agent.subagents.request") {
       const { requestId } = payload;

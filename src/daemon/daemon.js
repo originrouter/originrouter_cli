@@ -7,10 +7,14 @@ import {
   buildRuntimeEventEnvelope,
   reportLocalControlRuntime,
   reportRuntimeEvent,
+  reportDailyUsage,
   reportSupervisorEscalation,
 } from "../agent/bridgeReporter.js";
 import { syncAgentActivityCatalog } from "../agent/agentActivityCatalogSync.js";
 import { syncAgentHistoryBodies } from "../agent/agentHistorySync.js";
+import { UsageIndexer } from "../usage/usageIndexer.js";
+import { UsageDailySync } from "../usage/usageDailySync.js";
+import { UsageLedger } from "../usage/usageLedger.js";
 import { AgentBudgetStore } from "../agent/agentBudgetStore.js";
 import {
   DEFAULT_DEVICE_ID,
@@ -441,6 +445,19 @@ export async function startDaemon(args) {
   const externalAgentRegistry = new ExternalAgentRegistry({
     catalog: agentCatalog, attachmentStore,
   });
+  const usageLedger = new UsageLedger({ stateDir });
+  const usageAccount = captureRelayAccountContext(stateDir);
+  const usageIndexer = new UsageIndexer({
+    ledger: usageLedger, registry: externalAgentRegistry, catalog: agentCatalog, deviceId: () => effectiveDeviceId,
+    onScan: () => usageDailySync.didIndex(),
+    onSessionRefresh: () => usageDailySync.schedule(),
+  });
+  const usageDailySync = new UsageDailySync({
+    ledger: usageLedger, timeZone: usageIndexer.timeZone,
+    enabled: () => relayMode !== "local" && relayConnected,
+    report: (payload) => reportDailyUsage(payload, { account: usageAccount }),
+  });
+  externalAgentRegistry.subscribe((notification) => usageIndexer.refreshOnEvent(notification));
   const pruneAttachments = () => {
     const activeConversationKeys = externalAgentRegistry.lifecycleCandidates().map(item => item.conversationId);
     try { pruneExpiredAttachments(agentCatalog.stateDir, { activeConversationKeys }); }
@@ -472,6 +489,7 @@ export async function startDaemon(args) {
   }).start();
   const externalAgentRelayRouter = new ExternalAgentRelayRouter({
     registry: externalAgentRegistry,
+    usageIndexer,
     relayClient: deviceE2eeRelay,
     attachmentTransfers,
     isCollaborationSession: (sessionId) =>
@@ -704,6 +722,7 @@ export async function startDaemon(args) {
   };
   const localApiCtx = {
     stateDir, attachmentStore,
+    usageIndexer,
     sessionManager,
     remoteCodingBridge,
     auditStore,
@@ -977,6 +996,9 @@ export async function startDaemon(args) {
       console.error(`[daemon] telemetry queue close: ${e.message}`);
     }
     try {
+      usageDailySync.close();
+      await usageIndexer.close();
+      usageLedger.close();
       agentBudgetStore.close();
     } catch (e) {
       console.error(`[daemon] agent budget store close: ${e.message}`);
@@ -1195,6 +1217,7 @@ export async function startDaemon(args) {
   heartbeatTimer = setInterval(() => {
     if (!relayConnected) return;
     reportLocalControlHeartbeat().catch(() => {});
+    usageDailySync.schedule();
   }, 60_000);
   heartbeatTimer.unref?.();
   // The account's budget is read on a clock of its own, not on the
@@ -1278,6 +1301,7 @@ export async function startDaemon(args) {
   console.log(`[daemon] relay: ${relayUrl} (${relayEndpointSource})`);
   console.log(`[daemon] relay mode: ${relayMode}`);
   console.log(`[daemon] device: ${effectiveDeviceId}`);
+  usageIndexer.start();
   console.log(`[daemon] executor: ${executor}`);
   console.log(
     `[daemon] local API: http://${httpHost(localApi.bindAddress)}:${localApi.port}`,
@@ -1474,6 +1498,7 @@ export async function startDaemon(args) {
         {
           onOpen: () => {
             relayConnected = true;
+            usageDailySync.schedule();
             writeDaemonState({
               pid: process.pid,
               relayUrl,

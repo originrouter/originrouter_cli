@@ -1195,6 +1195,50 @@ export async function reportLocalControlRuntime(payload, {
   }
 }
 
+export async function reportDailyUsage(payload, {
+  account = captureRelayAccountContext(getStateDir()),
+  fetchFn = globalThis.fetch,
+  readCodingAuthFn = readCodingAuth,
+  ensureFreshAccessTokenFn = ensureFreshAccessToken,
+} = {}) {
+  const auth = await resolveRelayAuth({ ...account, readCodingAuthFn, ensureFreshAccessTokenFn });
+  if (auth.error) return { ok: false, error: auth.error };
+  try {
+    // The daemon wraps this fetch with the same DPoP transport as its
+    // authenticated runtime heartbeat.
+    const response = await fetchFn(`${apiBase()}/cli/v1/local-control/usage-daily`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${auth.token}`,
+        "X-OriginRouter-Device-Id": auth.credential.deviceId,
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (!response.ok || !relayAccountIsCurrent(account.expectedAccountStateDir, account.accountSelectionRoot)) {
+      let errorCode = null;
+      if (!response.ok) {
+        try {
+          const payload = await response.json();
+          errorCode = payload?.detail?.code || payload?.code || null;
+        } catch {}
+      }
+      return {
+        ok: false,
+        status: response.status,
+        ...(errorCode ? { errorCode } : {}),
+        ...(response.status === 404 && errorCode !== "device_not_found" ? { routeMissing: true } : {}),
+      };
+    }
+    const envelope = await response.json();
+    return { ok: envelope.code === 0 && envelope.data?.recorded === true, status: response.status };
+  } catch {
+    return { ok: false, error: "request_failed" };
+  }
+}
+
 // `terminal.activity` was removed at the source (2026-10-07).
 //
 // The reporter counted PTY chunks/lines/bytes and posted a summary every 2 s

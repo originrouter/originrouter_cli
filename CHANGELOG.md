@@ -3,6 +3,43 @@
 All notable changes to OriginRouter CLI will be documented here. The project
 uses Semantic Versioning and follows the Keep a Changelog structure.
 
+## 0.7.3 - 2026-12-14
+
+### Added
+
+- **Agent attachments.** Compatible versions of the OriginRouter App can
+  send images to supported Claude Code, Codex and Antigravity sessions and
+  open images from their transcripts. Remote attachment transfers are
+  encrypted and access is scoped to the conversation.
+- **Session and device usage.** The daemon indexes token usage from local
+  Claude Code, Codex and Antigravity logs. The App can show per-session
+  totals and device breakdowns by agent, model and workspace. In connected
+  mode, supported servers receive daily aggregates by agent and model for
+  offline device views. The daily sync payload contains no transcript text
+  or workspace paths.
+- **Antigravity device budgets.** Device budget snapshots and per-agent
+  limits now include Antigravity alongside Claude Code and Codex.
+
+### Changed
+
+- **Long session history loads on demand.** Compatible App versions receive
+  a preview for oversized messages and can fetch the complete body in
+  chunks. History pages are capped by size and keep a continuous cursor.
+
+### Fixed
+
+- Session state stays accurate while Claude Code, Codex or Antigravity have
+  background tasks or subagents still running. Stale terminal redraws and
+  intermediate completion events no longer end an active turn prematurely.
+- Codex resume finds older native transcripts across date boundaries and
+  preserves the selected provider. Codex command and file-change approval
+  events now map to the matching native requests.
+- Antigravity resume restores pending work, keeps foreground and background
+  subagents attached to their parent, and matches approval and tool results
+  more reliably across terminal redraws.
+- On Windows, supported npm command shims resolve to their Node entry
+  points directly, preserving arguments when launching managed agents.
+
 ## 0.7.2 - 2026-12-08
 
 ### Added

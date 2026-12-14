@@ -348,6 +348,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     sessionManager: ctx.sessionManager,
     auditStore,
     agentBudgetStore,
+    usageIndexer: ctx.usageIndexer || null,
     runtimeTaskStore: ctx.runtimeTaskStore || null,
     runtimeSupervisor: ctx.runtimeSupervisor || null,
     scheduledTaskScheduler: ctx.scheduledTaskScheduler || null,
@@ -1715,8 +1716,20 @@ async function dispatch(ctx, req, res) {
       }
     }
 
+    if (req.method === "GET" && pathname === "/agent/local/usage/device") {
+      if (!ctx.usageIndexer) return sendError(res, 404, "Device usage unavailable");
+      try {
+        const filters = Object.fromEntries(["days", "agent", "origin"]
+          .filter((key) => url.searchParams.has(key)).map((key) => [key, url.searchParams.get(key)]));
+        return sendOk(res, ctx.usageIndexer.deviceUsage(filters));
+      } catch (error) {
+        if (error.statusCode === 400) return sendError(res, 400, "Invalid usage filter");
+        return sendError(res, 500, "Device usage unavailable");
+      }
+    }
+
     const localAgentMatch = pathname.match(
-      /^\/agent\/local\/sessions\/([^/]+)\/(update|unregister|events|observation|commands|snapshot|history|audit|message|command|interrupt|stop|interaction|mode|model|effort|autonomy)$/,
+      /^\/agent\/local\/sessions\/([^/]+)\/(update|unregister|events|observation|commands|snapshot|history|audit|message|command|interrupt|stop|interaction|mode|model|effort|autonomy|usage)$/,
     );
     if (localAgentMatch) {
       const sessionId = decodeURIComponent(localAgentMatch[1]);
@@ -1736,6 +1749,10 @@ async function dispatch(ctx, req, res) {
         });
       }
       try {
+        if (req.method === "GET" && action === "usage") {
+          const usage = await ctx.usageIndexer?.sessionUsage(sessionId, url.searchParams.get("agent"));
+          return usage ? sendOk(res, usage) : sendError(res, 404, "Session usage unavailable");
+        }
         if (req.method === "GET" && action === "snapshot") {
           return sendOk(res, ctx.externalAgentRegistry.controlSnapshot(sessionId));
         }
