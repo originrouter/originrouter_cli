@@ -14,8 +14,11 @@ test("Windows elevated service wrapper forwards install and uninstall failures",
   writeFileSync(cliPath, `require('node:fs').writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify(process.argv.slice(2))); process.exitCode = 23;`);
   // Exercise real Windows PowerShell process/argument handling without
   // asking CI to approve a UAC prompt. Elevation is tested on the user PC.
+  const stateDir = join(root, "State 中文 O'Brien & test");
+  const workingDirectory = join(root, "Home 中文 O'Brien");
+  const targetUser = "DESKTOP\\Test User";
   for (const action of ["install", "uninstall"]) {
-    const command = buildWindowsElevationCommand({ nodePath: process.execPath, cliPath, action }).replace(" -Verb RunAs", "");
+    const command = buildWindowsElevationCommand({ nodePath: process.execPath, cliPath, action, stateDir, workingDirectory, targetUser }).replace(" -Verb RunAs", "");
     let status = 0;
     try {
       execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")], { timeout: 15_000, stdio: "pipe" });
@@ -23,6 +26,11 @@ test("Windows elevated service wrapper forwards install and uninstall failures",
       status = error.status;
     }
     assert.equal(status, 23);
-    assert.deepEqual(JSON.parse(readFileSync(resultPath, "utf8")), ["service", action, "--originrouter-elevated"]);
+    assert.deepEqual(JSON.parse(readFileSync(resultPath, "utf8")), [
+      "service", action, "--originrouter-elevated",
+      "--originrouter-service-home", stateDir,
+      "--originrouter-target-user", targetUser,
+      "--originrouter-working-directory", workingDirectory,
+    ]);
   }
 });
