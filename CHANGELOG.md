@@ -3,6 +3,44 @@
 All notable changes to OriginRouter CLI will be documented here. The project
 uses Semantic Versioning and follows the Keep a Changelog structure.
 
+## 0.8.0 - 2026-12-15
+
+### Added
+
+- **Windows background service supervision.** The scheduled task starts a
+  supervisor that refreshes PATH when it starts the daemon, rotates daemon
+  logs and limits rapid restart attempts.
+- **Daemon network proxy support.** The daemon uses the selected HTTP(S)
+  proxy for outbound HTTP and relay WebSocket connections. Local API traffic
+  stays direct, and `originrouter doctor` displays the proxy with credentials
+  masked.
+- **PowerShell execution policy diagnostics.** `originrouter doctor` reports
+  when Windows blocks local scripts and identifies restrictions enforced by
+  Group Policy. A restrictive execution policy is a warning.
+
+### Changed
+
+- The Unix installer and `originrouter setup` reject `sudo` to keep the CLI
+  installation and background service under the invoking user's account.
+  On Linux, `originrouter doctor` warns when the user service is configured
+  to stop after logout because systemd lingering is disabled.
+
+### Fixed
+
+- The Windows installer uses executable commands such as `npm.cmd`, so
+  installation can proceed under `Restricted` execution policy. Setup runs
+  the optional Antigravity installer with a process-scoped policy override.
+- Windows PowerShell completion checks execution policy before writing a
+  profile. Interactive setup asks for consent before changing the current
+  user's policy. Explicit completion installs support `--force` to write the
+  profile even when scripts are blocked.
+- Windows scheduled task registration preserves the original user's security
+  identifier when elevation is needed. Background process checks also verify
+  process identity to avoid treating a reused PID as the service.
+- State and credential files use atomic writes, with retries for transient
+  Windows rename errors. The daemon writes heartbeat state less often to
+  reduce file contention during active sessions.
+
 ## 0.7.3 - 2026-12-14
 
 ### Added

@@ -20,6 +20,7 @@ import { ProxyManager } from "../proxy/manager.js";
 import { ensureStateDir } from "../persistence/state.js";
 import { isInstalled as isProxyInstalled, LITELLM_VERSION } from "../proxy/litellm.js";
 import { detectShell, installCompletion, printCompletionActivationHint } from "./completion.js";
+import { enableCurrentUserRemoteSignedPolicy, readWindowsPowerShellPolicy } from "../utils/windowsPowerShellPolicy.js";
 import {
   ensureManagedPython,
   managedPythonStatus,
@@ -43,7 +44,7 @@ export const AGENT_INSTALLERS = Object.freeze({
     linux: { kind: "shell", command: "curl -fsSL https://antigravity.google/cli/install.sh | bash", display: "curl -fsSL https://antigravity.google/cli/install.sh | bash" },
     win32: {
       kind: "powershell", display: "irm https://antigravity.google/cli/install.ps1 | iex",
-      args: ["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $p=if($env:HTTPS_PROXY){$env:HTTPS_PROXY}else{$env:HTTP_PROXY}; if($p -match '^https?://'){[Net.WebRequest]::DefaultWebProxy=[Net.WebProxy]::new($p)}; irm https://antigravity.google/cli/install.ps1 | iex"],
+      args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference='Stop'; $p=if($env:HTTPS_PROXY){$env:HTTPS_PROXY}else{$env:HTTP_PROXY}; if($p -match '^https?://'){[Net.WebRequest]::DefaultWebProxy=[Net.WebProxy]::new($p)}; irm https://antigravity.google/cli/install.ps1 | iex"],
     },
   },
   claude: {
@@ -137,6 +138,32 @@ async function ask(rl, question, defaultValue = true) {
   const answer = (await rl.question(`${question}${suffix}`)).trim().toLowerCase();
   if (!answer) return defaultValue;
   return answer === "y" || answer === "yes";
+}
+
+async function confirmPowerShellCompletion(rl) {
+  const policy = readWindowsPowerShellPolicy();
+  if (!policy.blocksLocalScripts) return true;
+  if (policy.gpoLocked) {
+    console.log(`! Skipped PowerShell tab completion: execution policy is locked by Windows Group Policy (${policy.effective}).`);
+    console.log("  All `originrouter` commands work normally without tab completion.");
+    return false;
+  }
+
+  console.log(`! PowerShell tab completion needs local scripts, but the current execution policy is ${policy.effective}.`);
+  console.log("  Writing to your PowerShell profile without allowing local scripts would show a red security error on every new terminal.");
+  const allowed = await ask(rl, "Allow local PowerShell scripts for your user (`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`) so tab completion can load?", false);
+  if (allowed) {
+    const { ok, error } = enableCurrentUserRemoteSignedPolicy();
+    if (ok) return true;
+    console.log("! Skipped PowerShell tab completion: could not enable RemoteSigned for your user.");
+    if (error) console.log(`  ${error.replaceAll("\n", "\n  ")}`);
+  } else {
+    console.log("! Skipped PowerShell tab completion so future terminals do not show execution policy errors.");
+  }
+  console.log("  To enable it later:");
+  console.log("    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned");
+  console.log("    originrouter completion install --shell powershell");
+  return false;
 }
 
 function installerFor(agent, currentPlatform) {
@@ -466,7 +493,8 @@ export async function handleSetupCommand(args = []) {
 
     if (!dryRun && !nonInteractive) {
       const shell = detectShell();
-      if (shell && await ask(rl, `Configure OriginRouter shell completion for ${shell}?`, false)) {
+      if (shell && await ask(rl, `Configure OriginRouter shell completion for ${shell}?`, false) &&
+          (shell !== "powershell" || currentPlatform !== "win32" || await confirmPowerShellCompletion(rl))) {
         try {
           const result = installCompletion(shell);
           console.log(result.changed

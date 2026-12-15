@@ -12,7 +12,7 @@ Usage:
   originrouter upgrade [status|check|install|repair|rollback] [--force] [--repair] [--json]
                                       Alias for update (--force stops active agents and reopens background sessions)
   originrouter completion bash|zsh|fish|powershell
-  originrouter completion install [--shell <shell>] [--dry-run]
+  originrouter completion install [--shell <shell>] [--dry-run] [--force]
   originrouter completion uninstall [--shell <shell>] [--dry-run]
   originrouter status
   originrouter doctor [provider <name>]

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,14 +53,37 @@ test("npm installer commands are displayed accurately", () => {
   );
 });
 
+test("agy uses a process-level PowerShell policy on Windows", () => {
+  const { args } = AGENT_INSTALLERS.agy.win32;
+  const policyFlag = args.indexOf("-ExecutionPolicy");
+  assert.ok(policyFlag >= 0 && policyFlag < args.indexOf("-Command"));
+  assert.equal(args[policyFlag + 1], "Bypass");
+});
+
+test("the Windows installer avoids script shims and keeps execution policy changes opt-in", () => {
+  const installer = readFileSync(new URL("../scripts/install.ps1", import.meta.url), "utf8");
+  assert.doesNotMatch(installer, /&\s+npm(?:\s|$)/i);
+  assert.doesNotMatch(installer, /&\s+(?:node|npx|claude|codex)(?:\s|$)/i);
+  assert.match(installer, /catch\s*\[System\.Management\.Automation\.PSSecurityException\]/);
+
+  const resolver = installer.match(/^function Resolve-Executable\b[\s\S]*?^}/m)?.[0];
+  assert.match(resolver, /Get-Command[^\r\n]*-CommandType Application[^\r\n]*[\s\S]*\$fallback = Get-Command/);
+  assert.match(resolver, /\$source\) -ieq "\.ps1"\) \{[\s\S]*?return \$null\s*\}/);
+
+  const executableBody = installer
+    .replace(/^    \$policyErrorMessage = @'\r?\n[\s\S]*?^'@\r?$/m, "")
+    .replace(/^\s*Write-Host '    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned'\r?$/m, "");
+  assert.doesNotMatch(executableBody, /\bSet-ExecutionPolicy\b/i);
+});
+
 test("agent path refresh keeps the parent path and adds user-level bins", async () => {
   const environment = { HOME: "/tmp/originrouter-test-home", PATH: "/test/bin" };
   const refreshed = await refreshAgentPath({ env: environment, platformName: "linux" });
 
   assert.equal(refreshed.at(-1), "/test/bin");
   assert.equal(environment.PATH, refreshed.join(":"));
-  assert.ok(refreshed.includes("/tmp/originrouter-test-home/.local/bin"));
-  assert.ok(refreshed.includes("/tmp/originrouter-test-home/.npm-global/bin"));
+  assert.ok(refreshed.includes(join(environment.HOME, ".local", "bin")));
+  assert.ok(refreshed.includes(join(environment.HOME, ".npm-global", "bin")));
 });
 
 test('noninteractive setup installs agy only after explicit opt-in', () => {

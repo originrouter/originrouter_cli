@@ -24,6 +24,7 @@ assert.deepEqual(getCompletionCandidates(["claude", "--originrouter-autonomy", "
 assert(getCompletionCandidates(["history", "--a"]).includes("--agent"));
 assert(getCompletionCandidates(["completion", "p"]).includes("powershell"));
 assert.deepEqual(getCompletionCandidates(["completion", "install", "--shell", "f"]), ["fish"]);
+assert(getCompletionCandidates(["completion", "install", "--f"]).includes("--force"));
 assert(getCompletionCandidates(["-"]).includes("--mode"));
 assert.deepEqual(getCompletionCandidates(["--coordinator", "c"]), ["claude", "codex"]);
 assert(getCompletionCandidates(["--mode", "p"]).includes("plan-build-verify"));
@@ -156,13 +157,54 @@ try {
 const winHome = mkdtempSync(join(tmpdir(), "originrouter-completion-win-"));
 try {
   const env = { USERPROFILE: winHome };
-  const installed = installCompletion("powershell", { env, platformName: "win32" });
+  const options = { env, platformName: "win32" };
+  const ps7Profile = join(winHome, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
+  const ps5Profile = join(winHome, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
+  const restricted = { applicable: true, effective: "Restricted", blocksLocalScripts: true, gpoLocked: false };
+  const policyCheck = (params) => {
+    assert.deepEqual(params, { currentPlatform: "win32" });
+    return restricted;
+  };
+  const blocked = installCompletion("powershell", { ...options, policyCheck });
+  assert.deepEqual(blocked, {
+    shell: "powershell", kind: "profile", file: ps7Profile, changed: false,
+    reason: "blocked-by-execution-policy", policy: restricted, additionalTargets: [],
+  });
+  assert.equal(existsSync(join(winHome, "Documents")), false);
+
+  const existingProfile = "# my existing profile\n";
+  mkdirSync(join(winHome, "Documents", "WindowsPowerShell"), { recursive: true });
+  writeFileSync(ps5Profile, existingProfile);
+  const blockedByGpo = installCompletion("powershell", {
+    ...options, policyCheck: () => ({ ...restricted, gpoLocked: true }),
+  });
+  assert.equal(blockedByGpo.reason, "blocked-by-gpo");
+  assert.equal(blockedByGpo.changed, false);
+  assert.equal(readFileSync(ps5Profile, "utf8"), existingProfile);
+  assert.equal(existsSync(ps7Profile), false);
+
+  const dryRun = installCompletion("powershell", {
+    ...options, dryRun: true, policyCheck: () => assert.fail("dry run probed execution policy"),
+  });
+  assert.equal(dryRun.dryRun, true);
+  assert.equal(existsSync(ps7Profile), false);
+  assert.equal(readFileSync(ps5Profile, "utf8"), existingProfile);
+
+  const forced = installCompletion("powershell", { ...options, policyCheck, allowBlockedPolicy: true });
+  assert.equal(forced.changed, true);
+  assert.match(readFileSync(ps7Profile, "utf8"), /originrouter completion powershell/);
+  assert.match(readFileSync(ps5Profile, "utf8"), /originrouter completion powershell/);
+  uninstallCompletion("powershell", options);
+
+  const allowedOptions = {
+    ...options,
+    policyCheck: () => ({ ...restricted, effective: "RemoteSigned", blocksLocalScripts: false }),
+  };
+  const installed = installCompletion("powershell", allowedOptions);
   assert.equal(installed.changed, true);
   assert.equal(installed.reason, undefined);
   assert.equal(installed.additionalTargets.length, 1, "Windows must also target the other PowerShell profile");
 
-  const ps7Profile = join(winHome, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
-  const ps5Profile = join(winHome, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
   for (const file of [ps7Profile, ps5Profile]) {
     const content = readFileSync(file, "utf8");
     assert.match(content, /originrouter completion powershell/, `no completion block in ${file}`);
@@ -170,7 +212,7 @@ try {
   }
 
   // Re-installing must be a no-op on both, not a duplicate append.
-  const again = installCompletion("powershell", { env, platformName: "win32" });
+  const again = installCompletion("powershell", allowedOptions);
   assert.equal(again.reason, "already-installed");
   assert.equal(again.additionalTargets[0].reason, "already-installed");
   assert.equal(readFileSync(ps5Profile, "utf8").split("# >>> originrouter completion >>>").length - 1, 1);

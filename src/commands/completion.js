@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { readConfig } from "../persistence/state.js";
+import { readWindowsPowerShellPolicy } from "../utils/windowsPowerShellPolicy.js";
 import {
   COMPLETION_VALUES,
   VALUE_FLAGS,
@@ -405,8 +406,26 @@ function installOne(target, shell, { dryRun, force = false }) {
   return { ...target, changed: true, repaired: state === "damaged" };
 }
 
-export function installCompletion(shell = detectShell(), { env = process.env, platformName = process.platform, dryRun = false } = {}) {
+export function installCompletion(shell = detectShell(), {
+  env = process.env,
+  platformName = process.platform,
+  dryRun = false,
+  policyCheck = readWindowsPowerShellPolicy,
+  allowBlockedPolicy = false,
+} = {}) {
   const targets = completionTargets(shell, { env, platformName });
+  if (shell === "powershell" && platformName === "win32" && !dryRun && !allowBlockedPolicy) {
+    const policy = policyCheck({ currentPlatform: platformName });
+    if (policy?.blocksLocalScripts) {
+      return {
+        ...targets[0],
+        changed: false,
+        reason: policy.gpoLocked ? "blocked-by-gpo" : "blocked-by-execution-policy",
+        policy,
+        additionalTargets: [],
+      };
+    }
+  }
   const results = targets.map((target) => installOne(target, shell, { dryRun }));
   // The primary target drives the report. On Windows a second profile is
   // written for the other PowerShell; it is reported so the person can see
@@ -506,9 +525,29 @@ export function handleCompletionCommand(args = []) {
   }
   shell ||= detectShell();
   if (!shell) throw new Error("Unable to detect the current shell. Specify --shell zsh|bash|fish|powershell.");
+  const dryRun = args.includes("--dry-run");
   const result = action === "install"
-    ? installCompletion(shell, { dryRun: args.includes("--dry-run") })
-    : uninstallCompletion(shell, { dryRun: args.includes("--dry-run") });
+    ? installCompletion(shell, { dryRun, allowBlockedPolicy: args.includes("--force") })
+    : uninstallCompletion(shell, { dryRun });
+  if (result.reason === "blocked-by-gpo") {
+    console.error(`✗ Skipped PowerShell completion: execution policy is locked to ${result.policy.effective} by Windows Group Policy.
+  Writing to your PowerShell profile would show a red security error on every new terminal, and Group Policy prevents changing it locally.
+  All \`originrouter\` commands continue to work normally without tab completion.`);
+    process.exitCode = 1;
+    return;
+  }
+  if (result.reason === "blocked-by-execution-policy") {
+    console.error(`✗ Skipped PowerShell completion: execution policy is ${result.policy.effective}.
+  Writing to your PowerShell profile now would show a red security error every time you open a new PowerShell window.
+
+  Allow local scripts for your user, then run completion install again:
+    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+    originrouter completion install --shell powershell
+
+  (To write the profile anyway, pass \`--force\`.)`);
+    process.exitCode = 1;
+    return;
+  }
   if (result.reason === "already-installed") console.log("Shell completion is already configured for " + shell + ": " + result.file);
   else if (result.reason === "not-installed") console.log("No OriginRouter completion was found for " + shell + ": " + result.file);
   else if (result.reason === "not-managed") console.log("The completion target is not managed by OriginRouter: " + result.file);

@@ -396,7 +396,7 @@ export const COMMAND_CATALOG = [
     valuesFor: { "(positional)": SHELLS, "--shell": SHELLS },
     children: [
       leaf("install", "Install completion into the shell profile", {
-        options: ["--shell", "--dry-run"],
+        options: ["--shell", "--dry-run", "--force"],
         valuesFor: { "--shell": SHELLS },
       }),
       leaf("uninstall", "Remove managed completion from the shell profile", {

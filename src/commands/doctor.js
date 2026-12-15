@@ -26,6 +26,7 @@ import {
   detectWindowsGitBash,
   verifyPackageIntegrity,
 } from "../utils/installIntegrity.js";
+import { readWindowsPowerShellPolicy } from "../utils/windowsPowerShellPolicy.js";
 import { getAgentRoutes, getRoutes } from "../config/routes.js";
 import {
   DEFAULT_ORIGINROUTER_CONTROL_BASE_URL,
@@ -73,7 +74,7 @@ export async function runDoctor(options = {}) {
     ..._checkLinuxUserLinger(),
     _checkNetworkProxy(),
     _checkRuntimeIntegrity(),
-    ...(process.platform === "win32" ? [_checkWindowsGitBash()] : []),
+    ...(process.platform === "win32" ? [_checkWindowsGitBash(), _checkWindowsPowerShellPolicy()] : []),
     _checkDuplicateInstalls(),
     _checkRoutesConfig(config),
     await _checkReachable(`${suretyBaseUrl}/healthz`, "Surety", timeoutMs),
@@ -315,6 +316,31 @@ function _checkWindowsGitBash() {
   };
 }
 
+export function _checkWindowsPowerShellPolicy(policyReader = readWindowsPowerShellPolicy) {
+  const policy = policyReader();
+  const name = "PowerShell scripts";
+  if (!policy.applicable || policy.effective === null) {
+    return { name, status: "skip", detail: "could not inspect PowerShell execution policy" };
+  }
+  if (!policy.blocksLocalScripts) {
+    return { name, status: "pass", detail: `${policy.effective} (local scripts allowed)` };
+  }
+  if (policy.gpoLocked) {
+    return {
+      name,
+      status: "warn",
+      detail: `${policy.effective} (managed by Windows Group Policy — originrouter works, but bare npm/claude/codex and PowerShell tab completion are blocked)`,
+      next: "Use `originrouter claude`, `originrouter codex`, or `.cmd` shims (`npm.cmd`, `claude.cmd`, `codex.cmd`).",
+    };
+  }
+  return {
+    name,
+    status: "warn",
+    detail: `${policy.effective} (originrouter works, but bare npm/claude/codex and PowerShell tab completion are blocked)`,
+    next: "Optional: run `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned` in PowerShell, or use `originrouter claude` / `npm.cmd`.",
+  };
+}
+
 function _checkDuplicateInstalls() {
   const result = detectDuplicateOriginRouterInstalls();
   if (!result.duplicate) {
@@ -324,11 +350,12 @@ function _checkDuplicateInstalls() {
       detail: result.active ? `single active command (${result.active})` : "no conflicting copies on PATH",
     };
   }
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   return {
     name: "CLI installations",
     status: "warn",
     detail: `multiple originrouter binaries found on PATH: ${result.installations.join(", ")}`,
-    next: "Remove the legacy global npm copy (`npm uninstall --global @originrouter/cli`) so the managed installation takes precedence.",
+    next: `Remove the legacy global npm copy (\`${npm} uninstall --global @originrouter/cli\`) so the managed installation takes precedence.`,
   };
 }
 

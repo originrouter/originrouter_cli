@@ -189,15 +189,51 @@ function Read-WebFileWithProgress([string]$Url, [string]$OutPath, [string]$Activ
 }
 
 function Resolve-Executable([string]$CommandName) {
-    $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue
-    if ($null -eq $cmd) { return $null }
-    $source = $cmd.Source
-    $ext = [System.IO.Path]::GetExtension($source)
-    if ($ext -ne ".cmd" -and $ext -ne ".exe") {
-        $candidate = Join-Path (Split-Path -Path $source -Parent) "$CommandName.cmd"
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    $ext = [System.IO.Path]::GetExtension($CommandName)
+    if ($ext -and ($ext -ieq ".exe" -or $ext -ieq ".cmd" -or $ext -ieq ".bat")) {
+        $direct = Get-Command -Name $CommandName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $direct) { return $direct.Source }
+        return $null
+    }
+    foreach ($suffix in @(".exe", ".cmd", ".bat")) {
+        $app = Get-Command -Name "$CommandName$suffix" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $app) { return $app.Source }
+    }
+    $fallback = Get-Command -Name $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $fallback) { return $null }
+    $source = $fallback.Source
+    if ($source -and [System.IO.Path]::GetExtension($source) -ieq ".ps1") {
+        $siblingCmd = Join-Path (Split-Path -Path $source -Parent) "$CommandName.cmd"
+        if (Test-Path -LiteralPath $siblingCmd) { return $siblingCmd }
+        return $null
     }
     return $source
+}
+
+function Write-PowerShellPolicyNoticeIfRestricted {
+    try {
+        $effective = Get-ExecutionPolicy
+        if ($effective -notin @("Restricted", "AllSigned", "Undefined")) { return }
+        $gpoLocked = Get-ExecutionPolicy -List | Where-Object {
+            $_.Scope -in @("MachinePolicy", "UserPolicy") -and $_.ExecutionPolicy -in @("Restricted", "AllSigned")
+        }
+    } catch {
+        return
+    }
+
+    if ($gpoLocked) {
+        Write-Host "! Note: Windows PowerShell execution policy is restricted by organization Group Policy ($effective)."
+    } else {
+        Write-Host "! Note: Windows PowerShell execution policy is currently $effective."
+    }
+    Write-Host '  `originrouter`, `originrouter claude`, `originrouter codex`, and the background service already work normally.'
+    if ($gpoLocked) {
+        Write-Host '  If you need to invoke npm or agent CLIs directly outside OriginRouter, add `.cmd` (for example: `npm.cmd`, `claude.cmd`, `codex.cmd`).'
+    } else {
+        Write-Host '  Only bare PowerShell commands (`npm`, `claude`, `codex`) and PowerShell tab completion are blocked by Windows.'
+        Write-Host ('  Optional {0} allow local scripts for your user:' -f [char]0x2014)
+        Write-Host '    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned'
+    }
 }
 
 function Stop-PreviousOriginRouterService {
@@ -325,14 +361,16 @@ function Invoke-WithSpinner {
 }
 
 function Test-NodeUsable {
-    $node = Get-Command node -ErrorAction SilentlyContinue
-    if ($null -eq $node) { return $false }
-    $versionText = (& node --version).Trim()
+    $nodePath = Resolve-Executable "node"
+    if ($null -eq $nodePath) { return $false }
+    $versionText = (& $nodePath --version 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $versionText) { return $false }
     $majorText = $versionText.TrimStart("v").Split(".")[0]
     $major = 0
     if (-not [int]::TryParse($majorText, [ref]$major) -or $major -lt $MinimumNodeMajor) { return $false }
-    if ($null -eq (Get-Command npm -ErrorAction SilentlyContinue)) { return $false }
-    & npm --version *> $null
+    $npmPath = Resolve-Executable "npm"
+    if ($null -eq $npmPath) { return $false }
+    & $npmPath --version *> $null
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -423,7 +461,8 @@ if (-not (Test-NodeUsable)) {
     }
 }
 
-$nodeVersionText = (& node --version).Trim()
+$nodeCommand = Resolve-Executable "node"
+$nodeVersionText = (& $nodeCommand --version).Trim()
 
 $mutex = New-Object System.Threading.Mutex($false, "Local\OriginRouterInstaller")
 if (-not $mutex.WaitOne(0)) {
@@ -466,11 +505,19 @@ try {
     $existing = Get-Command originrouter -ErrorAction SilentlyContinue
     $existingPath = $null
     if ($null -ne $existing) { $existingPath = Resolve-Executable "originrouter" }
-    $globalPackage = Join-Path ((& npm root --global).Trim()) "@originrouter\cli"
+    $npmCommand = Resolve-Executable "npm"
+    if ($null -eq $npmCommand) {
+        throw "Could not find an npm executable (npm.exe, npm.cmd, or npm.bat)."
+    }
+    $npmGlobalRoot = (& $npmCommand root --global | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $npmGlobalRoot) {
+        throw "Could not determine the global npm directory using $npmCommand."
+    }
+    $globalPackage = Join-Path $npmGlobalRoot "@originrouter\cli"
     if (Test-Path -LiteralPath $globalPackage) {
         $packageItem = Get-Item -LiteralPath $globalPackage -Force
         if ($null -ne $packageItem.LinkType) {
-            throw "A repository-linked OriginRouter installation was found at $globalPackage. Run npm unlink --global @originrouter/cli before using the official installer."
+            throw "A repository-linked OriginRouter installation was found at $globalPackage. Run npm.cmd unlink --global @originrouter/cli before using the official installer."
         }
     }
 
@@ -493,6 +540,7 @@ try {
         } else {
             Write-Host "Would run: originrouter setup --dry-run"
         }
+        Write-PowerShellPolicyNoticeIfRestricted
         exit 0
     }
 
@@ -501,7 +549,6 @@ try {
     $stagingDir = $null
 
     try {
-        $npmCommand = Resolve-Executable "npm"
         $installExit = 1
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             $stagingDir = Join-Path $managedVersionsDir (".staging-$safeRelease-$PID-$attempt-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -539,7 +586,7 @@ try {
         if (-not (Test-Path -LiteralPath $commitScript)) {
             throw "Staged OriginRouter package is missing commitManagedSlot.js."
         }
-        $activatedVersion = (& node $commitScript --managed-root $managedRoot --staging-dir $stagingDir --expected-version $Release).Trim()
+        $activatedVersion = (& $nodeCommand $commitScript --managed-root $managedRoot --staging-dir $stagingDir --expected-version $Release).Trim()
         if ($LASTEXITCODE -ne 0) {
             throw "Staged OriginRouter package failed pre-commit verification."
         }
@@ -589,11 +636,12 @@ try {
         } else {
             Write-Host "==> Note: an older OriginRouter command still exists at $globalPackage."
             Write-Host "    Your user PATH now prioritizes $managedBinDir; you can remove the old global npm copy with:"
-            Write-Host "    npm uninstall --global @originrouter/cli"
+            Write-Host "    npm.cmd uninstall --global @originrouter/cli"
         }
     }
 
     Write-Host "==> OriginRouter installation complete"
+    Write-PowerShellPolicyNoticeIfRestricted
 }
 finally {
     if ($installerPushedUserLocation) {
@@ -602,8 +650,23 @@ finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }
-}
-finally {
+} catch [System.Management.Automation.PSSecurityException] {
+    $policyErrorMessage = @'
+{0} Installation was blocked by Windows PowerShell execution policy.
+  Windows prevented a local `.ps1` script from running in this PowerShell session.
+
+  Option 1 (recommended {1} bypass for this install only, no system setting changed):
+    powershell -ExecutionPolicy Bypass -Command "irm https://originrouter.com/install.ps1 | iex"
+
+  Option 2 (allow local scripts for your user account, then re-run the installer):
+    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+    irm https://originrouter.com/install.ps1 | iex
+
+  If your organization locks PowerShell policies via Group Policy, Option 1 or running inside Command Prompt (cmd.exe) still works.
+'@
+    Write-Host ($policyErrorMessage -f [char]0x2717, [char]0x2014)
+    exit 1
+} finally {
     # irm | iex executes inside the caller's PowerShell. Restore its state
     # after our children have finished rather than leaving stale OS settings.
     foreach ($proxyKey in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')) {
