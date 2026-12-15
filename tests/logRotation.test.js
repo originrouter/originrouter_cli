@@ -23,7 +23,7 @@ test("10 MiB rotation retains one backup and skips missing or small files", (t) 
   assert.equal(existsSync(path), false);
 });
 
-test("launchd and systemd can keep appending through the original log descriptor", (t) => {
+test("launchd and systemd can keep appending through the original log descriptor", { skip: process.platform === "win32" }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "originrouter-open-log-"));
   const path = join(dir, "daemon.err.log");
   const fd = openSync(path, "a");

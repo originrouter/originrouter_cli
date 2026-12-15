@@ -9,7 +9,7 @@ export function rotateLogFileIfNeeded(logPath, { maxBytes = MAX_LOG_BYTES, openF
   try {
     const log = statSync(logPath);
     if (log.size < maxBytes) return { rotated: false };
-    const output = openFd === undefined ? null : fstatSync(openFd);
+    const output = process.platform !== "win32" && openFd !== undefined ? fstatSync(openFd) : null;
     if (output?.dev === log.dev && output.ino === log.ino) {
       // launchd and systemd open the log before entering the daemon. Keep
       // that descriptor attached to the current log on automatic restarts.
