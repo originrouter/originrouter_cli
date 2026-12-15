@@ -1,11 +1,10 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { join, resolve, sep } from "node:path";
@@ -82,11 +81,7 @@ function writeRecord(stateDir, record) {
     created_at: record.created_at,
   };
   const path = keyPath(stateDir, record.session_id);
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${canonicalJson(value)}\n`, { mode: FILE_MODE });
-  chmodSync(temporary, FILE_MODE);
-  renameSync(temporary, path);
-  chmodSync(path, FILE_MODE);
+  atomicWriteFileSync(path, canonicalJson(value) + "\n", { mode: FILE_MODE });
   return value;
 }
 

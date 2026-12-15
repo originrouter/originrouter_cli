@@ -7,6 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 //   WSS  /relay/v1/devices/{device_id}/ws
 //   POST /relay/v1/messages
 
+const DEFAULT_POST_TIMEOUT_MS = 15_000;
+const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+
 /**
  * The bearer a request is sent with.
  *
@@ -46,17 +49,23 @@ export async function postJson(url, body, options = {}) {
       headers.Authorization = `Bearer ${token}`;
     }
   }
+  const timeoutMs = Math.max(1_000, Number(options.timeoutMs) || DEFAULT_POST_TIMEOUT_MS);
+  const signal = options.signal || AbortSignal.timeout(timeoutMs);
   const response = await fetch(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    signal,
   });
 
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
 
-  return response.json().catch(() => ({}));
+  return response.json().catch((error) => {
+    if (signal.aborted) throw signal.reason ?? error;
+    return {};
+  });
 }
 
 export class RelayClient {
@@ -66,6 +75,7 @@ export class RelayClient {
     authToken = null,
     proofProvider = null,
     authTokenProvider = null,
+    handshakeTimeoutMs = DEFAULT_WS_HANDSHAKE_TIMEOUT_MS,
     heartbeatIntervalMs = 15_000,
     heartbeatTimeoutMs = 45_000,
     e2eeAckTimeoutMs = 30_000,
@@ -81,6 +91,7 @@ export class RelayClient {
     // Where the bearer is asked for, when it has to be fresh at the moment
     // the request is sent. See [_resolveAuthToken].
     this.authTokenProvider = authTokenProvider;
+    this.handshakeTimeoutMs = handshakeTimeoutMs;
     this.heartbeatIntervalMs = Math.max(10, Number(heartbeatIntervalMs) || 15_000);
     this.heartbeatTimeoutMs = Math.max(
       this.heartbeatIntervalMs * 2,
@@ -303,7 +314,7 @@ export class RelayClient {
       }
     }
     const connectedSocket = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, { headers });
+      const ws = new WebSocket(url, { headers, handshakeTimeout: this.handshakeTimeoutMs });
       let heartbeatTimer = null;
       let lastActivityAt = this.now();
       const markActivity = () => {

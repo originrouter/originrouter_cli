@@ -1,8 +1,7 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -13,7 +12,6 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { verifyPackageIntegrity } from "../utils/installIntegrity.js";
@@ -67,12 +65,7 @@ function readJsonFile(path) {
 }
 
 function atomicWriteFile(path, content, { mode = 0o644 } = {}) {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(temp, content, { mode });
-  try { chmodSync(temp, mode); } catch {}
-  renameSync(temp, path);
-  try { chmodSync(path, mode); } catch {}
+  atomicWriteFileSync(path, content, { mode, ensureDir: true });
 }
 
 function atomicSymlink(target, linkPath) {
@@ -275,9 +268,7 @@ export function ensureManagedBinShims(managedRoot, {
     const pkgRoot = activeSlotPackageRoot || resolveActiveSlotPackageRoot(managedRoot);
     const sourceWinService = pkgRoot ? join(pkgRoot, "bin", "originrouter-windows-service.js") : null;
     if (sourceWinService && existsSync(sourceWinService)) {
-      const temp = `${layout.windowsServiceLauncherPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      copyFileSync(sourceWinService, temp);
-      renameSync(temp, layout.windowsServiceLauncherPath);
+      atomicWriteFileSync(layout.windowsServiceLauncherPath, readFileSync(sourceWinService));
     }
   } else {
     atomicSymlink("launcher.cjs", layout.originrouterBinPath);

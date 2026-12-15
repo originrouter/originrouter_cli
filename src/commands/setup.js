@@ -15,7 +15,7 @@ import {
   verifyPackageIntegrity,
 } from "../utils/installIntegrity.js";
 import { buildUpdateInstallerEnv, healMissingPlatformPackages } from "../update/coordinator.js";
-import { handleServiceCommand, isServiceInstalled, waitForLocalApiReady } from "./service.js";
+import { assertNotRunningUnderSudo, handleServiceCommand, isServiceInstalled, waitForLocalApiReady } from "./service.js";
 import { ProxyManager } from "../proxy/manager.js";
 import { ensureStateDir } from "../persistence/state.js";
 import { isInstalled as isProxyInstalled, LITELLM_VERSION } from "../proxy/litellm.js";
@@ -229,6 +229,7 @@ function printSetupVerification(checks) {
 }
 
 export async function handleSetupCommand(args = []) {
+  assertNotRunningUnderSudo({ command: ["setup", ...args].join(" ") });
   const flags = new Set(args);
   const dryRun = flags.has("--dry-run");
   const verifyOnly = flags.has("--verify");

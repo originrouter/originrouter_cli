@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { platform } from "node:os";
 import { fileURLToPath } from "node:url";
 import { getStateDir } from "../../persistence/state.js";
-import { restrictDirectoryToCurrentUser } from "../../utils/windowsAcl.js";
+import { restrictDirectoryToCurrentUserOnce } from "../../utils/windowsAcl.js";
 import { CLAUDE_PERMISSION_TIMEOUT_MS } from "./hookServer.js";
 import {
   AGENT_INTERACTION_GRACE_MS,
@@ -227,7 +227,7 @@ export function generateClaudeHookSettings({
   try {
     chmodSync(path, 0o600);
   } catch {}
-  if (platform() === "win32") restrictDirectoryToCurrentUser(directory);
+  if (platform() === "win32") restrictDirectoryToCurrentUserOnce(directory);
   return path;
 }
 

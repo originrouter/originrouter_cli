@@ -1,5 +1,6 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, renameSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const ACTIVE_ACCOUNT_FILE = "active-account.json";
@@ -74,15 +75,11 @@ export function activateAccount(stateDir, accountScope) {
   const accountsDir = join(stateDir, "accounts", namespace);
   mkdirSync(accountsDir, { recursive: true, mode: 0o700 });
   const path = activeAccountPath(stateDir);
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, JSON.stringify({
+  atomicWriteFileSync(path, JSON.stringify({
     version: 1,
     accountScope: String(accountScope),
     namespace,
     updatedAt: new Date().toISOString(),
   }, null, 2), { mode: 0o600 });
-  chmodSync(temporary, 0o600);
-  renameSync(temporary, path);
-  chmodSync(path, 0o600);
   return accountsDir;
 }

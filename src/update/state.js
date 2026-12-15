@@ -1,14 +1,12 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import {
-  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -39,11 +37,7 @@ function fileMtimeMs(path) {
 }
 
 function atomicWriteJson(path, value) {
-  const temporary = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(temporary, 0o600);
-  renameSync(temporary, path);
-  chmodSync(path, 0o600);
+  atomicWriteFileSync(path, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
 }
 
 export function updateStatePath(stateDir) {

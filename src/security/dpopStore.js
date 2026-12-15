@@ -1,3 +1,4 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 // Where a CLI device's DPoP key lives, and what it is registered with.
 //
 // The key is private, so it is written with the same care as the rest of the
@@ -13,13 +14,10 @@
 
 import { OFFICIAL_RELAY_URLS } from "../constants.js";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -83,13 +81,7 @@ export function readDpopStore(stateDir, { accountScope, strict = false } = {}) {
 export function writeDpopStore(stateDir, store, { accountScope } = {}) {
   const path = dpopStorePath(stateDir, { accountScope });
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify({ ...store, version: STORE_VERSION }, null, 2)}\n`, {
-    mode: FILE_MODE,
-  });
-  chmodSync(temporary, FILE_MODE);
-  renameSync(temporary, path);
-  chmodSync(path, FILE_MODE);
+  atomicWriteFileSync(path, JSON.stringify({ ...store, version: STORE_VERSION }, null, 2) + "\n", { mode: FILE_MODE });
   return store;
 }
 

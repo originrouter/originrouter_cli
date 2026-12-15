@@ -19,7 +19,7 @@ import {
 } from "../runtime/authContract.js";
 import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
 import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
-import { isServiceInstalled, isServiceStoppedByUser } from "./service.js";
+import { checkLinuxSystemdLinger, isServiceInstalled, isServiceStoppedByUser } from "./service.js";
 import {
   detectDuplicateOriginRouterInstalls,
   detectWindowsGitBash,
@@ -69,6 +69,7 @@ export async function runDoctor(options = {}) {
     await _checkTokenVerify(stateDir),
     _checkCodingKeyShape(stateDir),
     _checkBackgroundService(stateDir),
+    ..._checkLinuxUserLinger(),
     _checkRuntimeIntegrity(),
     ...(process.platform === "win32" ? [_checkWindowsGitBash()] : []),
     _checkDuplicateInstalls(),
@@ -231,6 +232,19 @@ function _checkBackgroundService(stateDir) {
       : "installed but not running — device will appear offline in OriginRouter App",
     next: "Run `originrouter service start`.",
   };
+}
+
+function _checkLinuxUserLinger() {
+  if (process.platform !== "linux" || !isServiceInstalled()) return [];
+  const { enabled, username } = checkLinuxSystemdLinger();
+  if (enabled !== false) return [];
+  return [{
+    name: "Linux user linger",
+    status: "warn",
+    detail: "disabled for " + username + " — background service stops after SSH logout",
+    next: "Run " + String.fromCharCode(96) + "sudo loginctl enable-linger " + username + String.fromCharCode(96)
+      + " so this device stays online after logout.",
+  }];
 }
 
 function _checkRuntimeIntegrity() {

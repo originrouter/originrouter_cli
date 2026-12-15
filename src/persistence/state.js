@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { isIP } from "node:net";
 import { homedir, hostname, platform } from "node:os";
@@ -7,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import { VERSION } from "../constants.js";
 import { migrateLegacyConfig } from "../config/migration.js";
 import { activeAccountStateDir } from "./accounts.js";
-import { restrictDirectoryToCurrentUser } from "../utils/windowsAcl.js";
+import { restrictDirectoryToCurrentUserOnce } from "../utils/windowsAcl.js";
 
 export function getStateDir() {
   return process.env.ORIGINROUTER_HOME || join(homedir(), ".originrouter");
@@ -15,17 +16,26 @@ export function getStateDir() {
 
 export function ensureStateDir() {
   const root = getStateDir();
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const created = mkdirSync(root, { recursive: true, mode: 0o700 });
   mkdirSync(join(root, "logs"), { recursive: true, mode: 0o700 });
   // fs mode bits do nothing on Windows, so the state directory is hardened
   // through its ACL instead. Idempotent and best-effort: a directory that
   // refuses ACL edits (network home, restricted volume) must stay usable.
+  // Memoized per directory per process so hot-path config/state reads and
+  // WebSocket heartbeats never synchronously block the event loop on icacls.
   if (platform() === "win32") {
-    const applied = restrictDirectoryToCurrentUser(root);
-    if (!applied.ok && !warnedAboutStateDirAcl) {
-      warnedAboutStateDirAcl = true;
+    const applied = restrictDirectoryToCurrentUserOnce(root, {
+      force: created !== undefined,
+    });
+    if (!applied.ok && !warnedAboutStateDirAcl.has(root)) {
+      warnedAboutStateDirAcl.add(root);
+      const detail = applied.errorCode
+        ? `${applied.reason}, ${applied.errorCode}`
+        : Number.isInteger(applied.status)
+          ? `${applied.reason}, exit ${applied.status}`
+          : applied.reason;
       process.stderr.write(
-        `Warning: could not restrict permissions on ${root} (${applied.reason}). `
+        `Warning: could not restrict permissions on ${root} (${detail}). `
         + "Credentials and device keys stored there may be readable by other "
         + "accounts on this machine.\n",
       );
@@ -34,9 +44,9 @@ export function ensureStateDir() {
   return root;
 }
 
-// One warning per process; ensureStateDir is called on essentially every
-// command path and a repeated warning would bury real output.
-let warnedAboutStateDirAcl = false;
+// One warning per state directory per process; ensureStateDir is called on
+// essentially every command path and a repeated warning would bury real output.
+const warnedAboutStateDirAcl = new Set();
 
 // Everything readJson serves — daemon.state.json, proxy state, config — is
 // regenerable state, so a truncated write (crash mid-write, power loss; the
@@ -65,17 +75,7 @@ function readJson(path) {
 }
 
 function atomicWriteJson(path, value, { mode = null } = {}) {
-  const temporary = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    writeFileSync(temporary, JSON.stringify(value, null, 2), mode == null ? undefined : { mode });
-    if (mode != null) chmodSync(temporary, mode);
-    renameSync(temporary, path);
-    if (mode != null) chmodSync(path, mode);
-  } finally {
-    if (existsSync(temporary)) {
-      try { unlinkSync(temporary); } catch {}
-    }
-  }
+  atomicWriteFileSync(path, JSON.stringify(value, null, 2), { mode });
 }
 
 function writeJson(path, value) {
@@ -217,17 +217,23 @@ export function cliDeviceDisplayName(value) {
   return `${truncated} · CLI`;
 }
 
-export function defaultDeviceDisplayName({
-  platformName = platform(),
-  hostnameValue = hostname(),
-  env = process.env,
-  readText = (path) => readFileSync(path, "utf8"),
-  runCommand = (command, args) => execFileSync(command, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-    timeout: 1000,
-  }),
-} = {}) {
+let cachedDefaultDeviceDisplayName = null;
+
+export function defaultDeviceDisplayName(options = {}) {
+  const useCache = ["platformName", "hostnameValue", "env", "readText", "runCommand"]
+    .every((key) => options[key] === undefined);
+  if (useCache && cachedDefaultDeviceDisplayName !== null) return cachedDefaultDeviceDisplayName;
+  const {
+    platformName = platform(),
+    hostnameValue = hostname(),
+    env = process.env,
+    readText = (path) => readFileSync(path, "utf8"),
+    runCommand = (command, args) => execFileSync(command, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1000,
+    }),
+  } = options;
   const host = normalizedDeviceName(hostnameValue);
   let base = "";
   if (platformName === "darwin") {
@@ -243,7 +249,9 @@ export function defaultDeviceDisplayName({
   } else {
     base = host;
   }
-  return cliDeviceDisplayName(base);
+  const name = cliDeviceDisplayName(base);
+  if (useCache) cachedDefaultDeviceDisplayName = name;
+  return name;
 }
 
 export function updateDeviceDisplayName(
@@ -302,8 +310,8 @@ export function ensureDevice(defaultDeviceId) {
   return device;
 }
 
-export function writeDaemonState(state) {
-  writeJson(join(ensureStateDir(), "daemon.state.json"), {
+export function writeDaemonState(state, stateDir = ensureStateDir()) {
+  writeJson(join(stateDir, "daemon.state.json"), {
     version: VERSION,
     updatedAt: new Date().toISOString(),
     ...state,

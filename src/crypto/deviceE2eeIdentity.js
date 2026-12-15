@@ -1,3 +1,4 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import {
   createHash,
   createPrivateKey,
@@ -7,14 +8,11 @@ import {
   verify,
 } from "node:crypto";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -145,11 +143,7 @@ function publicValue(jwk) {
 
 function writePrivate(path, value) {
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${canonicalJson(value)}\n`, { mode: FILE_MODE });
-  chmodSync(temporary, FILE_MODE);
-  renameSync(temporary, path);
-  chmodSync(path, FILE_MODE);
+  atomicWriteFileSync(path, canonicalJson(value) + "\n", { mode: FILE_MODE });
 }
 
 function generateIdentity({ deviceId, epoch, keyVersion, previous = null, now = new Date(), signPrevious = true, source = "originrouter_cli" }) {

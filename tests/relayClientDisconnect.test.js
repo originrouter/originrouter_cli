@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 
-import { RelayClient } from "../src/relay/relayClient.js";
+import { postJson, RelayClient } from "../src/relay/relayClient.js";
 
 /**
  * A wrapper hands relaying to its daemon once the daemon connects. Its own
@@ -56,4 +57,23 @@ test("disconnect before any socket is a no-op", () => {
   const client = new RelayClient({ relayUrl: "http://127.0.0.1:1", deviceId: "cli-device" });
   client.disconnect();
   assert.equal(client._ws, null);
+});
+
+test("postJson aborts when a server leaves the request hanging", { timeout: 5_000 }, async (t) => {
+  const server = createServer(() => {});
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  await assert.rejects(postJson("http://127.0.0.1:" + server.address().port, {}, { timeoutMs: 100 }), {
+    name: "TimeoutError",
+  });
+});
+
+test("RelayClient defaults to a 15s WebSocket handshake timeout and accepts an override", () => {
+  const options = { relayUrl: "http://127.0.0.1:1", deviceId: "cli-device" };
+  assert.equal(new RelayClient(options).handshakeTimeoutMs, 15_000);
+  assert.equal(new RelayClient({ ...options, handshakeTimeoutMs: 80 }).handshakeTimeoutMs, 80);
 });

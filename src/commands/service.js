@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir, platform, userInfo } from "node:os";
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, platform, tmpdir, userInfo } from "node:os";
 import { dirname, join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
@@ -44,8 +44,26 @@ function clearServiceStoppedByUser(stateDir = getStateDir()) {
 
 function parseServiceArgs(args) {
   const dryRun = args.includes("--dry-run");
-  const rest = args.filter((arg) => arg !== "--dry-run");
-  return { action: rest[0], dryRun };
+  const rest = [];
+  const context = {};
+  const contextFlags = new Map([
+    ["--originrouter-service-home", "stateDir"],
+    ["--originrouter-target-user", "targetUser"],
+    ["--originrouter-working-directory", "workingDirectory"],
+    ["--originrouter-environment-path", "environmentPath"],
+  ]);
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const key = contextFlags.get(arg);
+    if (key) {
+      const value = args[++index];
+      if (!value || value.startsWith("--")) throw new Error("Missing value for " + arg);
+      context[key] = value;
+    } else if (arg !== "--dry-run" && arg !== ELEVATION_FLAG) {
+      rest.push(arg);
+    }
+  }
+  return { action: rest[0], dryRun, ...context };
 }
 
 function ensureDir(path) {
@@ -58,7 +76,7 @@ function cliEntryPath() {
 
 function logPaths() {
   const stateDir = getStateDir();
-  const logsDir = join(stateDir, "logs");
+  const logsDir = resolve(stateDir, "logs");
   return {
     logsDir,
     stdout: join(logsDir, "daemon.out.log"),
@@ -130,6 +148,7 @@ export function buildLaunchdPlist({
   cliPath,
   stdoutPath,
   stderrPath,
+  customOriginRouterHome = process.env.ORIGINROUTER_HOME?.trim() ? process.env.ORIGINROUTER_HOME : null,
   environmentPath = buildServiceEnvironmentPath({ nodePath, cliPath, currentPlatform: "darwin" }),
 }) {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -151,7 +170,9 @@ export function buildLaunchdPlist({
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${xmlEscape(environmentPath)}</string>
+    <string>${xmlEscape(environmentPath)}</string>${customOriginRouterHome ? `
+    <key>ORIGINROUTER_HOME</key>
+    <string>${xmlEscape(customOriginRouterHome)}</string>` : ""}
   </dict>
   <key>ThrottleInterval</key>
   <integer>10</integer>
@@ -171,6 +192,7 @@ export function buildSystemdUnit({
   cliPath,
   stdoutPath,
   stderrPath,
+  customOriginRouterHome = process.env.ORIGINROUTER_HOME?.trim() ? process.env.ORIGINROUTER_HOME : null,
   environmentPath = buildServiceEnvironmentPath({ nodePath, cliPath, currentPlatform: "linux" }),
 }) {
   return `[Unit]
@@ -182,7 +204,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=${systemdQuote(nodePath)} ${systemdQuote(cliPath)} daemon
 Environment=${systemdQuote(`PATH=${environmentPath}`)}
-Restart=always
+${customOriginRouterHome ? `Environment=${systemdQuote(`ORIGINROUTER_HOME=${customOriginRouterHome}`)}\n` : ""}Restart=always
 RestartSec=5
 WorkingDirectory=${homedir()}
 StandardOutput=append:${stdoutPath}
@@ -199,6 +221,8 @@ export function buildWindowsTaskXml({
   stdoutPath,
   stderrPath,
   stateDir = win32Path.dirname(win32Path.dirname(stderrPath)),
+  workingDirectory = homedir(),
+  targetUser = null,
   launcherPath = win32Path.join(win32Path.dirname(cliPath), "originrouter-windows-service.js"),
   environmentPath = buildServiceEnvironmentPath({ nodePath, cliPath, currentPlatform: "win32" }),
 }) {
@@ -223,7 +247,7 @@ export function buildWindowsTaskXml({
     // re-login, or logout), relaunch immediately in-place instead of relying
     // on Task Scheduler's RestartOnFailure (which ignores exit 0, enforces a
     // 1-minute minimum delay, and stops permanently after 3 restarts).
-    `try { $rapid = 0; while ($true) { if (Test-Path -LiteralPath ${failedMarker}) { exit 0 }; $started = [DateTime]::UtcNow; $p = Start-Process -FilePath ${psSingleQuote(nodePath)} -ArgumentList ${args} -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput ${psSingleQuote(stdoutPath)} -RedirectStandardError ${psSingleQuote(stderrPath)}; $code = $p.ExitCode; if ($code -ne ${DAEMON_RESTART_EXIT_CODE}) { exit $code }; if (([DateTime]::UtcNow - $started).TotalSeconds -lt 15) { $rapid++ } else { $rapid = 0 }; if ($rapid -ge 5) { exit 1 }; Start-Sleep -Seconds 1 } } catch { [IO.File]::AppendAllText(${psSingleQuote(stderrPath)}, ($_ | Out-String)); exit 1 }`,
+    `try { $rapid = 0; while ($true) { if (Test-Path -LiteralPath ${failedMarker}) { exit 0 }; $started = [DateTime]::UtcNow; $p = Start-Process -FilePath ${psSingleQuote(nodePath)} -ArgumentList ${args} -WorkingDirectory ${psSingleQuote(workingDirectory)} -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput ${psSingleQuote(stdoutPath)} -RedirectStandardError ${psSingleQuote(stderrPath)}; $code = $p.ExitCode; if ($code -ne ${DAEMON_RESTART_EXIT_CODE}) { exit $code }; if (([DateTime]::UtcNow - $started).TotalSeconds -lt 15) { $rapid++ } else { $rapid = 0 }; if ($rapid -ge 5) { exit 1 }; Start-Sleep -Seconds 1 } } catch { [IO.File]::AppendAllText(${psSingleQuote(stderrPath)}, ($_ | Out-String)); exit 1 }`,
   ].join("; ");
   const encoded = powershellEncodedCommand(logCommand);
   return `<?xml version="1.0" encoding="UTF-16"?>
@@ -233,11 +257,12 @@ export function buildWindowsTaskXml({
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
+      <Enabled>true</Enabled>${targetUser ? `\n      <UserId>${windowsXmlEscape(targetUser)}</UserId>` : ""}
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">${targetUser ? `
+      <UserId>${windowsXmlEscape(targetUser)}</UserId>` : ""}
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -268,15 +293,39 @@ export function buildWindowsTaskXml({
     <Exec>
       <Command>${windowsXmlEscape(win32Path.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe"))}</Command>
       <Arguments>//B //NoLogo //E:JScript ${windowsXmlEscape(`"${launcherPath}"`)} --encoded-command ${windowsXmlEscape(encoded)}</Arguments>
+      <WorkingDirectory>${windowsXmlEscape(workingDirectory)}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
 `;
 }
 
+function redactEncodedCommand(text) {
+  return String(text).replace(/(-{1,2}encoded-?command\s+)[^\s<]+/gi, "$1[redacted]");
+}
+
+export function assertNotRunningUnderSudo({
+  currentPlatform = platform(),
+  getuid = process.getuid,
+  env = process.env,
+  command = ["service", ...process.argv.slice(3)].join(" "),
+} = {}) {
+  if (currentPlatform === "win32" || typeof getuid !== "function" || getuid() !== 0 || !env.SUDO_USER) return;
+  throw new Error([
+    "Do not run OriginRouter with sudo.",
+    "OriginRouter runs as a per-user service under your own account; running with sudo creates root-owned files in ~/.originrouter that block the background service.",
+    "",
+    "Re-run without sudo:",
+    "  originrouter " + command,
+    "",
+    "If ~/.originrouter already has permission errors, restore ownership first:",
+    "  sudo chown -R " + env.SUDO_USER + " ~/.originrouter",
+  ].join("\n"));
+}
+
 function run(cmd, args, { dryRun = false } = {}) {
   if (dryRun) {
-    console.log(`$ ${[cmd, ...args].join(" ")}`);
+    console.log(`$ ${redactEncodedCommand([cmd, ...args].join(" "))}`);
     return "";
   }
   try {
@@ -287,6 +336,15 @@ function run(cmd, args, { dryRun = false } = {}) {
       windowsHide: true,
     });
   } catch (error) {
+    if (platform() === "linux" && cmd === "systemctl" && args.includes("--user")
+        && /Failed to connect to bus/i.test(String(error.stderr || error.message))) {
+      throw new Error([
+        "systemd user session is unavailable (could not connect to D-Bus).",
+        "This usually happens inside minimal SSH/su shells or containers without a systemd user manager.",
+        "Run from a full login session, or start the daemon directly in the foreground:",
+        "  originrouter daemon",
+      ].join("\n"), { cause: error });
+    }
     if (error?.signal === "SIGTERM") {
       if (platform() === "win32") {
         throw new Error(`${win32Path.basename(cmd)} timed out after 15s while managing the background service.`, { cause: error });
@@ -298,7 +356,7 @@ function run(cmd, args, { dryRun = false } = {}) {
     if (platform() === "win32") {
       // Encoded PowerShell commands can be thousands of characters long.
       // Report the actual error rather than dumping that command into setup.
-      const detail = String(error?.stderr || error?.stdout || error?.code || "Unknown error").trim();
+      const detail = redactEncodedCommand(error?.stderr || error?.stdout || error?.code || "Unknown error").trim();
       throw new Error(`${win32Path.basename(cmd)} failed${Number.isInteger(error?.status) ? ` (exit ${error.status})` : ""}: ${detail}`, { cause: error });
     }
     throw error;
@@ -315,21 +373,41 @@ function psSingleQuote(value) {
   return `'${String(value).replaceAll("'", "''")}'`;
 }
 
-export function buildWindowsElevationCommand({ nodePath, cliPath, action = "install" }) {
+export function buildWindowsElevationCommand({
+  nodePath, cliPath, action = "install", stateDir = getStateDir(), targetUser = null, workingDirectory = null,
+  environmentPath = null,
+}) {
   if (action !== "install" && action !== "uninstall") {
     throw new Error(`Cannot elevate unsupported service action: ${action}`);
   }
   const inner = [
     quoteWindowsArgument(cliPath),
     "service", action, ELEVATION_FLAG,
+    "--originrouter-service-home", quoteWindowsArgument(stateDir),
+    ...(targetUser ? ["--originrouter-target-user", quoteWindowsArgument(targetUser)] : []),
+    ...(workingDirectory ? ["--originrouter-working-directory", quoteWindowsArgument(workingDirectory)] : []),
+    ...(environmentPath ? ["--originrouter-environment-path", quoteWindowsArgument(environmentPath)] : []),
   ].join(" ");
   return "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath " + psSingleQuote(nodePath)
     + " -ArgumentList " + psSingleQuote(inner)
     + " -Verb RunAs -Wait -PassThru; exit $p.ExitCode";
 }
 
-function runElevatedServiceAction(action) {
-  const command = buildWindowsElevationCommand({ nodePath: process.execPath, cliPath: cliEntryPath(), action });
+function windowsServiceUser() {
+  const { USERDOMAIN, USERNAME } = process.env;
+  return USERDOMAIN && USERNAME ? USERDOMAIN + "\\" + USERNAME : userInfo().username;
+}
+
+function runElevatedServiceAction(action, { targetUser = windowsServiceUser(), environmentPath } = {}) {
+  const command = buildWindowsElevationCommand({
+    nodePath: process.execPath,
+    cliPath: cliEntryPath(),
+    action,
+    stateDir: win32Path.resolve(getStateDir()),
+    workingDirectory: homedir(),
+    targetUser,
+    environmentPath,
+  });
   console.log(`Administrator approval is needed to ${action} the background service.`);
   console.log(">>> Click \"Yes\" on the Windows permission prompt to continue. <<<");
   try {
@@ -352,7 +430,7 @@ function runElevatedServiceAction(action) {
 // schtasks prints in the local ANSI code page (GBK on zh-CN systems), which
 // Node's utf8 decode renders as mojibake. Switch the console to UTF-8 first
 // so captured output and error messages are readable.
-function runSchtasks(args, { dryRun = false } = {}) {
+function runSchtasks(args, { dryRun = false, elevationContext } = {}) {
   if (dryRun) {
     console.log(`$ schtasks.exe ${args.join(" ")}`);
     return "";
@@ -373,7 +451,7 @@ function runSchtasks(args, { dryRun = false } = {}) {
         && !process.argv.includes(ELEVATION_FLAG)) {
       // Task registration or deletion was denied: let Windows ask the user
       // directly, then relay the elevated child's exit code.
-      runElevatedServiceAction(elevatedAction);
+      runElevatedServiceAction(elevatedAction, elevationContext);
       return "";
     }
     if (/Access is denied|拒绝访问/i.test(text)) {
@@ -392,6 +470,20 @@ function tryRun(cmd, args, { dryRun = false } = {}) {
   } catch {
     return "";
   }
+}
+
+export function checkLinuxSystemdLinger({
+  currentPlatform = platform(), username = userInfo().username, runCommand = tryRun,
+} = {}) {
+  if (currentPlatform !== "linux") return { applicable: false, enabled: true };
+  let enabled = null;
+  try {
+    const output = String(runCommand("loginctl", ["show-user", username, "-p", "Linger", "--value"]) || "").trim();
+    if (output === "yes" || output === "no") enabled = output === "yes";
+  } catch {
+    // logind may be unavailable in a container or a minimal Linux install.
+  }
+  return { applicable: true, enabled, username };
 }
 
 function servicePaths(currentPlatform = platform()) {
@@ -440,24 +532,31 @@ function readWindowsRegistryPath() {
   }
 }
 
-function serviceConfigForPlatform(currentPlatform = platform()) {
+function serviceConfigForPlatform(currentPlatform = platform(), {
+  targetUser = currentPlatform === "win32" ? windowsServiceUser() : null,
+  workingDirectory = homedir(),
+  environmentPath,
+} = {}) {
   const paths = servicePaths(currentPlatform);
   const common = {
     nodePath: process.execPath,
     cliPath: cliEntryPath(),
     stdoutPath: paths.stdout,
     stderrPath: paths.stderr,
-    stateDir: getStateDir(),
+    stateDir: resolve(getStateDir()),
   };
-  const liveInheritedPath = currentPlatform === "win32"
-    ? [process.env.PATH, readWindowsRegistryPath()].filter(Boolean).join(";")
-    : process.env.PATH;
-  common.environmentPath = buildServiceEnvironmentPath({
-    nodePath: common.nodePath,
-    cliPath: common.cliPath,
-    inheritedPath: liveInheritedPath,
-    currentPlatform,
-  });
+  common.workingDirectory = workingDirectory;
+  common.targetUser = targetUser;
+  if (!environmentPath) {
+    const inheritedPath = currentPlatform === "win32"
+      ? [process.env.PATH, readWindowsRegistryPath()].filter(Boolean).join(";")
+      : process.env.PATH;
+    environmentPath = buildServiceEnvironmentPath({
+      nodePath: common.nodePath, cliPath: common.cliPath, inheritedPath, currentPlatform,
+    });
+  }
+  common.environmentPath = environmentPath;
+  common.customOriginRouterHome = process.env.ORIGINROUTER_HOME?.trim() ? common.stateDir : null;
   if (currentPlatform === "darwin") {
     return { paths, body: buildLaunchdPlist(common) };
   }
@@ -465,7 +564,7 @@ function serviceConfigForPlatform(currentPlatform = platform()) {
     return { paths, body: buildSystemdUnit(common) };
   }
   if (currentPlatform === "win32") {
-    return { paths, body: buildWindowsTaskXml(common) };
+    return { paths, body: buildWindowsTaskXml(common), elevationContext: { targetUser, environmentPath } };
   }
   throw new Error(`Unsupported platform for service management: ${currentPlatform}`);
 }
@@ -480,7 +579,7 @@ function localApiUrlFromState(state) {
 export async function waitForLocalApiReady({
   dryRun = false,
   timeoutMs = platform() === "win32" ? 30_000 : 10_000,
-  readState = readDaemonState,
+  readState = () => readDaemonState(getStateDir()),
   readToken = () => readApiToken(getStateDir()),
   fetchFn = globalThis.fetch,
   sleep = delay,
@@ -488,6 +587,7 @@ export async function waitForLocalApiReady({
   if (dryRun) return null;
   const deadline = Date.now() + timeoutMs;
   let lastUrl = null;
+  let lastFailure = "Daemon state file was not written yet.";
   while (Date.now() < deadline) {
     const state = readState();
     const baseUrl = localApiUrlFromState(state);
@@ -507,21 +607,25 @@ export async function waitForLocalApiReady({
           const apiPid = Number(payload?.daemon?.pid);
           if (Number.isInteger(apiPid) && apiPid > 0
             && (!Number.isInteger(state?.pid) || state.pid === apiPid)) return baseUrl;
+          lastFailure = "Local API returned a missing or mismatched daemon PID.";
+        } else {
+          lastFailure = "Local API returned HTTP " + response.status + ".";
         }
-      } catch {
-        // Daemon may have written state before the socket is accepting.
+      } catch (error) {
+        const code = error?.cause?.code || error?.code || error?.name || "UNKNOWN";
+        lastFailure = "Local API request failed (" + code + ").";
       }
     }
     const remaining = deadline - Date.now();
     if (remaining > 0) await sleep(Math.min(250, remaining));
   }
-  throw new Error(`OriginRouter Local API was not ready within ${timeoutMs}ms${lastUrl ? ` (${lastUrl})` : ""}. Check ${logPaths().stderr}.`);
+  throw new Error(`OriginRouter Local API was not ready within ${timeoutMs}ms${lastUrl ? ` (${lastUrl})` : ""}. ${lastFailure} Check ${logPaths().stderr}.`);
 }
 
 export async function waitForRelayOnlineStatus({
   timeoutMs = 4_000,
   pollIntervalMs = 300,
-  readState = readDaemonState,
+  readState = () => readDaemonState(getStateDir()),
   readToken = () => readApiToken(getStateDir()),
   fetchFn = globalThis.fetch,
   sleep = delay,
@@ -562,9 +666,33 @@ export async function waitForRelayOnlineStatus({
   }
 }
 
-export function installService({ dryRun = false } = {}) {
+function writeWindowsTaskXml(path, body) {
+  writeFileSync(path, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, "utf16le")]));
+}
+
+function registerWindowsTask(configPath, { dryRun = false, elevationContext } = {}) {
+  runSchtasks(["/Create", "/TN", WINDOWS_TASK, "/XML", configPath, "/F"], { dryRun, elevationContext });
+  const verify = `$ErrorActionPreference = 'Stop'; $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect(); $task = $scheduler.GetFolder('\\').GetTask(${psSingleQuote(WINDOWS_TASK)}); [xml]$expected = Get-Content -LiteralPath ${psSingleQuote(configPath)} -Raw; [xml]$actual = $task.Xml; if ($expected.Task.Actions.Exec.Command -cne $actual.Task.Actions.Exec.Command -or $expected.Task.Actions.Exec.Arguments -cne $actual.Task.Actions.Exec.Arguments -or $expected.Task.Actions.Exec.WorkingDirectory -cne $actual.Task.Actions.Exec.WorkingDirectory) { throw 'The registered service action differs from its configuration file.' }`;
+  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(verify)], { dryRun });
+}
+
+export function installService({ dryRun = false, targetUser, workingDirectory, environmentPath, elevated = false } = {}) {
+  assertNotRunningUnderSudo({ command: "service install" });
   const currentPlatform = platform();
-  const { paths, body } = serviceConfigForPlatform(currentPlatform);
+  const { paths, body, elevationContext } = serviceConfigForPlatform(currentPlatform, { targetUser, workingDirectory, environmentPath });
+  if (currentPlatform === "win32" && elevated && !dryRun) {
+    // The caller already wrote its config and stopped the task. A different
+    // UAC account may be unable to open the caller's ACL-restricted directory.
+    const dir = mkdtempSync(join(tmpdir(), "originrouter-task-"));
+    try {
+      const configPath = join(dir, "originrouter-task.xml");
+      writeWindowsTaskXml(configPath, body);
+      registerWindowsTask(configPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    return;
+  }
   const previousConfig = !dryRun && existsSync(paths.configPath) ? readFileSync(paths.configPath) : null;
   if (currentPlatform === "win32") {
     run("cscript.exe", ["//B", "//NoLogo", "//E:JScript", join(dirname(cliEntryPath()), "originrouter-windows-service.js"), "--check"], { dryRun });
@@ -575,15 +703,12 @@ export function installService({ dryRun = false } = {}) {
   }
   if (dryRun) {
     console.log(`# would write ${paths.configPath}`);
-    console.log(body.trimEnd());
+    console.log(redactEncodedCommand(body.trimEnd()));
   } else {
     ensureDir(paths.logsDir);
     ensureDir(dirname(paths.configPath));
     if (currentPlatform === "win32") {
-      writeFileSync(paths.configPath, Buffer.concat([
-        Buffer.from([0xff, 0xfe]),
-        Buffer.from(body, "utf16le"),
-      ]));
+      writeWindowsTaskXml(paths.configPath, body);
     } else {
       writeFileSync(paths.configPath, body, "utf8");
     }
@@ -615,6 +740,20 @@ export function installService({ dryRun = false } = {}) {
     }
     run("systemctl", ["--user", "daemon-reload"], { dryRun });
     run("systemctl", ["--user", "enable", SYSTEMD_UNIT], { dryRun });
+    if (!dryRun) {
+      const { enabled, username } = checkLinuxSystemdLinger();
+      if (enabled === false) {
+        tryRun("loginctl", ["enable-linger", username]);
+        if (checkLinuxSystemdLinger({ username }).enabled === false) {
+          console.warn([
+            "! Note: systemd user lingering is disabled for " + username + ".",
+            "  Your background service will stop when you log out of SSH, causing this device to appear offline.",
+            "  Enable lingering so the service stays online after logout:",
+            "    sudo loginctl enable-linger " + username,
+          ].join("\n"));
+        }
+      }
+    }
     console.log(`${dryRun ? "Would install" : "Installed"} systemd user service: ${paths.configPath}`);
     console.log("Run `originrouter service start` to start it now.");
     return;
@@ -622,11 +761,7 @@ export function installService({ dryRun = false } = {}) {
 
   if (currentPlatform === "win32") {
     try {
-      runSchtasks(["/Create", "/TN", WINDOWS_TASK, "/XML", paths.configPath, "/F"], { dryRun });
-      // The elevated child can regenerate PATH. Compare the registered
-      // action with the final file on disk, not the parent's earlier XML.
-      const verify = `$ErrorActionPreference = 'Stop'; $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect(); $task = $scheduler.GetFolder('\\').GetTask(${psSingleQuote(WINDOWS_TASK)}); [xml]$expected = Get-Content -LiteralPath ${psSingleQuote(paths.configPath)} -Raw; [xml]$actual = $task.Xml; if ($expected.Task.Actions.Exec.Command -cne $actual.Task.Actions.Exec.Command -or $expected.Task.Actions.Exec.Arguments -cne $actual.Task.Actions.Exec.Arguments) { throw 'The registered service action differs from its configuration file.' }`;
-      run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(verify)], { dryRun });
+      registerWindowsTask(paths.configPath, { dryRun, elevationContext });
     } catch (error) {
       if (!dryRun) {
         if (previousConfig) writeFileSync(paths.configPath, previousConfig);
@@ -667,6 +802,7 @@ export function warnIfLocalApiPortMoved(expectedPort, localApiUrl) {
 }
 
 export async function startService({ dryRun = false } = {}) {
+  assertNotRunningUnderSudo({ command: "service start" });
   const currentPlatform = platform();
   if (!dryRun) clearServiceStoppedByUser();
   // Read before the daemon can rewrite it, so the comparison is against the port
@@ -745,7 +881,7 @@ function windowsServiceDiagnostics() {
   for (const path of [paths.stdout, paths.stderr]) {
     details.push(`${path}:\n${readLogTail(path)}`);
   }
-  return details.join("\n");
+  return redactEncodedCommand(details.join("\n"));
 }
 
 /**
@@ -784,6 +920,7 @@ export function assertNoRunningDaemon({
 }
 
 export async function restartService({ dryRun = false } = {}) {
+  assertNotRunningUnderSudo({ command: "service restart" });
   if (platform() === "win32") stopService({ dryRun, recordUserStop: false });
   else try { stopService({ dryRun, recordUserStop: false }); } catch {}
   if (platform() === "darwin" && !dryRun) {
@@ -833,6 +970,7 @@ export function buildWindowsStopCommand({ cliPath, stateDir, pid = null, taskNam
 }
 
 function stopService({ dryRun = false, recordUserStop = true } = {}) {
+  assertNotRunningUnderSudo({ command: "service stop" });
   const currentPlatform = platform();
   const shouldRecordUserStop = !dryRun
     && recordUserStop
@@ -853,7 +991,7 @@ function stopService({ dryRun = false, recordUserStop = true } = {}) {
   }
   if (currentPlatform === "win32") {
     let state = null;
-    try { state = readDaemonState(); } catch { /* Recover a corrupt state file too. */ }
+    try { state = readDaemonState(getStateDir()); } catch { /* Recover a corrupt state file too. */ }
     const command = buildWindowsStopCommand({ cliPath: cliEntryPath(), stateDir: getStateDir(), pid: state?.pid });
     run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-EncodedCommand", powershellEncodedCommand(command)], { dryRun });
     const statePath = join(getStateDir(), "daemon.state.json");
@@ -866,6 +1004,7 @@ function stopService({ dryRun = false, recordUserStop = true } = {}) {
 }
 
 function statusService({ dryRun = false } = {}) {
+  assertNotRunningUnderSudo({ command: "service status" });
   const currentPlatform = platform();
   if (currentPlatform === "darwin") {
     const target = `gui/${userInfo().uid}/${SERVICE_LABEL}`;
@@ -881,7 +1020,7 @@ function statusService({ dryRun = false } = {}) {
     throw new Error(`Unsupported platform for service management: ${currentPlatform}`);
   }
 
-  const state = readDaemonState();
+  const state = readDaemonState(getStateDir());
   if (state?.localApiPort) {
     const host = loopbackDialHost(state.localApiBindAddress || DEFAULT_BIND_ADDRESS);
     const daemonStatus = ({
@@ -896,6 +1035,7 @@ function statusService({ dryRun = false } = {}) {
 }
 
 function uninstallService({ dryRun = false } = {}) {
+  assertNotRunningUnderSudo({ command: "service uninstall" });
   const currentPlatform = platform();
   const paths = servicePaths(currentPlatform);
   if (!dryRun) clearServiceStoppedByUser();
@@ -964,13 +1104,16 @@ export function daemonServiceAction(args) {
 }
 
 export async function handleServiceCommand(args) {
-  const { action, dryRun } = parseServiceArgs(args);
+  const { action, dryRun, stateDir, targetUser, workingDirectory, environmentPath } = parseServiceArgs(args);
+  const elevated = platform() === "win32" && args.includes(ELEVATION_FLAG) && Boolean(stateDir && targetUser);
   if (!action || action === "--help" || action === "-h") {
     printServiceUsage();
     return;
   }
+  assertNotRunningUnderSudo({ command: ["service", action, ...(dryRun ? ["--dry-run"] : [])].join(" ") });
+  if (stateDir && platform() === "win32") process.env.ORIGINROUTER_HOME = stateDir;
   if (action === "install") {
-    installService({ dryRun });
+    installService({ dryRun, targetUser, workingDirectory, environmentPath, elevated });
     return;
   }
   if (action === "refresh") {
@@ -998,7 +1141,8 @@ export async function handleServiceCommand(args) {
     return;
   }
   if (action === "uninstall") {
-    uninstallService({ dryRun });
+    if (elevated) runSchtasks(["/Delete", "/TN", WINDOWS_TASK, "/F"], { dryRun });
+    else uninstallService({ dryRun });
     return;
   }
   throw new Error("Usage: originrouter service install|start|stop|restart|status|uninstall");

@@ -1,12 +1,10 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -161,11 +159,7 @@ export function adoptLegacyDeviceE2eeDirectoryCache(stateDir, {
 function writeCache(stateDir, value, { namespace } = {}) {
   const path = deviceE2eeDirectoryCachePath(stateDir, { namespace });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${canonicalJson(value)}\n`, { mode: FILE_MODE });
-  chmodSync(temporary, FILE_MODE);
-  renameSync(temporary, path);
-  chmodSync(path, FILE_MODE);
+  atomicWriteFileSync(path, canonicalJson(value) + "\n", { mode: FILE_MODE });
 }
 
 function sortedIdentities(directory) {

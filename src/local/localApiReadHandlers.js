@@ -16,6 +16,7 @@ const LOG_TAIL_DEFAULT_LINES = 200;
 export async function handleLocalStatus(ctx) {
   const startedAt = ctx.startedAt;
   const uptimeSeconds = Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000));
+  const config = readConfig();
   return {
     daemon: {
       pid: ctx.pid,
@@ -47,17 +48,17 @@ export async function handleLocalStatus(ctx) {
     },
     e2ee: ctx.deviceE2eeLocalGateway?.identityStatus(ctx.deviceId),
     proxy: await ctx.getProxyStatus(),
-    remoteShare: await handleRemoteShareStatusPayload(ctx),
+    remoteShare: await handleRemoteShareStatusPayload(ctx, { config }),
     agentDetail: {
-      profile: agentDetailDefaultFromConfig(readConfig()),
+      profile: agentDetailDefaultFromConfig(config),
       availableProfiles: AGENT_DETAIL_PROFILES,
     },
-    agentDefaults: agentDefaultsSnapshotFromConfig(readConfig()),
-    sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(readConfig()),
+    agentDefaults: agentDefaultsSnapshotFromConfig(config),
+    sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
     compatibility: ctx.sessionManager?.compatibilityStatus?.(),
     updates: cachedUpdateStatus({
       stateDir: ctx.stateDir || getStateDir(),
-      config: readConfig(),
+      config,
       installContext: detectInstallContext(),
     }),
   };

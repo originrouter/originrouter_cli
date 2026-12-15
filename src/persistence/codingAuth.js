@@ -1,11 +1,10 @@
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -122,13 +121,7 @@ export function writeCodingAuth(stateDir, payload) {
   }
   if (isAccountStateDir(stateDir)) {
     const path = join(stateDir, "coding-key.json");
-    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(temporary, JSON.stringify({ ...payload, writtenAt: Date.now() }, null, 2), {
-      mode: FILE_MODE,
-    });
-    chmodSync(temporary, FILE_MODE);
-    renameSync(temporary, path);
-    chmodSync(path, FILE_MODE);
+    atomicWriteFileSync(path, JSON.stringify({ ...payload, writtenAt: Date.now() }, null, 2), { mode: FILE_MODE });
     return;
   }
   // Preserve a verified legacy account before switching to a newly issued
@@ -139,13 +132,7 @@ export function writeCodingAuth(stateDir, payload) {
     : stateDir;
   mkdirSync(scopedStateDir, { recursive: true });
   const path = join(scopedStateDir, "coding-key.json");
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, JSON.stringify({ ...payload, writtenAt: Date.now() }, null, 2), {
-    mode: FILE_MODE,
-  });
-  chmodSync(temporary, FILE_MODE);
-  renameSync(temporary, path);
-  chmodSync(path, FILE_MODE);
+  atomicWriteFileSync(path, JSON.stringify({ ...payload, writtenAt: Date.now() }, null, 2), { mode: FILE_MODE });
   // Publish the selector only after its credential is durably visible.
   if (payload.accountScope) activateAccount(stateDir, payload.accountScope);
 }

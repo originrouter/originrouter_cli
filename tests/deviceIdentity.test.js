@@ -141,3 +141,5 @@ test("client suffix distinguishes CLI without duplicating it", () => {
   assert.equal(cliDeviceDisplayName("Office Mac"), "Office Mac · CLI");
   assert.equal(cliDeviceDisplayName("Office Mac · CLI"), "Office Mac · CLI");
 });
+
+assert.equal(defaultDeviceDisplayName(), defaultDeviceDisplayName());

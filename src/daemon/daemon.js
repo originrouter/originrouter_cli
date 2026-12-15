@@ -2,6 +2,7 @@ import { createAttachmentGrantClient, captureRelayAccountContext } from "../agen
 import { pruneExpiredAttachments, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { AttachmentRelayTransfers } from "../attachments/ossAttachmentTransfer.js";
 import { createNativeTitleSync } from "../agent/nativeTitleSync.js";
+import { homedir, platform } from "node:os";
 import process from "node:process";
 import {
   buildRuntimeEventEnvelope,
@@ -144,8 +145,31 @@ function installConsoleTimestamps() {
   }
 }
 
+export function ensureSafeDaemonWorkingDirectory({
+  currentPlatform = platform(),
+  cwd = () => process.cwd(),
+  chdir = (dir) => process.chdir(dir),
+  home = homedir(),
+  env = process.env,
+} = {}) {
+  if (currentPlatform !== "win32" || !home) return { changed: false };
+  const normalize = (value) => String(value || "").replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+  const systemRoot = normalize(env.SystemRoot || env.WINDIR || "C:\\Windows");
+  const cwdBefore = cwd();
+  const current = normalize(cwdBefore);
+  if (current !== systemRoot && !current.startsWith(systemRoot + "\\")) return { changed: false };
+  try {
+    chdir(home);
+    return { changed: true, from: cwdBefore, to: home };
+  } catch (error) {
+    console.warn("[daemon] Could not switch from the Windows system directory to " + home + " (" + (error.code || error.name) + ").");
+    return { changed: false };
+  }
+}
+
 export async function startDaemon(args) {
   installConsoleTimestamps();
+  ensureSafeDaemonWorkingDirectory();
 
   const { options } = parseOptions(args);
   const stateDir = ensureStateDir();
@@ -1287,6 +1311,9 @@ export async function startDaemon(args) {
   }, 6 * 60 * 60_000);
   compatibilityUpdateTimer.unref?.();
 
+  const ALIVE_STATE_WRITE_MIN_INTERVAL_MS = 10_000;
+  let lastAliveStateWriteAt = 0;
+
   writeDaemonState({
     pid: process.pid,
     relayUrl,
@@ -1295,7 +1322,7 @@ export async function startDaemon(args) {
     ...localApiState(),
     version: VERSION,
     status: "starting",
-  });
+  }, stateDir);
 
   console.log("[daemon] starting");
   console.log(`[daemon] relay: ${relayUrl} (${relayEndpointSource})`);
@@ -1373,7 +1400,7 @@ export async function startDaemon(args) {
       version: VERSION,
       status: "local-only",
       relayMode,
-    });
+    }, stateDir);
     console.log(
       "[daemon] Relay disabled; local and LAN control remain available.",
     );
@@ -1420,7 +1447,7 @@ export async function startDaemon(args) {
           version: VERSION,
           status: "local-only",
           relayAuthError,
-        });
+        }, stateDir);
         console.error(
           `[daemon] Relay unavailable (${relayModeDescription(relayOptionsResult.plan)}): code=${relayAuthError}`,
         );
@@ -1499,6 +1526,7 @@ export async function startDaemon(args) {
           onOpen: () => {
             relayConnected = true;
             usageDailySync.schedule();
+            lastAliveStateWriteAt = Date.now();
             writeDaemonState({
               pid: process.pid,
               relayUrl,
@@ -1507,7 +1535,7 @@ export async function startDaemon(args) {
               ...localApiState(),
               version: VERSION,
               status: "connected",
-            });
+            }, stateDir);
             reportLocalControlHeartbeat().catch(() => {});
             syncDeviceE2eeIdentity()
               .then(() => collaborationRuntime.flushOutbox())
@@ -1551,6 +1579,13 @@ export async function startDaemon(args) {
           },
           onAlive: () => {
             if (!relayConnected) return;
+            // `markActivity` fires on every incoming WebSocket message and pong.
+            // Throttling avoids rewriting `daemon.state.json` (sync temp-file
+            // write + rename) on every streamed frame, which stalls the event
+            // loop and causes NTFS rename contention on Windows.
+            const nowMs = Date.now();
+            if (nowMs - lastAliveStateWriteAt < ALIVE_STATE_WRITE_MIN_INTERVAL_MS) return;
+            lastAliveStateWriteAt = nowMs;
             writeDaemonState({
               pid: process.pid,
               relayUrl,
@@ -1559,7 +1594,7 @@ export async function startDaemon(args) {
               ...localApiState(),
               version: VERSION,
               status: "connected",
-            });
+            }, stateDir);
           },
         },
       );
@@ -1571,7 +1606,7 @@ export async function startDaemon(args) {
         ...localApiState(),
         version: VERSION,
         status: "reconnecting",
-      });
+      }, stateDir);
       const supersededWait = supersedeBackoff.waitMs();
       if (supersededWait > 0) {
         await new Promise((resolve) => setTimeout(resolve, supersededWait));
@@ -1620,7 +1655,7 @@ export async function startDaemon(args) {
         version: VERSION,
         status: "reconnecting",
         error: error.message,
-      });
+      }, stateDir);
       await new Promise((resolve) => setTimeout(resolve, Math.max(1500, supersedeBackoff.waitMs())));
     }
   }

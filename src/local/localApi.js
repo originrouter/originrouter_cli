@@ -322,12 +322,13 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
   // at start time. The daemon patches `localApiPort` onto the returned
   // handle immediately after binding, so the handler sees the bound port on
   // its first request.
-  const auditStore = ctx.auditStore || new LocalAuditStore();
+  const fallbackStoreOpts = ctx.stateDir ? { stateDir: ctx.stateDir } : undefined;
+  const auditStore = ctx.auditStore || new LocalAuditStore(fallbackStoreOpts);
   const ownsAgentBudgetStore = !ctx.agentBudgetStore;
-  const agentBudgetStore = ctx.agentBudgetStore || new AgentBudgetStore();
+  const agentBudgetStore = ctx.agentBudgetStore || new AgentBudgetStore(fallbackStoreOpts);
   const ownsProxyRequestStore = !ctx.proxyRequestStore;
-  const proxyRequestStore = ctx.proxyRequestStore || new ProxyRequestStore();
-  const collaborationStore = ctx.collaborationStore || new CollaborationStore();
+  const proxyRequestStore = ctx.proxyRequestStore || new ProxyRequestStore(fallbackStoreOpts);
+  const collaborationStore = ctx.collaborationStore || new CollaborationStore(fallbackStoreOpts);
   const collaborationCoordinator = ctx.collaborationCoordinator
     || new PlanImplementVerifyCoordinator({ store: collaborationStore });
   const liveCtx = {

@@ -72,6 +72,7 @@ import { formatCliError, reportCliError } from "./runtime/cliErrors.js";
 import { runDoctor, printDoctorResults } from "./commands/doctor.js";
 import {
   assertNoRunningDaemon,
+  assertNotRunningUnderSudo,
   daemonServiceAction,
   handleServiceCommand,
 } from "./commands/service.js";
@@ -1518,6 +1519,10 @@ async function printDoctor(args = []) {
 
 export async function main(argv) {
   const [command, ...args] = argv;
+  const daemonAction = command === "daemon" ? daemonServiceAction(args) : null;
+  if (command === "setup" || daemonAction) {
+    assertNotRunningUnderSudo({ command: argv.join(" ") });
+  }
 
   // Every control-plane and relay request this process makes goes out
   // through this `fetch`, so putting the proof wrapper here covers the
@@ -1577,11 +1582,21 @@ export async function main(argv) {
   // for this account — a free account gets the models its requests really
   // run — so the seeding waits for it; the catalogue is asked only when
   // there is something to write.
-  try {
-    await initializeDefaultCloudRoutes({ stateDir: ensureStateDir() });
-  } catch {
-    // A route table that cannot be seeded is not a reason to fail the
-    // command the person actually ran.
+  //
+  // Service management commands must stay local and fast, and the foreground
+  // daemon must bind its Local API immediately rather than blocking startup on
+  // a 30-40s cloud token/catalogue round trip when offline or behind a proxy.
+  const isForegroundDaemon = command === "daemon" && !daemonAction;
+  const skipCloudRouteSeeding = command === "service" || command === "services" || command === "daemon-port" || daemonAction;
+  if (isForegroundDaemon) {
+    void initializeDefaultCloudRoutes({ stateDir: ensureStateDir() }).catch(() => {});
+  } else if (!skipCloudRouteSeeding) {
+    try {
+      await initializeDefaultCloudRoutes({ stateDir: ensureStateDir() });
+    } catch {
+      // A route table that cannot be seeded is not a reason to fail the
+      // command the person actually ran.
+    }
   }
 
   if (command === "status") {
@@ -1691,7 +1706,6 @@ export async function main(argv) {
     // the running one: it just fails to bind the API port, drifts to the next
     // free one and stays alive printing nothing. Delegating these verbs to the
     // service manager is what actually stops and replaces the process.
-    const daemonAction = daemonServiceAction(args);
     if (daemonAction) {
       await handleServiceCommand([
         daemonAction,

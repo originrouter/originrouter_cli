@@ -6,6 +6,8 @@ import { join } from "node:path";
 
 import {
   assertNoRunningDaemon,
+  assertNotRunningUnderSudo,
+  checkLinuxSystemdLinger,
   buildLaunchdPlist,
   buildServiceEnvironmentPath,
   buildSystemdUnit,
@@ -20,6 +22,8 @@ import {
   warnIfLocalApiPortMoved,
 } from "../src/commands/service.js";
 import { DAEMON_RESTART_EXIT_CODE, liveDaemonPid } from "../src/daemon/daemonPrimitives.js";
+
+import { ensureSafeDaemonWorkingDirectory } from "../src/daemon/daemon.js";
 
 const common = {
   nodePath: "/usr/local/bin/node",
@@ -97,6 +101,8 @@ const common = {
     nodePath: "C:\\Program Files\\nodejs\\node.exe",
     cliPath: "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\originrouter-cli\\bin\\originrouter.js",
     environmentPath: "C:\\Program Files\\nodejs;C:\\Users\\me\\AppData\\Roaming\\npm",
+    workingDirectory: "C:\\Users\\O'Brien & Me",
+    targetUser: "CEDRIC\\Cedric0916",
   });
   assert.match(task, /<LogonTrigger>/);
   assert.match(task, /<RestartOnFailure>/);
@@ -122,15 +128,23 @@ const common = {
   assert.match(decoded, /service-start-failed/);
   assert.match(task, /\/\/B \/\/NoLogo \/\/E:JScript/);
   assert.match(decoded, /Program Files\\nodejs/);
+  assert.ok(task.includes("<WorkingDirectory>C:\\Users\\O&apos;Brien &amp; Me</WorkingDirectory>"));
+  assert.ok(task.includes("<UserId>CEDRIC\\Cedric0916</UserId>"));
+  assert.ok(decoded.includes("-WorkingDirectory 'C:\\Users\\O''Brien & Me'"));
+
 }
 
 {
   const command = buildWindowsElevationCommand({
     nodePath: "C:\\Program Files\\nodejs\\node.exe",
     cliPath: "C:\\Users\\O'Brien\\Origin Router\\originrouter.js",
+    stateDir: "C:\\Users\\O'Brien\\Origin Router\\.originrouter",
+    targetUser: "CEDRIC\\O'Brien Test",
   });
   assert.match(command, /-FilePath 'C:\\Program Files\\nodejs\\node.exe'/);
-  assert.match(command, /-ArgumentList '"C:\\Users\\O''Brien\\Origin Router\\originrouter.js" service install --originrouter-elevated'/);
+  assert.match(command, /-ArgumentList '"C:\\Users\\O''Brien\\Origin Router\\originrouter.js" service install --originrouter-elevated --originrouter-service-home /);
+  assert.ok(command.includes('--originrouter-service-home "C:\\Users\\O\'\'Brien\\Origin Router\\.originrouter"'));
+  assert.ok(command.includes('--originrouter-target-user "CEDRIC\\O\'\'Brien Test"'));
   assert.match(command, /-Wait -PassThru; exit \$p.ExitCode/);
   const uninstall = buildWindowsElevationCommand({
     nodePath: "C:\\Program Files\\nodejs\\node.exe",
@@ -382,3 +396,62 @@ const common = {
 }
 
 console.log("service command tests ok");
+
+{
+  const customOriginRouterHome = "/tmp/Origin & Router";
+  assert.match(buildLaunchdPlist({ ...common, customOriginRouterHome }), /<key>ORIGINROUTER_HOME<\/key>\s*<string>\/tmp\/Origin &amp; Router<\/string>/);
+  assert.ok(buildSystemdUnit({ ...common, customOriginRouterHome }).includes('Environment="ORIGINROUTER_HOME=/tmp/Origin & Router"'));
+  for (const build of [buildLaunchdPlist, buildSystemdUnit]) {
+    assert.doesNotMatch(build({ ...common, customOriginRouterHome: null }), /ORIGINROUTER_HOME/);
+  }
+}
+
+{
+  const changes = [];
+  const home = "C:\\Users\\Alice";
+  const options = { currentPlatform: "win32", chdir: (path) => changes.push(path), home, env: {} };
+  const systemDirectory = "C:\\WINDOWS\\System32";
+  assert.deepEqual(ensureSafeDaemonWorkingDirectory({ ...options, cwd: () => systemDirectory }), {
+    changed: true, from: systemDirectory, to: home,
+  });
+  assert.deepEqual(ensureSafeDaemonWorkingDirectory({ ...options, cwd: () => "C:\\projects\\demo" }), { changed: false });
+  assert.deepEqual(changes, [home]);
+}
+
+{
+  const options = { getuid: () => 0, env: { SUDO_USER: "alice" }, command: "service status" };
+  for (const currentPlatform of ["darwin", "linux"]) {
+    assert.throws(() => assertNotRunningUnderSudo({ ...options, currentPlatform }), /  originrouter service status[\s\S]+  sudo chown -R alice ~\/\.originrouter/);
+  }
+  assert.doesNotThrow(() => assertNotRunningUnderSudo({ ...options, currentPlatform: "linux", env: {} }));
+  assert.doesNotThrow(() => assertNotRunningUnderSudo({ ...options, currentPlatform: "win32" }));
+}
+
+{
+  const options = { currentPlatform: "linux", username: "alice" };
+  for (const [output, enabled] of [["yes\n", true], [" no ", false], ["", null]]) {
+    assert.deepEqual(checkLinuxSystemdLinger({ ...options, runCommand: (command, args) => {
+      assert.equal(command, "loginctl");
+      assert.deepEqual(args, ["show-user", "alice", "-p", "Linger", "--value"]);
+      return output;
+    } }), { applicable: true, enabled, username: "alice" });
+  }
+  assert.deepEqual(checkLinuxSystemdLinger({ ...options, runCommand: () => { throw new Error("missing"); } }), {
+    applicable: true, enabled: null, username: "alice",
+  });
+  assert.deepEqual(checkLinuxSystemdLinger({ ...options, currentPlatform: "darwin" }), { applicable: false, enabled: true });
+}
+
+for (const [state, fetchFn, failure] of [
+  [null, null, /Daemon state file was not written yet\./],
+  [{ localApiPort: 7437 }, async () => ({ ok: false, status: 503 }), /Local API returned HTTP 503\./],
+  [{ localApiPort: 7437, pid: 123 }, async () => ({ ok: true, json: async () => ({ daemon: { pid: 456 } }) }), /missing or mismatched daemon PID/],
+  [{ localApiPort: 7437 }, async () => { throw new Error("unreachable", { cause: { code: "ECONNREFUSED" } }); }, /request failed \(ECONNREFUSED\)/],
+]) {
+  await assert.rejects(waitForLocalApiReady({
+    timeoutMs: 20,
+    readState: () => state,
+    readToken: () => null,
+    fetchFn,
+  }), failure);
+}

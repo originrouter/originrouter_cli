@@ -2,6 +2,15 @@
 
 set -euo pipefail
 
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  cat >&2 <<'EOF'
+Error: Do not run the OriginRouter installer with sudo.
+OriginRouter installs into your user directory (~/.originrouter) and manages a per-user background service.
+Re-run the installer as your normal user without sudo.
+EOF
+  exit 1
+fi
+
 PACKAGE_NAME="@originrouter/cli"
 RELEASE="${ORIGINROUTER_RELEASE:-latest}"
 DRY_RUN=false
