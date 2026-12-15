@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 
 import {
   assertNoRunningDaemon,
   assertNotRunningUnderSudo,
   checkLinuxSystemdLinger,
   buildLaunchdPlist,
+  buildProtectedTaskElevationCommand,
   buildServiceEnvironmentPath,
   buildSystemdUnit,
   buildWindowsTaskXml,
@@ -454,4 +456,22 @@ for (const [state, fetchFn, failure] of [
     readToken: () => null,
     fetchFn,
   }), failure);
+}
+
+{
+  const root = mkdtempSync(join(tmpdir(), "originrouter-protected-task-"));
+  try {
+    const path = join(root, "task.xml");
+    const xml = Buffer.from("<Task><UserId>DOM\\中文 &amp; O'Brien</UserId></Task>", "utf16le");
+    writeFileSync(path, xml);
+    const elevation = buildProtectedTaskElevationCommand("install", path);
+    const encoded = elevation.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)[1];
+    const script = Buffer.from(encoded, "base64").toString("utf16le");
+    const payload = script.match(/FromBase64String\('([^']+)'\)/)[1];
+    assert.deepEqual(gunzipSync(Buffer.from(payload, "base64")), xml);
+    assert.match(script, /schtasks\.exe'\) \/Create \/TN 'OriginRouterDaemon' \/XML \$file \/F/);
+    assert.ok(!script.includes(path));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }

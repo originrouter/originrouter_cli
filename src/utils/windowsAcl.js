@@ -99,16 +99,17 @@ export function parseIcaclsListingRestricted(output) {
   const aces = String(output || "")
     .split(/\r?\n/)
     .filter((line) => line.includes(":(") && !/Mandatory Label\\/i.test(line));
-  if (aces.some((ace) => /\(I\)/.test(ace))) return false;
+  const broadPrincipal = /(?:^|[\s\\])(?:Users|Everyone|Authenticated Users|用户|所有人|经过身份验证的用户|\*?S-1-(?:1-0|5-11|5-32-545)):\(/i;
+  if (aces.some((ace) => /\(I\)/.test(ace) || broadPrincipal.test(ace))) return false;
   if (aces.length === 2) return true;
+  const adminName = /(?:^|\s)(?:BUILTIN\\)?(?:Administrators|管理员|Administratoren|Administrateurs|Administradores|Администраторы):\(/i;
   return aces.length === 3 && aces.filter((ace) => (
-    /(?:^|[\s\\])Administrators:\(/i.test(ace)
-      || ace.includes(BUILTIN_ADMINISTRATORS_SID + ":(")
+    adminName.test(ace) || ace.includes(BUILTIN_ADMINISTRATORS_SID + ":(")
   )).length === 1;
 }
 
 /**
- * True when `path`'s ACL grants nothing beyond the current user and SYSTEM.
+ * True when the path's ACL is limited to the user, SYSTEM and optionally Administrators.
  *
  * Used to skip the (process-spawning) repair on the overwhelmingly common
  * case where the ACL is already correct, so a normal command pays one cheap

@@ -171,6 +171,11 @@ console.log("windows ACL tests ok");
   assert.equal(parseIcaclsListingRestricted(userAndSystem), true);
   assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  BUILTIN\\Administrators:(OI)(CI)(F)"), true);
   assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  *S-1-5-32-544:(OI)(CI)(F)"), true);
+  assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  BUILTIN\\管理员:(OI)(CI)(F)"), true);
+  assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  CONTOSO\\Administrators:(OI)(CI)(F)"), false);
+  const openDirectory = userAndSystem.replace("CONTOSO\\alice", "Everyone");
+  assert.equal(parseIcaclsListingRestricted(openDirectory), false);
+  assert.equal(parseIcaclsListingRestricted(openDirectory + "\n  BUILTIN\\Administrators:(OI)(CI)(F)"), false);
   assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  BUILTIN\\Users:(OI)(CI)(F)"), false);
   assert.equal(parseIcaclsListingRestricted(userAndSystem + "\n  BUILTIN\\Administrators:(I)(OI)(CI)(F)"), false);
 }

@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, platform, tmpdir, userInfo } from "node:os";
@@ -398,16 +399,57 @@ function windowsServiceUser() {
   return USERDOMAIN && USERNAME ? USERDOMAIN + "\\" + USERNAME : userInfo().username;
 }
 
-function runElevatedServiceAction(action, { targetUser = windowsServiceUser(), environmentPath } = {}) {
-  const command = buildWindowsElevationCommand({
-    nodePath: process.execPath,
-    cliPath: cliEntryPath(),
-    action,
-    stateDir: win32Path.resolve(getStateDir()),
-    workingDirectory: homedir(),
-    targetUser,
-    environmentPath,
-  });
+function isInWindowsServiceHome(path, stateDir) {
+  const relative = win32Path.relative(stateDir, path);
+  return relative !== ".." && !relative.startsWith("..\\") && !win32Path.isAbsolute(relative);
+}
+
+export function buildProtectedTaskElevationCommand(action, configPath) {
+  const task = psSingleQuote(WINDOWS_TASK);
+  let operation;
+  if (action === "install") {
+    const payload = gzipSync(readFileSync(configPath)).toString("base64");
+    operation = [
+      "$file = [IO.Path]::GetTempFileName()",
+      "try {",
+      "$bytes = [Convert]::FromBase64String(" + psSingleQuote(payload) + ")",
+      "$data = [IO.MemoryStream]::new($bytes)",
+      "$gzip = [IO.Compression.GZipStream]::new($data, [IO.Compression.CompressionMode]::Decompress)",
+      "$output = [IO.File]::Create($file)",
+      "try { $gzip.CopyTo($output) } finally { $output.Dispose(); $gzip.Dispose(); $data.Dispose() }",
+      "& (Join-Path $env:SystemRoot 'System32\\schtasks.exe') /Create /TN " + task + " /XML $file /F",
+      "exit $LASTEXITCODE",
+      "} finally { [IO.File]::Delete($file) }",
+    ].join("\n");
+  } else if (action === "uninstall") {
+    operation = "& (Join-Path $env:SystemRoot 'System32\\schtasks.exe') /Delete /TN " + task + " /F; exit $LASTEXITCODE";
+  } else {
+    throw new Error("Cannot elevate unsupported service action: " + action);
+  }
+  const args = "-NoProfile -NonInteractive -EncodedCommand " + powershellEncodedCommand("$ErrorActionPreference = 'Stop'\n" + operation);
+  return "$ErrorActionPreference = 'Stop'; $powershell = Join-Path $PSHOME 'powershell.exe'; "
+    + "$p = Start-Process -FilePath $powershell -ArgumentList " + psSingleQuote(args)
+    + " -Verb RunAs -Wait -PassThru; exit $p.ExitCode";
+}
+
+function runElevatedServiceAction(action, { targetUser = windowsServiceUser(), environmentPath, configPath } = {}) {
+  // Cross-account UAC cannot open executables beneath the caller's private
+  // state directory. In that case the OS registers the already generated XML
+  // in the elevated account, using the caller's principal and paths.
+  const nodePath = process.execPath;
+  const cliPath = cliEntryPath();
+  const stateDir = win32Path.resolve(getStateDir());
+  const command = [nodePath, cliPath].some((path) => isInWindowsServiceHome(path, stateDir))
+    ? buildProtectedTaskElevationCommand(action, configPath)
+    : buildWindowsElevationCommand({
+      nodePath,
+      cliPath,
+      action,
+      stateDir,
+      workingDirectory: homedir(),
+      targetUser,
+      environmentPath,
+    });
   console.log(`Administrator approval is needed to ${action} the background service.`);
   console.log(">>> Click \"Yes\" on the Windows permission prompt to continue. <<<");
   try {
@@ -671,7 +713,7 @@ function writeWindowsTaskXml(path, body) {
 }
 
 function registerWindowsTask(configPath, { dryRun = false, elevationContext } = {}) {
-  runSchtasks(["/Create", "/TN", WINDOWS_TASK, "/XML", configPath, "/F"], { dryRun, elevationContext });
+  runSchtasks(["/Create", "/TN", WINDOWS_TASK, "/XML", configPath, "/F"], { dryRun, elevationContext: { ...elevationContext, configPath } });
   const verify = `$ErrorActionPreference = 'Stop'; $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect(); $task = $scheduler.GetFolder('\\').GetTask(${psSingleQuote(WINDOWS_TASK)}); [xml]$expected = Get-Content -LiteralPath ${psSingleQuote(configPath)} -Raw; [xml]$actual = $task.Xml; if ($expected.Task.Actions.Exec.Command -cne $actual.Task.Actions.Exec.Command -or $expected.Task.Actions.Exec.Arguments -cne $actual.Task.Actions.Exec.Arguments -or $expected.Task.Actions.Exec.WorkingDirectory -cne $actual.Task.Actions.Exec.WorkingDirectory) { throw 'The registered service action differs from its configuration file.' }`;
   run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(verify)], { dryRun });
 }
