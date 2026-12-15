@@ -11,6 +11,7 @@ import { DEFAULT_BIND_ADDRESS } from "../local/localApi.js";
 import { loopbackDialHost } from "../local/localApiHttp.js";
 import { getStateDir, readDaemonState, readLocalApiConfig } from "../persistence/state.js";
 import { quoteWindowsArgument } from "../utils/spawn.js";
+import { currentUserSid } from "../utils/windowsAcl.js";
 
 const SERVICE_LABEL = "com.originrouter.daemon";
 const SYSTEMD_UNIT = "originrouter.service";
@@ -395,8 +396,7 @@ export function buildWindowsElevationCommand({
 }
 
 function windowsServiceUser() {
-  const { USERDOMAIN, USERNAME } = process.env;
-  return USERDOMAIN && USERNAME ? USERDOMAIN + "\\" + USERNAME : userInfo().username;
+  return currentUserSid();
 }
 
 function isInWindowsServiceHome(path, stateDir) {
@@ -1147,7 +1147,7 @@ export function daemonServiceAction(args) {
 
 export async function handleServiceCommand(args) {
   const { action, dryRun, stateDir, targetUser, workingDirectory, environmentPath } = parseServiceArgs(args);
-  const elevated = platform() === "win32" && args.includes(ELEVATION_FLAG) && Boolean(stateDir && targetUser);
+  const elevated = platform() === "win32" && args.includes(ELEVATION_FLAG) && Boolean(stateDir);
   if (!action || action === "--help" || action === "-h") {
     printServiceUsage();
     return;
@@ -1155,7 +1155,9 @@ export async function handleServiceCommand(args) {
   assertNotRunningUnderSudo({ command: ["service", action, ...(dryRun ? ["--dry-run"] : [])].join(" ") });
   if (stateDir && platform() === "win32") process.env.ORIGINROUTER_HOME = stateDir;
   if (action === "install") {
-    installService({ dryRun, targetUser, workingDirectory, environmentPath, elevated });
+    installService({
+      dryRun, targetUser: elevated ? targetUser ?? null : targetUser, workingDirectory, environmentPath, elevated,
+    });
     return;
   }
   if (action === "refresh") {
