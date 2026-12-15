@@ -10,7 +10,18 @@
 // UTC epochs. A string comparison would fail on every machine but an English
 // one in UTC. `etime` is a bare `[[dd-]hh:]mm:ss` counter, so the same
 // process yields the same number everywhere.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+
+const runFileAsync = promisify(execFile);
+const WINDOWS_START_CACHE_TTL_MS = 5_000;
+const windowsStartCache = new Map();
+const WINDOWS_QUERY_OPTIONS = { encoding: "utf8", windowsHide: true, timeout: 3_000 };
+const PS_QUERY_OPTIONS = { encoding: "utf8", timeout: 3_000 };
+
+export function resetProcessLivenessCacheForTest() {
+  windowsStartCache.clear();
+}
 
 // `etime` counts in whole seconds, and the `ps` snapshot is taken a moment
 // before we read the clock, so the derived start time is off by up to a
@@ -34,19 +45,6 @@ export function parseElapsedSeconds(value) {
   return (Number(days || 0) * 86400) + (hours * 3600) + (minutes * 60) + seconds;
 }
 
-function runPs(args) {
-  try {
-    // `ps` complains on stderr about pids it does not like — a pid that has
-    // never existed, say — and that complaint is not the reader's problem.
-    return execFileSync("ps", args, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return "";
-  }
-}
-
 function pidExists(pid) {
   try {
     process.kill(pid, 0);
@@ -57,56 +55,74 @@ function pidExists(pid) {
   }
 }
 
-function readWindowsProcessStartEpochs(wanted) {
+function prepareWindowsQuery(wanted, now, isPidAlive) {
   const starts = new Map();
-  const alive = wanted.filter((pid) => pidExists(pid));
-  if (alive.length === 0) return { starts, queried: true };
-  try {
-    const filter = alive.map((pid) => `ProcessId=${pid}`).join(" OR ");
-    const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $([DateTimeOffset]$_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds()" } }`;
-    const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-      timeout: 3000,
-    });
-    for (const line of String(output).split(/\r?\n/)) {
-      const match = line.trim().match(/^(\d+)\s+(\d+)$/);
-      if (!match) continue;
-      const pid = Number(match[1]);
-      const epochMs = Number(match[2]);
-      if (alive.includes(pid) && Number.isFinite(epochMs)) {
-        starts.set(pid, epochMs);
-      }
+  const missing = [];
+  for (const [pid, { expiresAt }] of windowsStartCache) {
+    if (expiresAt <= now) windowsStartCache.delete(pid);
+  }
+  for (const pid of wanted) {
+    if (!isPidAlive(pid)) {
+      windowsStartCache.delete(pid);
+      continue;
     }
-    return { starts, queried: true };
-  } catch {
-    return { starts, queried: false };
+    const cached = windowsStartCache.get(pid);
+    if (cached) starts.set(pid, cached.epochMs);
+    else missing.push(pid);
+  }
+  return { starts, missing };
+}
+
+function windowsQueryArgs(pids) {
+  const filter = pids.map((pid) => "ProcessId=" + pid).join(" OR ");
+  const script = "Get-CimInstance Win32_Process -Filter '" + filter
+    + "' | ForEach-Object { if ($_.CreationDate) { \"$($_.ProcessId) $(([DateTimeOffset]$_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds())\" } }";
+  return ["-NoProfile", "-NonInteractive", "-Command", script];
+}
+
+function storeWindowsStarts(output, query, { now, isPidAlive }, sampledAt) {
+  const expiresAt = sampledAt + WINDOWS_START_CACHE_TTL_MS;
+  for (const line of String(output).split(/\r?\n/)) {
+    const match = line.trim().match(/^(\d+)\s+(\d+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const epochMs = Number(match[2]);
+    if (!query.missing.includes(pid) || !Number.isFinite(epochMs) || !isPidAlive(pid)) continue;
+    query.starts.set(pid, epochMs);
+    if (now() < expiresAt && (windowsStartCache.get(pid)?.expiresAt ?? 0) <= expiresAt) {
+      windowsStartCache.set(pid, { epochMs, expiresAt });
+    }
   }
 }
 
-// The start time of every pid in `pids`, as a UTC epoch in milliseconds.
-// A pid that is not running has no entry in the map.
-export function readProcessStartEpochs(pids, {
-  ps = null,
-  now = Date.now,
-  platform = process.platform,
+function readWindowsProcessStartEpochs(wanted, {
+  exec = execFileSync, now = Date.now, isPidAlive = pidExists,
 } = {}) {
-  const wanted = [...new Set(pids.map((pid) => Number(pid)).filter((pid) => (
-    Number.isInteger(pid) && pid > 0
-  )))];
-  const starts = new Map();
-  if (wanted.length === 0) return starts;
-
-  if (platform === "win32" && !ps) {
-    return readWindowsProcessStartEpochs(wanted).starts;
-  }
-
-  const output = (ps || runPs)(["-o", "pid=,etime=", "-p", wanted.join(",")]);
-  if (!output) return starts;
-
   const sampledAt = now();
-  for (const line of String(output).split("\n")) {
+  const query = prepareWindowsQuery(wanted, sampledAt, isPidAlive);
+  if (!query.missing.length) return { starts: query.starts, queried: true };
+  try {
+    const output = exec("powershell.exe", windowsQueryArgs(query.missing), {
+      ...WINDOWS_QUERY_OPTIONS, stdio: ["ignore", "pipe", "ignore"],
+    });
+    storeWindowsStarts(output, query, { now, isPidAlive }, sampledAt);
+    return { starts: query.starts, queried: true };
+  } catch {
+    return { starts: query.starts, queried: false };
+  }
+}
+
+function wantedPids(pids) {
+  return [...new Set(pids.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0))];
+}
+
+function psArgs(wanted) {
+  return ["-o", "pid=,etime=", "-p", wanted.join(",")];
+}
+
+function readPsStarts(wanted, output, sampledAt) {
+  const starts = new Map();
+  for (const line of String(output || "").split("\n")) {
     const match = line.trim().match(/^(\d+)\s+(.+)$/);
     if (!match) continue;
     const pid = Number(match[1]);
@@ -115,6 +131,51 @@ export function readProcessStartEpochs(pids, {
     starts.set(pid, sampledAt - (elapsed * 1000));
   }
   return starts;
+}
+
+// The start time of every pid in `pids`, as a UTC epoch in milliseconds.
+// A pid that is not running has no entry in the map.
+export function readProcessStartEpochs(pids, options = {}) {
+  const { ps, now = Date.now, platform = process.platform } = options;
+  const wanted = wantedPids(pids);
+  if (wanted.length === 0) return new Map();
+  if (platform === "win32" && !ps) return readWindowsProcessStartEpochs(wanted, options).starts;
+
+  let output = "";
+  if (ps) output = ps(psArgs(wanted));
+  else try {
+    output = execFileSync("ps", psArgs(wanted), { ...PS_QUERY_OPTIONS, stdio: ["ignore", "pipe", "ignore"] });
+  } catch (error) {
+    // ps can exit nonzero while reporting some of the requested live PIDs.
+    output = error.stdout || "";
+  }
+  return readPsStarts(wanted, output, now());
+}
+
+export async function readProcessStartEpochsAsync(pids, {
+  ps, now = Date.now, platform = process.platform, isPidAlive = pidExists, execAsync = runFileAsync,
+} = {}) {
+  const wanted = wantedPids(pids);
+  if (wanted.length === 0) return new Map();
+  if (platform === "win32" && !ps) {
+    const sampledAt = now();
+    const query = prepareWindowsQuery(wanted, sampledAt, isPidAlive);
+    if (query.missing.length) {
+      try {
+        const { stdout } = await execAsync("powershell.exe", windowsQueryArgs(query.missing), WINDOWS_QUERY_OPTIONS);
+        storeWindowsStarts(stdout, query, { now, isPidAlive }, sampledAt);
+      } catch {}
+    }
+    return query.starts;
+  }
+  let output = "";
+  if (ps) output = await ps(psArgs(wanted));
+  else try {
+    ({ stdout: output } = await execAsync("ps", psArgs(wanted), PS_QUERY_OPTIONS));
+  } catch (error) {
+    output = error.stdout || "";
+  }
+  return readPsStarts(wanted, output, now());
 }
 
 // The start time of one process, or null when it is not running.
@@ -138,8 +199,11 @@ export function isSameLiveProcess(pid, startedAt, {
   const numericPid = Number(pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) return false;
   if (platform === "win32" && !ps) {
-    if (!pidExists(numericPid)) return false;
-    const { starts, queried } = readWindowsProcessStartEpochs([numericPid]);
+    if (!pidExists(numericPid)) {
+      windowsStartCache.delete(numericPid);
+      return false;
+    }
+    const { starts, queried } = readWindowsProcessStartEpochs([numericPid], { now });
     const start = starts.get(numericPid) ?? null;
     if (start === null) {
       // If PowerShell could not run on this host, avoid falsely treating a live

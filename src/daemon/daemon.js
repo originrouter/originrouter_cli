@@ -1,3 +1,7 @@
+import { join } from "node:path";
+import { initializeDefaultCloudRoutes } from "../commands/agentRouteSetup.js";
+import { rotateLogFileIfNeeded } from "../utils/logRotation.js";
+import { installDaemonProxyTransport } from "../utils/proxyTransport.js";
 import { createAttachmentGrantClient, captureRelayAccountContext } from "../agent/bridgeReporter.js";
 import { pruneExpiredAttachments, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { AttachmentRelayTransfers } from "../attachments/ossAttachmentTransfer.js";
@@ -167,12 +171,21 @@ export function ensureSafeDaemonWorkingDirectory({
   }
 }
 
+function rotateDaemonLogs(stateDir) {
+  if (platform() === "win32") return;
+  for (const [name, fd] of [["daemon.out.log", 1], ["daemon.err.log", 2]]) {
+    rotateLogFileIfNeeded(join(stateDir, "logs", name), { openFd: fd });
+  }
+}
+
 export async function startDaemon(args) {
   installConsoleTimestamps();
   ensureSafeDaemonWorkingDirectory();
 
   const { options } = parseOptions(args);
   const stateDir = ensureStateDir();
+  rotateDaemonLogs(stateDir);
+  const proxyTransport = installDaemonProxyTransport();
   // Every control-plane and relay request this process makes goes out
   // through this `fetch`, so putting the proof wrapper here covers the
   // call sites that do not know DPoP exists. It changes a request only
@@ -205,6 +218,7 @@ export async function startDaemon(args) {
       }
     },
   });
+  void initializeDefaultCloudRoutes({ stateDir }).catch(() => {});
   const localApiConfig = readLocalApiConfig();
 
   // Stage 6: ensure the bearer token file exists before binding the API.
@@ -290,6 +304,7 @@ export async function startDaemon(args) {
   // one only when the plan said the relay takes one.
   let relayCarriesAuthToken = false;
   const relayClient = new RelayClient({
+    wsAgent: proxyTransport.wsAgent,
     relayUrl,
     deviceId: effectiveDeviceId,
     authToken: null,
@@ -1036,6 +1051,11 @@ export async function startDaemon(args) {
       agentCatalog.close();
     } catch (e) {
       console.error(`[daemon] agent catalog close: ${e.message}`);
+    }
+    try {
+      await proxyTransport.close();
+    } catch (error) {
+      console.error("[daemon] network proxy shutdown failed (" + (error.code || error.name) + ")");
     }
     process.exit(exitCode);
   };

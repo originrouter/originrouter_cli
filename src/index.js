@@ -1,4 +1,5 @@
 import { startDaemon } from "./daemon/daemon.js";
+import { runWindowsDaemonSupervisor } from "./daemon/windowsSupervisor.js";
 import { DEFAULT_BIND_ADDRESS } from "./local/localApi.js";
 import { loopbackDialHost } from "./local/localApiHttp.js";
 import {
@@ -1519,6 +1520,10 @@ async function printDoctor(args = []) {
 
 export async function main(argv) {
   const [command, ...args] = argv;
+  if (command === "daemon-supervisor") {
+    process.exitCode = await runWindowsDaemonSupervisor(args);
+    return;
+  }
   const daemonAction = command === "daemon" ? daemonServiceAction(args) : null;
   if (command === "setup" || daemonAction) {
     assertNotRunningUnderSudo({ command: argv.join(" ") });
@@ -1529,7 +1534,7 @@ export async function main(argv) {
   // call sites that do not know DPoP exists. It changes a request only
   // when this device has registered a key for the deployment it is going
   // to; everything else goes out exactly as it was written.
-  installDpopFetch({ stateDir: getStateDir() });
+  if (command !== "daemon" || daemonAction) installDpopFetch({ stateDir: getStateDir() });
 
   if (!command) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
@@ -1588,9 +1593,7 @@ export async function main(argv) {
   // a 30-40s cloud token/catalogue round trip when offline or behind a proxy.
   const isForegroundDaemon = command === "daemon" && !daemonAction;
   const skipCloudRouteSeeding = command === "service" || command === "services" || command === "daemon-port" || daemonAction;
-  if (isForegroundDaemon) {
-    void initializeDefaultCloudRoutes({ stateDir: ensureStateDir() }).catch(() => {});
-  } else if (!skipCloudRouteSeeding) {
+  if (!isForegroundDaemon && !skipCloudRouteSeeding) {
     try {
       await initializeDefaultCloudRoutes({ stateDir: ensureStateDir() });
     } catch {
@@ -1723,6 +1726,12 @@ export async function main(argv) {
     // Keyed on the recorded daemon being alive, not on a service being installed:
     // the supervisor may be between restarts, and refusing then would leave the
     // machine waiting on launchd instead of starting.
+    const homeIndex = args.indexOf("--originrouter-service-home");
+    if (homeIndex >= 0) {
+      const stateDir = args[homeIndex + 1];
+      if (!stateDir || stateDir.startsWith("--")) throw new Error("Missing value for --originrouter-service-home");
+      process.env.ORIGINROUTER_HOME = stateDir;
+    }
     assertNoRunningDaemon();
     await startDaemon(args);
     return;

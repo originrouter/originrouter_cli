@@ -5,7 +5,7 @@ They do not change an Agent's API endpoint, model alias, login or billing.
 
 ## Selection and scope
 
-For installations and Agent child processes, OriginRouter uses this order:
+For installations, Agent child processes and the background daemon, OriginRouter uses this order:
 
 1. Existing `http_proxy` / `HTTP_PROXY`, `https_proxy` / `HTTPS_PROXY`, or
    `all_proxy` / `ALL_PROXY`. Existing values are not replaced by OS settings.
@@ -66,9 +66,11 @@ successful `--version` verifies startup, not login or a model request.
 - `NO_PROXY` wildcard and CIDR matching also varies by client. Keeping the
   user's values does not guarantee that every external tool interprets them
   identically.
-- Exporting variables for a child does not itself configure OriginRouter's
-  Node HTTP, fetch or WebSocket transports. Each transport needs compatible
-  proxy handling. Do not infer full network support from child startup alone.
+- At startup, the daemon resolves HTTP(S) proxy settings for its HTTP requests
+  and Relay WebSocket connection. Its Local API requests to localhost,
+  127.0.0.1 and ::1 always connect directly. With SOCKS-only settings, the
+  daemon warns once and connects directly. The Network proxy check in
+  `originrouter doctor` reports the selected proxy with credentials masked.
 - macOS live tests pass. Windows/Linux settings have fixture coverage; their
   complete native installation/network paths still need platform testing.
 

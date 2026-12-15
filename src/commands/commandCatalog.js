@@ -440,6 +440,7 @@ export const COMMAND_CATALOG = [
     ],
     valuesFor: { "--relay-mode": ["auto", "cloud", "local", "custom"] },
   }),
+  leaf("daemon-supervisor", "Run the Windows daemon supervisor", { hidden: true }),
   leaf("daemon-port", "Print the running daemon's Local API URL"),
   leaf("agy", "Start native Antigravity CLI with automatic proxy environment", {
     options: ["--native-config"],

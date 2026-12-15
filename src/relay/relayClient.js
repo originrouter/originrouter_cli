@@ -76,6 +76,7 @@ export class RelayClient {
     proofProvider = null,
     authTokenProvider = null,
     handshakeTimeoutMs = DEFAULT_WS_HANDSHAKE_TIMEOUT_MS,
+    wsAgent = null,
     heartbeatIntervalMs = 15_000,
     heartbeatTimeoutMs = 45_000,
     e2eeAckTimeoutMs = 30_000,
@@ -92,6 +93,7 @@ export class RelayClient {
     // the request is sent. See [_resolveAuthToken].
     this.authTokenProvider = authTokenProvider;
     this.handshakeTimeoutMs = handshakeTimeoutMs;
+    this.wsAgent = wsAgent;
     this.heartbeatIntervalMs = Math.max(10, Number(heartbeatIntervalMs) || 15_000);
     this.heartbeatTimeoutMs = Math.max(
       this.heartbeatIntervalMs * 2,
@@ -314,7 +316,12 @@ export class RelayClient {
       }
     }
     const connectedSocket = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, { headers, handshakeTimeout: this.handshakeTimeoutMs });
+      const agent = url.protocol === "ws:" ? this.wsAgent?.httpAgent || this.wsAgent : this.wsAgent;
+      const ws = new WebSocket(url, {
+        headers,
+        handshakeTimeout: this.handshakeTimeoutMs,
+        ...(agent ? { agent } : {}),
+      });
       let heartbeatTimer = null;
       let lastActivityAt = this.now();
       const markActivity = () => {
