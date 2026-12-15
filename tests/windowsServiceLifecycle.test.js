@@ -12,28 +12,45 @@ function powershell(script) {
   return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 15_000, stdio: "pipe" });
 }
 
-function runTask(options) {
-  const launcherPath = fileURLToPath(new URL("../bin/originrouter-windows-service.js", import.meta.url));
-  const xml = buildWindowsTaskXml({ ...options, launcherPath });
-  const encoded = xml.match(/--encoded-command ([^<]+)<\/Arguments>/)[1];
-  return execFileSync("wscript.exe", ["//B", "//NoLogo", "//E:JScript", launcherPath, "--encoded-command", encoded], { timeout: 15_000, stdio: "pipe" });
+const launcherPath = fileURLToPath(new URL("../bin/originrouter-windows-service.js", import.meta.url));
+
+function runTask({ stateDir, cliPath }) {
+  const xml = buildWindowsTaskXml({ stateDir, cliPath, nodePath: process.execPath, launcherPath });
+  const escaped = xml.match(/<Arguments>([^<]+)<\/Arguments>/)[1];
+  const entities = { quot: '"', apos: "'", amp: "&", lt: "<", gt: ">" };
+  const args = [...escaped.replace(/&(quot|apos|amp|lt|gt);/g, (_, entity) => entities[entity])
+    .matchAll(/"([^"]+)"|([^\s"]+)/g)].map((match) => match[1] || match[2]);
+  return execFileSync("wscript.exe", args, { timeout: 15_000, stdio: "pipe" });
 }
 
 test("Windows task wrapper logs output and preserves failure exit codes", { skip: process.platform !== "win32" }, (t) => {
   const stateDir = mkdtempSync(join(tmpdir(), "originrouter task O'Brien 中文 "));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const cliPath = join(stateDir, "CLI & test.cjs");
-  const stdoutPath = join(stateDir, "out.log");
-  const stderrPath = join(stateDir, "err.log");
-  writeFileSync(cliPath, 'console.log(JSON.stringify(process.argv.slice(2))); console.error("fixture error"); process.exitCode = 23;');
-  assert.throws(() => runTask({ nodePath: process.execPath, cliPath, stdoutPath, stderrPath, stateDir }), (error) => error.status === 23);
+  const stdoutPath = join(stateDir, "logs", "daemon.out.log");
+  const stderrPath = join(stateDir, "logs", "daemon.err.log");
+  writeFileSync(cliPath, [
+    'if (process.argv[2] === "daemon-supervisor") {',
+    '  import(' + JSON.stringify(new URL("../bin/originrouter.js", import.meta.url).href) + ');',
+    '} else {',
+    '  console.log(JSON.stringify(process.argv.slice(2)));',
+    '  console.error("fixture error");',
+    '  process.exitCode = 23;',
+    '}',
+  ].join("\n"));
+  assert.throws(() => runTask({ cliPath, stateDir }), (error) => error.status === 23);
   assert.deepEqual(JSON.parse(readFileSync(stdoutPath, "utf8")), ["daemon", "--originrouter-service-home", stateDir]);
   assert.match(readFileSync(stderrPath, "utf8"), /fixture error/);
-  assert.throws(() => runTask({ nodePath: join(stateDir, "missing.exe"), cliPath, stdoutPath, stderrPath, stateDir }), (error) => error.status === 1);
-  assert.ok(readFileSync(stderrPath, "utf8").length > "fixture error".length);
   writeFileSync(join(stateDir, "service-start-failed"), "failed");
-  // A scheduled retry must stop without starting even an invalid executable.
-  runTask({ nodePath: join(stateDir, "missing.exe"), cliPath, stdoutPath, stderrPath, stateDir });
+  runTask({ cliPath, stateDir });
+  assert.deepEqual(JSON.parse(readFileSync(stdoutPath, "utf8")), ["daemon", "--originrouter-service-home", stateDir]);
+});
+
+test("Windows launcher accepts a legacy encoded PowerShell command", { skip: process.platform !== "win32" }, () => {
+  const encoded = Buffer.from("exit 23", "utf16le").toString("base64");
+  assert.throws(() => execFileSync("wscript.exe", [
+    "//B", "//NoLogo", "//E:JScript", launcherPath, "--encoded-command", encoded,
+  ], { timeout: 15_000, stdio: "pipe" }), (error) => error.status === 23);
 });
 
 test("Windows stop finds a daemon without state and kills its descendants, preserving another home", { skip: process.platform !== "win32" }, async (t) => {
@@ -42,7 +59,7 @@ test("Windows stop finds a daemon without state and kills its descendants, prese
   const cliPath = join(stateDir, "daemon fixture.cjs");
   const childPath = join(stateDir, "child.pid");
   writeFileSync(cliPath, `if (process.argv[4] === ${JSON.stringify(stateDir)}) { const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']); require('node:fs').writeFileSync(${JSON.stringify(childPath)}, String(child.pid)); } setInterval(() => {}, 1000);`);
-  const owned = spawn(process.execPath, [cliPath, "daemon", "--originrouter-service-home", stateDir], { windowsHide: true, stdio: "ignore" });
+  const owned = spawn(process.execPath, [cliPath, "daemon-supervisor", "--originrouter-service-home", stateDir], { windowsHide: true, stdio: "ignore" });
   const other = spawn(process.execPath, [cliPath, "daemon", "--originrouter-service-home", `${stateDir} other`], { windowsHide: true, stdio: "ignore" });
   t.after(() => { owned.kill(); other.kill(); });
   let descendant;

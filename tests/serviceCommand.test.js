@@ -14,6 +14,7 @@ import {
   buildServiceEnvironmentPath,
   buildSystemdUnit,
   buildWindowsTaskXml,
+  buildWindowsStopCommand,
   buildWindowsElevationCommand,
   daemonServiceAction,
   isServiceStoppedByUser,
@@ -54,7 +55,7 @@ const common = {
   const value = buildServiceEnvironmentPath({
     nodePath: "C:\\Program Files\\nodejs\\node.exe",
     cliPath: "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@originrouter\\cli\\bin\\originrouter.js",
-    inheritedPath: "C:\\custom;C:\\Windows\\System32;C:\\custom",
+    inheritedPath: "C:\\custom;C:\\Windows\\System32;c:\\CUSTOM",
     currentPlatform: "win32",
     env: {
       APPDATA: "C:\\Users\\me\\AppData\\Roaming",
@@ -67,6 +68,7 @@ const common = {
   assert.equal(entries[1], "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@originrouter\\cli\\bin");
   assert.equal(entries.filter((item) => item === "C:\\custom").length, 1);
   assert.ok(entries.includes("C:\\Windows\\System32"));
+  assert.ok(!entries.includes("c:\\CUSTOM"));
   assert.ok(entries.includes("C:\\Users\\me\\AppData\\Roaming\\npm"));
   assert.ok(entries.includes("C:\\Users\\me\\AppData\\Local\\agy\\bin"));
   assert.ok(entries.includes("C:\\Users\\me\\.local\\bin"));
@@ -102,7 +104,8 @@ const common = {
     ...common,
     nodePath: "C:\\Program Files\\nodejs\\node.exe",
     cliPath: "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\originrouter-cli\\bin\\originrouter.js",
-    environmentPath: "C:\\Program Files\\nodejs;C:\\Users\\me\\AppData\\Roaming\\npm",
+    stateDir: "C:\\Users\\me\\.originrouter",
+    launcherPath: "C:\\or\\launch.js",
     workingDirectory: "C:\\Users\\O'Brien & Me",
     targetUser: "CEDRIC\\Cedric0916",
   });
@@ -115,24 +118,17 @@ const common = {
   assert.doesNotMatch(task, /<Interval>PT0?S<\/Interval>/);
   assert.doesNotMatch(task, /<Interval>PT\d+S<\/Interval>/);
   assert.match(task, /wscript\.exe<\/Command>/);
-  assert.match(task, /originrouter-windows-service\.js/);
-  const encoded = task.match(/--encoded-command ([^<]+)<\/Arguments>/)?.[1];
-  const decoded = Buffer.from(encoded, "base64").toString("utf16le");
-  assert.match(decoded, /\$env:PATH =/);
-  // The wrapper must use PowerShell single-quote literals. JSON.stringify
-  // escaping emits backslash-escaped quotes, which PowerShell does not honor,
-  // so the encoded script failed to parse and the daemon never launched.
-  assert.doesNotMatch(decoded, /\\"/);
-  assert.match(decoded, /-ArgumentList '[^']* daemon --originrouter-service-home /);
-  assert.match(decoded, /while \(\$true\)/);
-  assert.match(decoded, new RegExp(`\\$code -ne ${DAEMON_RESTART_EXIT_CODE}`));
-  assert.match(decoded, /\$rapid -ge 5/);
-  assert.match(decoded, /service-start-failed/);
-  assert.match(task, /\/\/B \/\/NoLogo \/\/E:JScript/);
-  assert.match(decoded, /Program Files\\nodejs/);
+  const args = task.match(/<Arguments>([^<]+)<\/Arguments>/)[1];
+  assert.ok(args.startsWith("//B //NoLogo //E:JScript &quot;C:\\or\\launch.js&quot; --node &quot;"));
+  assert.match(args, / --cli &quot;[^&]+&quot; --home &quot;C:\\Users\\me\\\.originrouter&quot;$/);
+  assert.doesNotMatch(args, /encoded-command|powershell/i);
   assert.ok(task.includes("<WorkingDirectory>C:\\Users\\O&apos;Brien &amp; Me</WorkingDirectory>"));
   assert.ok(task.includes("<UserId>CEDRIC\\Cedric0916</UserId>"));
-  assert.ok(decoded.includes("-WorkingDirectory 'C:\\Users\\O''Brien & Me'"));
+
+  const stop = buildWindowsStopCommand({ cliPath: "C:\\or\\launcher.cjs", stateDir: "C:\\or\\state" });
+  assert.ok(stop.includes("daemon(?:-supervisor)?"));
+  assert.ok(stop.includes("Sort-Object"));
+  assert.ok(stop.includes("--originrouter-service-home\\s+"));
 
 }
 

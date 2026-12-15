@@ -1,3 +1,4 @@
+import { maskProxyUrl, resolveDaemonProxyConfig } from "../utils/proxyTransport.js";
 // Stage 9.8 — `originrouter doctor` 诊断命令。
 //
 // 跑一组 PASS/FAIL/WARN 检查，30 秒内回答"为什么我的 CLI 不工作"。
@@ -70,6 +71,7 @@ export async function runDoctor(options = {}) {
     _checkCodingKeyShape(stateDir),
     _checkBackgroundService(stateDir),
     ..._checkLinuxUserLinger(),
+    _checkNetworkProxy(),
     _checkRuntimeIntegrity(),
     ...(process.platform === "win32" ? [_checkWindowsGitBash()] : []),
     _checkDuplicateInstalls(),
@@ -245,6 +247,26 @@ function _checkLinuxUserLinger() {
     next: "Run " + String.fromCharCode(96) + "sudo loginctl enable-linger " + username + String.fromCharCode(96)
       + " so this device stays online after logout.",
   }];
+}
+
+function _checkNetworkProxy() {
+  const name = "Network proxy";
+  try {
+    const { httpProxy, unsupportedSocks, source } = resolveDaemonProxyConfig();
+    if (httpProxy) return { name, status: "pass", detail: maskProxyUrl(httpProxy) + " (via " + source + ")" };
+    if (unsupportedSocks) {
+      return {
+        name, status: "warn", detail: "SOCKS-only proxy detected (" + unsupportedSocks + ")",
+        next: "Configure an HTTP CONNECT proxy address, such as http://127.0.0.1:7890.",
+      };
+    }
+    return { name, status: "pass", detail: "direct (no system or env proxy)" };
+  } catch {
+    return {
+      name, status: "warn", detail: "invalid proxy configuration",
+      next: "Set ORIGINROUTER_PROXY to a complete HTTP CONNECT proxy URL.",
+    };
+  }
 }
 
 function _checkRuntimeIntegrity() {
