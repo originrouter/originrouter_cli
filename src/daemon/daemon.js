@@ -92,6 +92,7 @@ import { CollaborationRuntime } from "../collaboration/collaborationRuntime.js";
 import { CollaborationApprovalSupervisor } from "../collaboration/collaborationApprovalSupervisor.js";
 import { buildCollaborationCapabilities } from "../collaboration/collaborationCapabilities.js";
 import { AiApprovalReviewer } from "../runtime/aiApprovalReviewer.js";
+import { AgentInjectionService } from "../context/agentInjections.js";
 import { ExternalAgentRelayRouter } from "./externalAgentRelayRouter.js";
 import { ensureRemoteCodingIdentity } from "../crypto/remoteCodingE2ee.js";
 import { RemoteCodingBridge } from "./remoteCodingBridge.js";
@@ -574,6 +575,8 @@ export async function startDaemon(args) {
   }).start();
   const remoteEnvironmentService = new RemoteEnvironmentService({stateDir});
   const deviceToolApprovalBroker = new DeviceToolApprovalBroker({registry:externalAgentRegistry, accountProvider:() => remoteEnvironmentService.store.dir()});
+  const injectionService = new AgentInjectionService({ remote: remoteEnvironmentService, scheduled: scheduledTaskScheduler });
+  externalAgentRelayRouter.injectionService = injectionService;
   const deviceToolService = new DeviceToolService({broker:deviceToolApprovalBroker, registry:externalAgentRegistry,
     scheduled:scheduledTaskScheduler, remote:remoteEnvironmentService, accountProvider:() => remoteEnvironmentService.store.dir()});
   const collaborationRuntime = new CollaborationRuntime({
@@ -786,6 +789,7 @@ export async function startDaemon(args) {
     externalAgentRegistry,
     deviceE2eeLocalGateway,
     localPairingManager,
+    injectionService,
     configProvider: () => readConfig(),
     startedAt,
     pid: process.pid,

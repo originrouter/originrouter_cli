@@ -51,7 +51,9 @@ export function injectionManifest(session, servers) {
   const hasToolDetails = Boolean(deviceServer?.toolCount);
   const supportsDeviceTools = Boolean(deviceServer || session.supportsDeviceTools);
   const group = (name, title, titleEn, tokenCount, tools) => {
-    const active = supportsDeviceTools && (!hasToolDetails || hasTool(`${name}_`));
+    const active = Array.isArray(session.injectionToolGroups)
+      ? session.supportsDeviceTools && session.injectionToolGroups.includes(name)
+      : supportsDeviceTools && (!hasToolDetails || hasTool(`${name}_`));
     return { id: `mcp.originrouter_device.${name}`, kind: "mcp_tool_group", title, titleEn,
       detail: `${name}_* (${tools})`, active, tier: "toggleable", estimatedTokens: active ? tokenCount : 0, reason: "" };
   };
@@ -63,7 +65,8 @@ export function injectionManifest(session, servers) {
     { id: "hooks.originrouter_sync", kind: "hooks", title: "审批与状态同步 Hooks", titleEn: "Approval & Sync Hooks",
       detail: "", active: session.attached === true, tier: "locked", estimatedTokens: 0, reason: "" },
     { id: "instructions.custom", kind: "instructions", title: "用户自定义追加指令", titleEn: "Custom Appended Instructions",
-      detail: "", active: false, tier: "user_defined", estimatedTokens: 0, reason: "" },
+      detail: "", active: session.customInstructionsTokens > 0, tier: "user_defined",
+      estimatedTokens: session.customInstructionsTokens || 0, reason: "" },
   ];
 }
 

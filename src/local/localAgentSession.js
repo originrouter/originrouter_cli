@@ -1951,8 +1951,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     startedAt: sessionStartedAt,
     runtime,
     supportsSubagentInput: Boolean(agent === "codex" && adapter.nativeBridge?.request),
-    ...(agent === 'agy' && adapter.supportsDeviceTools ? { supportsDeviceTools: true } : {}),
-    ...(runtime === 'agy-acp' ? { supportsDeviceTools: true, supportsRuntimeRecovery: true } : {}),
+    ...(agent === 'agy' ? { supportsDeviceTools: adapter.supportsDeviceTools === true,
+      injectionToolGroups: adapter.injectionToolGroups } : {}),
+    ...(runtime === 'agy-acp' ? { supportsRuntimeRecovery: true } : {}),
     provider: resolvedProvider?.name,
     model: nativeModel?.model || resolvedProvider?.model,
     ...(nativeModel ? {

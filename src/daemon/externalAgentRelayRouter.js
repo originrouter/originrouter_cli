@@ -69,6 +69,22 @@ export class ExternalAgentRelayRouter {
       }, { replySessionId });
     };
 
+    if (payload.type === "local_control.injections.get" || payload.type === "local_control.injections.set") {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (!this.injectionService) throw Object.assign(new Error(), { code: "unsupported" });
+        result.data = payload.type.endsWith(".get")
+          ? await this.injectionService.get() : await this.injectionService.set(payload.config);
+        result.ok = true;
+      } catch (error) {
+        result.error = error.statusCode === 400 ? "invalid_injections" : error.code === "unsupported" ? "unsupported" : "injections_unavailable";
+      }
+      await reply("local_control.injections.result", result);
+      return true;
+    }
+
     if (payload.type === "agent.context.session.request" || payload.type === "agent.context.file.request") {
       if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
           typeof payload.requestId !== "string" || !payload.requestId) return true;

@@ -555,6 +555,10 @@ export class ExternalAgentRegistry {
       deviceId: safeText(payload?.deviceId, 191),
       deviceName: safeText(payload?.deviceName, 191),
       cwd: safeText(payload?.cwd, 1024),
+      injectionToolGroups: Array.isArray(payload?.injectionToolGroups) ? payload.injectionToolGroups.filter(
+        (group) => group === "remote_env" || group === "scheduled",
+      ) : existing?.injectionToolGroups,
+      customInstructionsTokens: Number(payload?.customInstructionsTokens) || 0,
       contextMetadata: conversationChanged ? null : existing?.contextMetadata,
       contextMcpStatus: conversationChanged ? null : existing?.contextMcpStatus,
       pid: Number(payload?.pid) || null,

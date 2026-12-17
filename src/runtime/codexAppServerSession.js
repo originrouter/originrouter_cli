@@ -1,3 +1,4 @@
+import { appendedInstructions, deviceToolGroups } from "../context/agentInjections.js";
 import { estimateTokens, redactText } from "../context/tokenEstimator.js";
 import { ATTACHMENT_CAPABILITIES, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { buildCodexAppServerInputs, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
@@ -225,6 +226,10 @@ export async function runCodexAppServerSession(rawArgs) {
   const startedAt = Date.now();
   const effectiveDeviceId = device.deviceId;
   const storedConfig = readConfig();
+  const toolGroups = deviceToolGroups(storedConfig);
+  const instructions = appendedInstructions("codex", storedConfig);
+  const collaborationModeWithInstructions = (mode, currentModel, effort) =>
+    buildCodexCollaborationMode(mode, currentModel, effort, instructions);
   const proxySnapshot = readLocalProxySnapshot();
   const launchProvider = options.launchProvider
     ? prepareManagedLaunchProvider(storedConfig, "codex", options.launchProvider, options.model, proxySnapshot)
@@ -452,7 +457,7 @@ export async function runCodexAppServerSession(rawArgs) {
         ? sessionEffort
         : null;
       await client.updateThreadSettings(withCodexTurnPermission({ threadId, model: value,
-        collaborationMode: buildCodexCollaborationMode(currentMode, value, nextEffort) }));
+        collaborationMode: collaborationModeWithInstructions(currentMode, value, nextEffort) }));
       model = value;
     },
   });
@@ -835,7 +840,7 @@ export async function runCodexAppServerSession(rawArgs) {
       // would clear the one the reader chose.
       await client.updateThreadSettings(withCodexTurnPermission({
         threadId,
-        collaborationMode: buildCodexCollaborationMode(currentMode, model, requested),
+        collaborationMode: collaborationModeWithInstructions(currentMode, model, requested),
       }));
       sessionEffort = requested;
       await reportSessionEffort(payload?.requestId || null, { accepted: true });
@@ -871,7 +876,7 @@ export async function runCodexAppServerSession(rawArgs) {
         // how the thread is put back on the model's own default.
         await client.updateThreadSettings(withCodexTurnPermission({
           threadId,
-          collaborationMode: buildCodexCollaborationMode(currentMode, model, null),
+          collaborationMode: collaborationModeWithInstructions(currentMode, model, null),
         }));
       } catch {
         // The thread refused the reset. The status still tells the truth: the
@@ -1312,7 +1317,7 @@ export async function runCodexAppServerSession(rawArgs) {
     const result = await client.startTurn(withCodexTurnPermission({
       threadId: sideThreadId,
       input: textInput(text),
-      collaborationMode: buildCodexCollaborationMode(currentMode, model, sessionEffort),
+      collaborationMode: collaborationModeWithInstructions(currentMode, model, sessionEffort),
     }));
     sideTurnId = result?.turn?.id || sideTurnId;
     emitSideEvent({ type: "user.text", provider: "codex", text });
@@ -1692,7 +1697,7 @@ export async function runCodexAppServerSession(rawArgs) {
       // is the only place the app-server reads it from when a mode is set.
       // A turn that starts right after a change must be on the new level
       // rather than on the thread's older one.
-      collaborationMode: buildCodexCollaborationMode(currentMode, model, sessionEffort),
+      collaborationMode: collaborationModeWithInstructions(currentMode, model, sessionEffort),
     }));
     currentTurnId = nativeTurnState.acknowledgeStart(result?.turn?.id, currentTurnId);
     const gatewayResponseIds = gatewayResponseIdsFromTurnResult(result);
@@ -1881,7 +1886,7 @@ export async function runCodexAppServerSession(rawArgs) {
       try {
         await client.updateThreadSettings(withCodexTurnPermission({
           threadId,
-          collaborationMode: buildCodexCollaborationMode(mode, model, sessionEffort),
+          collaborationMode: collaborationModeWithInstructions(mode, model, sessionEffort),
         }));
         currentMode = mode;
         await reportMode(payload.requestId || null, { accepted: true });
@@ -1982,7 +1987,7 @@ export async function runCodexAppServerSession(rawArgs) {
       throwOnInitError: true,
       configArgs: [
         ...(String(options.runId || "").startsWith("acr_") ? codexAgentGatewayConfigArgs(sessionId, {stateDir}) : []),
-        ...codexAgentGatewayConfigArgs(sessionId, {deviceTools:true,stateDir}),
+        ...codexAgentGatewayConfigArgs(sessionId, {deviceTools:true,deviceToolGroups:toolGroups,stateDir}),
       ],
       modelProvider: options.nativeConfig !== true && routedBaseUrl
         ? {
@@ -2019,7 +2024,9 @@ export async function runCodexAppServerSession(rawArgs) {
         try { catalog?.close(); } catch {}
       }
     };
-    const threadOptions = withCodexThreadPermission({ cwd, model });
+    const threadOptions = withCodexThreadPermission({
+      cwd, model, ...(instructions ? { developerInstructions: instructions } : {}),
+    });
     if (options.resume) claimManagedThreadLock(options.resume, { required: true });
     let thread;
     if (options.resume) {
@@ -2166,7 +2173,9 @@ export async function runCodexAppServerSession(rawArgs) {
       runtime: "codex-app-server",
       supportsSubagentInput: true,
       supportsRuntimeRecovery: true,
-      supportsDeviceTools: true,
+      supportsDeviceTools: toolGroups.length > 0,
+      injectionToolGroups: toolGroups,
+      customInstructionsTokens: estimateTokens(instructions),
       provider: providerResult.provider?.name,
       model,
       permissionProfile: autonomyProfile,

@@ -1,3 +1,5 @@
+import { estimateTokens } from "../context/tokenEstimator.js";
+import { appendedInstructions, deviceToolGroups } from "../context/agentInjections.js";
 import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { buildClaudeSdkUserContent, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
@@ -455,6 +457,8 @@ export async function runClaudeSdkSession(rawArgs) {
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
   const storedConfig = readConfig();
+  const toolGroups = deviceToolGroups(storedConfig);
+  const instructions = appendedInstructions("claude", storedConfig);
   const proxySnapshot = readLocalProxySnapshot();
   const launchProvider = options.launchProvider
     ? prepareManagedLaunchProvider(storedConfig, "claude", options.launchProvider, options.model, proxySnapshot)
@@ -2214,7 +2218,7 @@ export async function runClaudeSdkSession(rawArgs) {
     const originrouterMcp = String(options.runId || "").startsWith("acr_")
       ? agentGatewayMcpConfig(sessionId, {stateDir})
       : null;
-    const deviceMcp = agentGatewayMcpConfig(sessionId, {deviceTools:true,stateDir});
+    const deviceMcp = agentGatewayMcpConfig(sessionId, {deviceTools:true,deviceToolGroups:toolGroups,stateDir});
     const sdkEnv = inheritSystemProxyEnv({ ...process.env, ...providerResult.env });
     if (process.platform === "win32" && !sdkEnv.CLAUDE_CODE_GIT_BASH_PATH) {
       const gitBash = detectWindowsGitBash({ env: sdkEnv });
@@ -2257,7 +2261,11 @@ export async function runClaudeSdkSession(rawArgs) {
         model,
         fallbackModel: modelSelection.fallbackModel,
         settings: runtimeSettingsOverride?.path,
-        mcpServers: { ...(originrouterMcp ? {originrouter: originrouterMcp} : {}), originrouter_device:deviceMcp },
+        ...(instructions ? { systemPrompt: { type: "preset", preset: "claude_code", append: instructions } } : {}),
+        mcpServers: {
+          ...(originrouterMcp ? { originrouter: originrouterMcp } : {}),
+          ...(deviceMcp ? { originrouter_device: deviceMcp } : {}),
+        },
         includeHookEvents: true,
         includePartialMessages: true,
         forwardSubagentText: true,
@@ -2342,7 +2350,9 @@ export async function runClaudeSdkSession(rawArgs) {
       nativeSessionId: claudeSessionId,
       runtime: "claude-sdk",
       supportsRuntimeRecovery: true,
-      supportsDeviceTools: true,
+      supportsDeviceTools: toolGroups.length > 0,
+      injectionToolGroups: toolGroups,
+      customInstructionsTokens: estimateTokens(instructions),
       provider: providerResult.provider?.name,
       model,
       permissionProfile: autonomyProfile,

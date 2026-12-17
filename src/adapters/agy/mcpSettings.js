@@ -2,11 +2,13 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, existsSync,
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from '../../utils/atomicFile.js';
 
 // Preserve user servers; do not put session IDs or credentials in global config.
-export async function configureAgyDeviceMcp({ home = homedir(), remove = false } = {}) {
+export async function configureAgyDeviceMcp({ home = homedir(), remove = false, onlyIfConfigured = false } = {}) {
   const target = join(home, '.gemini/config/mcp_config.json');
   const forwarder = join(home, '.gemini/config/originrouter/agy-device-mcp-forwarder.cjs');
+  if ((remove || onlyIfConfigured) && !existsSync(target)) return { path: target };
   mkdirSync(dirname(target), { recursive: true });
   const lock = `${target}.originrouter-lock`;
   let acquired = false;
@@ -48,9 +50,9 @@ export async function configureAgyDeviceMcp({ home = homedir(), remove = false }
     }
     const content = JSON.stringify(config, null, 2) + '\n';
     if (content !== original && !(remove && !existing && !legacyOwned)) {
-      writeFileSync(temporary, content, { mode: 0o600 });
       if ((existsSync(target) ? readFileSync(target, 'utf8') : '') !== original) throw new Error('Antigravity MCP configuration changed during setup');
-      renameSync(temporary, target);
+      if (original) atomicWriteFileSync(`${target}.bak`, original, { mode: 0o600 });
+      atomicWriteFileSync(target, content, { mode: 0o600 });
     }
     if (remove && (existing || legacyOwned)) rmSync(forwarder, { force: true });
     return { path: target };

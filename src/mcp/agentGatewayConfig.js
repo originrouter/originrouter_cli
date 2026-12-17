@@ -2,9 +2,9 @@ import { fileURLToPath } from "node:url";
 
 const ORIGINROUTER_BIN = fileURLToPath(new URL("../../bin/originrouter.js", import.meta.url));
 
-export function agentGatewayMcpConfig(sessionId, {deviceTools = false, stateDir = null} = {}) {
+export function agentGatewayMcpConfig(sessionId, {deviceTools = false, deviceToolGroups = null, stateDir = null} = {}) {
   const value = String(sessionId || "").trim().slice(0, 64);
-  if (!value) return null;
+  if (!value || deviceTools && Array.isArray(deviceToolGroups) && !deviceToolGroups.length) return null;
   return {
     command: process.execPath,
     ...(deviceTools ? {timeout:720_000, alwaysLoad:true} : {}),
@@ -15,12 +15,14 @@ export function agentGatewayMcpConfig(sessionId, {deviceTools = false, stateDir 
       "--originrouter-session",
       value,
       ...(deviceTools ? ["--device-tools"] : []),
+      ...(deviceTools && deviceToolGroups && deviceToolGroups.join(",") !== "remote_env,scheduled"
+        ? [`--device-tool-groups=${deviceToolGroups.join(",")}`] : []),
     ],
   };
 }
 
-export function codexAgentGatewayConfigArgs(sessionId, {deviceTools = false, stateDir = null} = {}) {
-  const config = agentGatewayMcpConfig(sessionId, {deviceTools,stateDir});
+export function codexAgentGatewayConfigArgs(sessionId, {deviceTools = false, deviceToolGroups = null, stateDir = null} = {}) {
+  const config = agentGatewayMcpConfig(sessionId, {deviceTools,deviceToolGroups,stateDir});
   if (!config) return [];
   const name = deviceTools ? "originrouter_device" : "originrouter";
   return [

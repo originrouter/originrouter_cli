@@ -24,6 +24,7 @@ import { agyQuestions, questionPanel, questionSelection } from './agy/nativeQues
 import { buildPtyPromptText, stageMessageAttachments } from '../attachments/attachmentDelivery.js';
 import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath, SessionAttachmentStore } from '../attachments/sessionAttachmentStore.js';
 import { migrateAgyQueuedAttachment } from './agy/nativeAttachments.js';
+import { deviceToolGroups } from '../context/agentInjections.js';
 import { configureAgyDeviceMcp } from './agy/mcpSettings.js';
 import { fileURLToPath } from 'node:url';
 import { AgyNativeQueueStore, validAgyQueuedMessage } from './agy/nativeQueue.js';
@@ -327,7 +328,11 @@ export class AgyAdapter extends TerminalAdapter {
     await this.openBroker();
     try { await configureAgyHooks(); } catch (error) { this.hookServer.close(); throw error; }
     // MCP integration is optional if the user's config is invalid or the name belongs to them.
-    try { await configureAgyDeviceMcp(); this.supportsDeviceTools = true; }
+    this.injectionToolGroups = deviceToolGroups();
+    try {
+      await configureAgyDeviceMcp({ remove: !this.injectionToolGroups.length });
+      this.supportsDeviceTools = this.injectionToolGroups.length > 0;
+    }
     catch (error) { this.pendingEvents.push({ type: 'agent.mcp.status', provider: 'agy', state: 'unavailable', reason: error.message }); }
     this.pendingEvents.push(this.modelStatusEvent(), this.effortStatusEvent());
     if (stateDir && !this.bindQueueOwner(conversationId || sessionId)) {
@@ -446,6 +451,7 @@ export class AgyAdapter extends TerminalAdapter {
     return { command: 'agy', args,
       env: { ...this.hookServer?.env, ...(this.supportsDeviceTools ? {
         ORIGINROUTER_AGY_MCP_SESSION: this.sessionId,
+        ORIGINROUTER_AGY_MCP_GROUPS: this.injectionToolGroups.join(','),
         ORIGINROUTER_AGY_MCP_BIN: fileURLToPath(new URL('../../bin/originrouter.js', import.meta.url)),
       } : {}) } };
   }

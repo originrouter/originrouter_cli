@@ -5,7 +5,8 @@ const readline = require('node:readline');
 const session = process.env.ORIGINROUTER_AGY_MCP_SESSION;
 const bin = process.env.ORIGINROUTER_AGY_MCP_BIN;
 if (/^[a-zA-Z0-9_-]{1,64}$/.test(session || '') && bin && isAbsolute(bin)) {
-  const child = spawn(process.execPath, [bin, 'agent-mcp-server', '--originrouter-session', session, '--device-tools'],
+  const child = spawn(process.execPath, [bin, 'agent-mcp-server', '--originrouter-session', session, '--device-tools',
+    ...(process.env.ORIGINROUTER_AGY_MCP_GROUPS ? [`--device-tool-groups=${process.env.ORIGINROUTER_AGY_MCP_GROUPS}`] : [])],
     { env: process.env, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   process.stdin.pipe(child.stdin); child.stdout.pipe(process.stdout);
   child.stdin.on('error', () => {});

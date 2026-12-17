@@ -354,6 +354,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     auditStore,
     agentBudgetStore,
     usageIndexer: ctx.usageIndexer || null,
+    injectionService: ctx.injectionService || null,
     runtimeTaskStore: ctx.runtimeTaskStore || null,
     runtimeSupervisor: ctx.runtimeSupervisor || null,
     scheduledTaskScheduler: ctx.scheduledTaskScheduler || null,
@@ -1741,6 +1742,18 @@ async function dispatch(ctx, req, res) {
       }
     }
 
+    if (pathname === "/agent/local/injections" && ctx.injectionService) {
+      try {
+        if (req.method === "GET") return sendOk(res, await ctx.injectionService.get());
+        if (req.method === "PUT") {
+          const body = await readJsonBody(req).catch(() => null);
+          return sendOk(res, await ctx.injectionService.set(body?.config));
+        }
+        return sendError(res, 405, "Method not allowed");
+      } catch (error) {
+        return sendError(res, error.statusCode || 500, "Injection configuration unavailable", { reason: error.code });
+      }
+    }
     if (req.method === "GET" && pathname === "/agent/local/context/file") {
       try {
         return sendOk(res, await readContextFile({

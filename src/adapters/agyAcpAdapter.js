@@ -6,6 +6,7 @@ import { agyTranscriptPath } from './agy/history.js';
 import { INTERACTION_SOURCES } from '../runtime/agentInteractionContract.js';
 import { assertAgyAccountConfig } from './agy/accountConfig.js';
 import { agentInteractionTimeoutMsFromConfig } from '../config/agentInteractionTimeout.js';
+import { deviceToolGroups } from '../context/agentInjections.js';
 import { readConfig } from '../persistence/state.js';
 import { randomUUID } from 'node:crypto';
 import { buildInteractionRequest, INTERACTION_KINDS } from '../runtime/agentInteractionContract.js';
@@ -314,7 +315,11 @@ export class AgyAcpAdapter extends AgyAdapter {
         };
         try {
           await adapter.client.connect({ cwd, env });
-          const deviceMcp = adapter.stateDir ? agentGatewayMcpConfig(adapter.sessionId, { deviceTools: true, stateDir: adapter.stateDir }) : null;
+          adapter.injectionToolGroups = deviceToolGroups();
+          const deviceMcp = adapter.stateDir ? agentGatewayMcpConfig(adapter.sessionId, {
+            deviceTools: true, deviceToolGroups: adapter.injectionToolGroups, stateDir: adapter.stateDir,
+          }) : null;
+          adapter.supportsDeviceTools = deviceMcp != null;
           const params = { cwd, mcpServers: deviceMcp ? [{ name: 'originrouter_device', command: deviceMcp.command,
             args: deviceMcp.args, env: Object.entries(deviceMcp.env || {}).map(([name, value]) => ({ name, value })) }] : [],
             ...(adapter.resumeId ? { sessionId: adapter.resumeId } : {}) };

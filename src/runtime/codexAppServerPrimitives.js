@@ -210,7 +210,7 @@ export function assertNoCodexBypassFlag(args = []) {
 // request that sent `effort` beside a mode would have it dropped.
 //
 // Codex's own TUI keeps the level in the same place for the same reason.
-export function buildCodexCollaborationMode(mode, model, effort = null) {
+export function buildCodexCollaborationMode(mode, model, effort = null, instructions = "") {
   const resolvedModel = String(model || "").trim();
   if (!resolvedModel) {
     throw new Error("Codex collaboration mode requires a resolved model.");
@@ -221,7 +221,7 @@ export function buildCodexCollaborationMode(mode, model, effort = null) {
     settings: {
       model: resolvedModel,
       reasoning_effort: resolvedEffort || null,
-      developer_instructions: null,
+      developer_instructions: instructions || null,
     },
   };
 }

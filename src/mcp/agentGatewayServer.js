@@ -80,13 +80,18 @@ async function toolResult(operation) {
 
 export async function runAgentGatewayMcpServer(args = process.argv.slice(2)) {
   const sessionId = String(optionValue(args, "--originrouter-session") || "").trim();
-  const deviceTools = args.includes("--device-tools");
+  const selected = optionValue(args, "--device-tool-groups");
+  const deviceTools = args.includes("--device-tools") || selected != null;
+  const groups = new Set((selected ?? "remote_env,scheduled").split(","));
+  if (deviceTools && (!groups.size || [...groups].some((group) => !["remote_env", "scheduled"].includes(group)))) {
+    throw new Error("Invalid device tool groups");
+  }
   if (!sessionId) throw new Error("--originrouter-session is required");
 
   const server = new McpServer({
     name: "originrouter-agent-gateway",
     version: "0.1.0",
-  }, deviceTools ? {instructions: DEVICE_TOOL_INSTRUCTIONS} : undefined);
+  }, deviceTools && groups.has("remote_env") ? {instructions: DEVICE_TOOL_INSTRUCTIONS} : undefined);
 
   if (!deviceTools) {
   server.registerTool("list_participants", {
@@ -165,36 +170,40 @@ export async function runAgentGatewayMcpServer(args = process.argv.slice(2)) {
     }, async (input, extra) => toolResult(() => gatewayRequest(sessionId, `device.${operation}`, input, extra.signal)));
     const id = z.string().min(1).max(191);
     const handle = z.string().min(1).max(191);
-    const schedule = z.discriminatedUnion("kind", [
-      z.object({kind:z.literal("once"),at:z.string().min(1).max(64)}).strict(),
-      z.object({kind:z.literal("interval"),anchor:z.string().min(1).max(64),seconds:z.number().int().min(60).max(31622400)}).strict(),
-      z.object({kind:z.literal("weekly"),timezone:z.string().min(1).max(100),days:z.array(z.number().int().min(1).max(7)).min(1).max(7),hour:z.number().int().min(0).max(23),minute:z.number().int().min(0).max(59)}).strict(),
-    ]);
-    deviceTool("scheduled_list", "List scheduled Agent tasks on this CLI device. Existing permission rules apply.", {}, "scheduled.list");
-    deviceTool("scheduled_history", "Read recent executions of an Agent schedule on this device.", {taskId:id.optional()}, "scheduled.history");
-    deviceTool("scheduled_save", "Create or update a scheduled Agent task on this CLI device. Scheduled launches follow the specified permission profile; this operation is reviewed under the current session's permissions. AI approval requires a user-selected template in the App and cannot be configured with this tool. Times require explicit UTC offsets; weekly times use the given IANA timezone.", {
-      task:z.object({id:id.optional(), name:z.string().min(1).max(120), enabled:z.boolean().optional(), schedule,
-        launch:z.object({agentType:z.enum(["claude","codex"]),workspaceId:id,initialMessage:z.string().min(1).max(8192),
-          permissionProfile:z.enum(["manual","guarded","unrestricted"]).optional(),provider:id.optional(),model:id.optional()}).strict(),
-      }).strict(), baseRevision:z.number().int().min(0).optional(),
-    }, "scheduled.save");
-    deviceTool("scheduled_run", "Start an existing scheduled task now; it will not overlap an active execution.", {id,baseRevision:z.number().int().min(1).optional()}, "scheduled.run");
-    deviceTool("scheduled_delete", "Delete an existing scheduled task without stopping an already running Agent.", {id,baseRevision:z.number().int().min(1).optional()}, "scheduled.delete");
-    deviceTool("remote_env_list", "For remote SSH work, prefer the OriginRouter remote_env tools. Start here to discover hosts configured by the user on this CLI device; select the intended host and pass its returned id (not name, hostname, or address) to remote_env_open. Ask the user if no host matches or the choice is ambiguous. Saved credentials are never returned; the user manages hosts and credentials in OriginRouter. Existing permission and approval settings apply.", {}, "remote.list");
-    deviceTool("remote_env_open", "Open a logical SSH session for a configured host. First use remote_env_list and pass the selected target's id, not its display name. Returns a handle and initial working directory; reuse this handle for remote_env_exec and other remote_env calls in this Agent session, then close it when done. The device verifies the configured host fingerprint and may reuse an existing SSH connection. Opening can require approval.", {id:id.describe("The selected host's id from remote_env_list, not its name or address.")}, "remote.open");
-    deviceTool("remote_env_exec", "Run a command on the host using an open remote_env session. Reuse the handle from remote_env_open. The command runs in the session directory unless cwd is supplied; ordinary shell state, including cd and exported variables, does not persist between calls. Use remote_env_chdir to change the session directory. Output can be truncated. For a long command set runInBackground: true and use remote_env_job_read with the returned jobId; remote_env_job_kill requests termination. If timeout, cancellation, or disconnection leaves the outcome unknown, do not retry: independently inspect the host before closing this session or opening another. Existing permission and approval settings apply.", {
-      handle:handle.describe("Session handle returned by remote_env_open for this Agent session."),command:z.string().min(1).max(8192).describe("Remote shell command to run."),cwd:z.string().min(1).max(4096).optional().describe("Absolute remote working directory for this command only; does not change the session directory."),
-      timeoutMs:z.number().int().min(1).max(600000).optional().describe("Foreground command timeout in milliseconds."),maxOutputBytes:z.number().int().min(1).max(1048576).optional().describe("Maximum retained output in bytes."),
-      runInBackground:z.boolean().optional().describe("Use true for a long-running command and read the returned job with remote_env_job_read."),
-    }, "remote.exec");
-    deviceTool("remote_env_job_read", "Read what a background remote task has produced so far. Keep the nextOffset the read returns and pass it back as fromByte to read only what is new. A read reported as lossy means the retained window moved past the offset you asked for.", {
-      handle,jobId:z.string().min(1).max(191),fromByte:z.number().int().min(0).optional(),
-    }, "remote.job_read");
-    deviceTool("remote_env_job_kill", "Request that a background remote task stop. Check the result; a lost connection or unconfirmed result does not prove the remote process stopped.", {
-      handle,jobId:z.string().min(1).max(191),
-    }, "remote.job_kill");
-    deviceTool("remote_env_chdir", "Change the working directory for later commands in this logical SSH session; path must be absolute. A cd inside remote_env_exec changes only that command's shell and does not update the session directory.", {handle,path:z.string().min(1).max(4096).describe("Absolute remote directory for later commands in this session.")}, "remote.chdir");
-    deviceTool("remote_env_close", "Close this logical SSH session when finished. Other sessions may continue to use the underlying connection. Device settings determine whether closing requests termination of remote processes. Closing or a lost close receipt does not prove every remote process stopped; inspect the host independently if an outcome is unknown.", {handle}, "remote.close");
+    if (groups.has("scheduled")) {
+      const schedule = z.discriminatedUnion("kind", [
+        z.object({kind:z.literal("once"),at:z.string().min(1).max(64)}).strict(),
+        z.object({kind:z.literal("interval"),anchor:z.string().min(1).max(64),seconds:z.number().int().min(60).max(31622400)}).strict(),
+        z.object({kind:z.literal("weekly"),timezone:z.string().min(1).max(100),days:z.array(z.number().int().min(1).max(7)).min(1).max(7),hour:z.number().int().min(0).max(23),minute:z.number().int().min(0).max(59)}).strict(),
+      ]);
+      deviceTool("scheduled_list", "List scheduled Agent tasks on this CLI device. Existing permission rules apply.", {}, "scheduled.list");
+      deviceTool("scheduled_history", "Read recent executions of an Agent schedule on this device.", {taskId:id.optional()}, "scheduled.history");
+      deviceTool("scheduled_save", "Create or update a scheduled Agent task on this CLI device. Scheduled launches follow the specified permission profile; this operation is reviewed under the current session's permissions. AI approval requires a user-selected template in the App and cannot be configured with this tool. Times require explicit UTC offsets; weekly times use the given IANA timezone.", {
+        task:z.object({id:id.optional(), name:z.string().min(1).max(120), enabled:z.boolean().optional(), schedule,
+          launch:z.object({agentType:z.enum(["claude","codex"]),workspaceId:id,initialMessage:z.string().min(1).max(8192),
+            permissionProfile:z.enum(["manual","guarded","unrestricted"]).optional(),provider:id.optional(),model:id.optional()}).strict(),
+        }).strict(), baseRevision:z.number().int().min(0).optional(),
+      }, "scheduled.save");
+      deviceTool("scheduled_run", "Start an existing scheduled task now; it will not overlap an active execution.", {id,baseRevision:z.number().int().min(1).optional()}, "scheduled.run");
+      deviceTool("scheduled_delete", "Delete an existing scheduled task without stopping an already running Agent.", {id,baseRevision:z.number().int().min(1).optional()}, "scheduled.delete");
+    }
+    if (groups.has("remote_env")) {
+      deviceTool("remote_env_list", "For remote SSH work, prefer the OriginRouter remote_env tools. Start here to discover hosts configured by the user on this CLI device; select the intended host and pass its returned id (not name, hostname, or address) to remote_env_open. Ask the user if no host matches or the choice is ambiguous. Saved credentials are never returned; the user manages hosts and credentials in OriginRouter. Existing permission and approval settings apply.", {}, "remote.list");
+      deviceTool("remote_env_open", "Open a logical SSH session for a configured host. First use remote_env_list and pass the selected target's id, not its display name. Returns a handle and initial working directory; reuse this handle for remote_env_exec and other remote_env calls in this Agent session, then close it when done. The device verifies the configured host fingerprint and may reuse an existing SSH connection. Opening can require approval.", {id:id.describe("The selected host's id from remote_env_list, not its name or address.")}, "remote.open");
+      deviceTool("remote_env_exec", "Run a command on the host using an open remote_env session. Reuse the handle from remote_env_open. The command runs in the session directory unless cwd is supplied; ordinary shell state, including cd and exported variables, does not persist between calls. Use remote_env_chdir to change the session directory. Output can be truncated. For a long command set runInBackground: true and use remote_env_job_read with the returned jobId; remote_env_job_kill requests termination. If timeout, cancellation, or disconnection leaves the outcome unknown, do not retry: independently inspect the host before closing this session or opening another. Existing permission and approval settings apply.", {
+        handle:handle.describe("Session handle returned by remote_env_open for this Agent session."),command:z.string().min(1).max(8192).describe("Remote shell command to run."),cwd:z.string().min(1).max(4096).optional().describe("Absolute remote working directory for this command only; does not change the session directory."),
+        timeoutMs:z.number().int().min(1).max(600000).optional().describe("Foreground command timeout in milliseconds."),maxOutputBytes:z.number().int().min(1).max(1048576).optional().describe("Maximum retained output in bytes."),
+        runInBackground:z.boolean().optional().describe("Use true for a long-running command and read the returned job with remote_env_job_read."),
+      }, "remote.exec");
+      deviceTool("remote_env_job_read", "Read what a background remote task has produced so far. Keep the nextOffset the read returns and pass it back as fromByte to read only what is new. A read reported as lossy means the retained window moved past the offset you asked for.", {
+        handle,jobId:z.string().min(1).max(191),fromByte:z.number().int().min(0).optional(),
+      }, "remote.job_read");
+      deviceTool("remote_env_job_kill", "Request that a background remote task stop. Check the result; a lost connection or unconfirmed result does not prove the remote process stopped.", {
+        handle,jobId:z.string().min(1).max(191),
+      }, "remote.job_kill");
+      deviceTool("remote_env_chdir", "Change the working directory for later commands in this logical SSH session; path must be absolute. A cd inside remote_env_exec changes only that command's shell and does not update the session directory.", {handle,path:z.string().min(1).max(4096).describe("Absolute remote directory for later commands in this session.")}, "remote.chdir");
+      deviceTool("remote_env_close", "Close this logical SSH session when finished. Other sessions may continue to use the underlying connection. Device settings determine whether closing requests termination of remote processes. Closing or a lost close receipt does not prove every remote process stopped; inspect the host independently if an outcome is unknown.", {handle}, "remote.close");
+    }
   }
 
   const transport = new StdioServerTransport();
