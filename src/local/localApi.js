@@ -1780,7 +1780,7 @@ async function dispatch(ctx, req, res) {
       try {
         return sendOk(res, await readContextFile({
           path: url.searchParams.get("path"), workspacePath: url.searchParams.get("workspacePath"),
-          catalog: ctx.agentCatalog, deviceId: ctx.deviceId,
+          catalog: ctx.agentCatalog, deviceId: ctx.deviceId, stateDir: ctx.stateDir,
         }));
       } catch (error) {
         return sendError(res, error.statusCode || 404, "Context file unavailable", { reason: error.code });
@@ -1822,7 +1822,7 @@ async function dispatch(ctx, req, res) {
       try {
         if (contextRead) {
           try {
-            const data = await buildSessionContextManifest(ctx.externalAgentRegistry, sessionId, { deviceId: ctx.deviceId });
+            const data = await buildSessionContextManifest(ctx.externalAgentRegistry, sessionId, { deviceId: ctx.deviceId, stateDir: ctx.stateDir });
             return sendOk(res, data);
           } catch (error) {
             return sendError(res, error.statusCode || 500, "Session context unavailable");

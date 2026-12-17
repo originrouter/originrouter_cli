@@ -1835,7 +1835,7 @@ export async function main(argv) {
     console.log(`${result.changed ? 'Updated' : 'Unchanged'}: ${result.path}`);
     if (command === "agy-integration") {
       const { configureAgyDeviceMcp } = await import('./adapters/agy/mcpSettings.js');
-      const mcp = await configureAgyDeviceMcp({ remove: args[0] === 'uninstall' });
+      const mcp = await configureAgyDeviceMcp({ remove: args[0] === 'uninstall', keepForwarder: args[0] !== 'uninstall' });
       console.log(`OriginRouter MCP integration: ${mcp.path}`);
     }
     return;

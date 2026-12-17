@@ -48,7 +48,7 @@ function withoutUndefined(value) {
 }
 
 export class ExternalAgentRelayRouter {
-  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null, usageIndexer = null, catalog = null, deviceId = "" }) {
+  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null, usageIndexer = null, catalog = null, deviceId = "", stateDir }) {
     this.registry = registry;
     this.relayClient = relayClient;
     this.targetDeviceForSession = targetDeviceForSession;
@@ -57,6 +57,7 @@ export class ExternalAgentRelayRouter {
     this.usageIndexer = usageIndexer;
     this.catalog = catalog;
     this.deviceId = deviceId;
+    this.stateDir = stateDir;
   }
 
   async handle(payload) {
@@ -111,9 +112,9 @@ export class ExternalAgentRelayRouter {
       const result = { requestId, sessionId: typeof sessionId === "string" ? sessionId : "" };
       try {
         result.data = payload.type === "agent.context.session.request"
-          ? await buildSessionContextManifest(this.registry, sessionId, { deviceId: this.deviceId })
+          ? await buildSessionContextManifest(this.registry, sessionId, { deviceId: this.deviceId, stateDir: this.stateDir })
           : await readContextFile({ path: payload.path, workspacePath: payload.workspacePath,
-            catalog: this.catalog, deviceId: this.deviceId });
+            catalog: this.catalog, deviceId: this.deviceId, stateDir: this.stateDir });
         result.ok = true;
       } catch (error) {
         result.ok = false;

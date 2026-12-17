@@ -174,7 +174,7 @@ export class ExtensionService {
       mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)),
       ...rules,
       hooks: this.hooks.list(paths),
-      skills: skills.map(({ directory, workspace, key, ...row }) => row),
+      skills: skills.map(({ directory, workspace, key, linkedTargets, ...row }) => row),
       workspaces: (this.catalog?.listWorkspaces?.({ deviceId: this.deviceId, limit: 200 }) || []).map(
         ({ canonical_path, display_name }) => ({ path: canonical_path, label: display_name }),
       ),

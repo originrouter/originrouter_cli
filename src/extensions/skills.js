@@ -14,19 +14,10 @@ const notFound = (error) => {
   throw error;
 };
 
-function skillRoots(paths) {
-  const { home, workspace } = paths;
-  return [
-    { root: join(home, ".agents", "skills"), scope: "user", harness: "shared" },
-    { root: join(claudeHome(home), "skills"), scope: "user", harness: "claude" },
-    { root: join(codexHome(home), "skills"), scope: "user", harness: "codex" },
-    { root: join(home, ".gemini", "antigravity-cli", "skills"), scope: "user", harness: "agy" },
-    ...(workspace ? [
-      { root: join(workspace, ".agents", "skills"), scope: "project", harness: "shared" },
-      { root: join(workspace, ".claude", "skills"), scope: "project", harness: "claude" },
-    ] : []),
-  ];
-}
+const harnesses = ["claude", "codex", "agy"];
+const nativeTargetsFor = (row) => row.harness === "shared" ? ["codex", "agy"] : [];
+const linkedTargetsFor = (row) => row.linkedTargets ??
+  row.targets.filter((target) => target !== row.harness && harnesses.includes(target));
 
 function assertProjectRoot(root, paths) {
   if (root.scope === "project") checkNativeParent(join(root.root, "SKILL.md"), paths.workspace);
@@ -92,12 +83,23 @@ export class SkillManager {
     this.stateDir = stateDir;
   }
 
+  skillRoots(paths) {
+    const { home, workspace } = paths;
+    return [
+      { root: join(this.stateDir, "managed-skills"), scope: "user", harness: "managed" },
+      { root: join(home, ".agents", "skills"), scope: "user", harness: "shared" },
+      { root: join(claudeHome(home), "skills"), scope: "user", harness: "claude" },
+      { root: join(codexHome(home), "skills"), scope: "user", harness: "codex" },
+      { root: join(home, ".gemini", "antigravity-cli", "skills"), scope: "user", harness: "agy" },
+      ...(workspace ? [
+        { root: join(workspace, ".agents", "skills"), scope: "project", harness: "shared" },
+        { root: join(workspace, ".claude", "skills"), scope: "project", harness: "claude" },
+      ] : []),
+    ];
+  }
+
   async list(paths) {
-    const roots = skillRoots(paths);
-    const shared = await verifySkillRoot(roots[0], paths).catch((error) => {
-      if (error.code === "context_path_forbidden") return null;
-      throw error;
-    });
+    const roots = this.skillRoots(paths);
     const active = new Map();
     const copies = new Map(this.store.get("skillCopies").map((record) => [record.path, record]));
     for (const root of roots) {
@@ -111,25 +113,27 @@ export class SkillManager {
           try {
             const actual = await realpath(path);
             if (entry.isSymbolicLink()) {
-              if (!shared || root.scope !== "user" || root.harness === "shared" ||
-                  dirname(actual) !== shared) continue;
+              if (root.scope !== "user" || !harnesses.includes(root.harness)) continue;
               const master = active.get(actual);
-              if (master) master.targets.push(root.harness);
+              if (master?.scope === "user" && master.name === entry.name &&
+                  ["managed", "shared"].includes(master.harness)) {
+                master.linkedTargets.push(root.harness);
+              }
               continue;
             }
             if (dirname(actual) !== canonicalRoot) continue;
             const copy = copies.get(path);
-            if (copy && root.scope === "user" && root.harness === copy.target && shared) {
-              const master = active.get(join(shared, entry.name));
-              if (master?.directory === copy.source) {
-                master.targets.push(root.harness);
+            if (copy && root.scope === "user" && root.harness === copy.target) {
+              const master = active.get(await realpath(copy.source).catch(notFound));
+              if (master?.directory === copy.source && ["managed", "shared"].includes(master.harness)) {
+                master.linkedTargets.push(root.harness);
                 continue;
               }
             }
             const { description } = await metadata(path, path);
             active.set(actual, { id: digest(path), name: entry.name, scope: root.scope,
               harness: root.harness, path: join(path, "SKILL.md"), description,
-              enabled: true, targets: [root.harness], directory: path });
+              enabled: true, linkedTargets: [], directory: path });
           } catch (error) {
             if (!["ENOENT", "context_path_forbidden"].includes(error.code)) throw error;
           }
@@ -141,8 +145,16 @@ export class SkillManager {
     const inactive = this.store.get("skills").filter((row) =>
       ![...active.values()].some((item) => item.id === row.id) &&
       (row.scope === "user" || row.workspace === paths.workspace))
-      .map((row) => ({ ...row, enabled: false }));
-    return [...active.values(), ...inactive];
+      .map((row) => ({ ...row, linkedTargets: linkedTargetsFor(row), enabled: false }));
+    return [...active.values(), ...inactive].map((row) => {
+      const nativeTargets = nativeTargetsFor(row);
+      return { ...row, managedStore: row.harness === "managed", nativeTargets,
+        targets: [...new Set([
+          ...(harnesses.includes(row.harness) ? [row.harness] : []),
+          ...row.linkedTargets,
+          ...nativeTargets,
+        ])] };
+    });
   }
 
   async install(paths, input, remote) {
@@ -150,10 +162,10 @@ export class SkillManager {
     const value = typeof input.source === "string" ? input.source.trim() : "";
     if (!value || value.length > 4096) throw contextError(400, "invalid_skill_source");
     const targets = this.targets(input.targets);
-    const shared = skillRoots(paths)[0];
-    await verifySkillRoot(shared, paths);
-    await mkdir(shared.root, { recursive: true, mode: 0o700 });
-    const staging = await mkdtemp(join(shared.root, ".originrouter-install-"));
+    const [managed, ...roots] = this.skillRoots(paths);
+    await verifySkillRoot(managed, paths);
+    await mkdir(managed.root, { recursive: true, mode: 0o700 });
+    const staging = await mkdtemp(join(managed.root, ".originrouter-install-"));
     try {
       let source;
       if (isAbsolute(value)) {
@@ -171,9 +183,13 @@ export class SkillManager {
       const slug = input.name || (isAbsolute(value) ? source.split(/[\\/]/).at(-1) :
         value.replace(/\/$/, "").split(/[/:]/).at(-1)?.replace(/\.git$/i, ""));
       if (typeof slug !== "string" || !safeSlug.test(slug)) throw contextError(400, "invalid_skill_name");
-      const destination = join(shared.root, slug);
-      if (this.store.get("skills").some((entry) => entry.directory === destination) ||
+      const destination = join(managed.root, slug);
+      if (this.store.get("skills").some((entry) => entry.scope === "user" && entry.name === slug) ||
           await lstat(destination).catch(notFound)) throw contextError(409, "extensions_conflict");
+      for (const root of roots.filter((root) => root.scope === "user" && targets.includes(root.harness))) {
+        await verifySkillRoot(root, paths);
+        if (await lstat(join(root.root, slug)).catch(notFound)) throw contextError(409, "extensions_conflict");
+      }
       await metadata(source, source);
       const copy = join(staging, "skill");
       const safeSource = await realpath(source);
@@ -203,14 +219,14 @@ export class SkillManager {
 
   targets(value) {
     if (value === undefined) return [];
-    if (!Array.isArray(value) || value.some((name) => !["claude", "codex", "agy"].includes(name))) {
+    if (!Array.isArray(value) || value.some((name) => !harnesses.includes(name))) {
       throw contextError(400, "invalid_skill_targets");
     }
     return [...new Set(value)];
   }
 
   async link(paths, slug, source, target, copyFrom = source) {
-    const root = skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
+    const root = this.skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
     if (!root) throw contextError(400, "invalid_skill_targets");
     await verifySkillRoot(root, paths);
     await mkdir(root.root, { recursive: true, mode: 0o700 });
@@ -258,7 +274,7 @@ export class SkillManager {
   }
 
   async unlinkTarget(paths, row, target) {
-    const root = skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
+    const root = this.skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
     await verifySkillRoot(root, paths);
     const link = join(root.root, row.name);
     await this.removeLink(link, row.directory);
@@ -268,7 +284,7 @@ export class SkillManager {
     if (action === "skills.install") return this.install(paths, input, remote);
     const row = (await this.list(paths)).find((item) => item.id === input.id);
     if (!row) throw contextError(403, "context_path_forbidden");
-    const root = skillRoots(paths).find((item) => item.scope === row.scope && item.harness === row.harness);
+    const root = this.skillRoots(paths).find((item) => item.scope === row.scope && item.harness === row.harness);
     if (!root || row.directory !== join(root.root, row.name) || !safeSlug.test(row.name)) {
       throw contextError(403, "context_path_forbidden");
     }
@@ -279,7 +295,7 @@ export class SkillManager {
     if (action === "skills.delete") {
       if (remote) throw contextError(403, "direct_required");
       if (enabled) {
-        for (const target of row.targets.filter((target) => target !== row.harness)) {
+        for (const target of row.linkedTargets) {
           await this.unlinkTarget(paths, row, target);
         }
       }
@@ -295,8 +311,11 @@ export class SkillManager {
     }
     if (action !== "skills.target" || typeof input.enabled !== "boolean") throw contextError(400, "invalid_skill_request");
     if (input.harness) {
-      if (!enabled || row.harness !== "shared" || row.scope !== "user") throw contextError(400, "invalid_skill_targets");
       const [target] = this.targets([input.harness]);
+      if (row.nativeTargets.includes(target)) throw contextError(400, "native_shared_target");
+      if (!enabled || !["managed", "shared"].includes(row.harness) || row.scope !== "user") {
+        throw contextError(400, "invalid_skill_targets");
+      }
       if (input.enabled && !row.targets.includes(target)) await this.link(paths, row.name, row.directory, target);
       if (!input.enabled && row.targets.includes(target)) await this.unlinkTarget(paths, row, target);
       return;
@@ -306,7 +325,7 @@ export class SkillManager {
       checkNativeParent(archive, this.stateDir);
       await mkdir(archiveRoot, { recursive: true, mode: 0o700 });
       if (await lstat(archive).catch(notFound)) throw contextError(409, "extensions_conflict");
-      const targets = row.targets.filter((target) => target !== row.harness);
+      const targets = row.linkedTargets;
       const removed = [];
       this.store.update("skills", row.id, { ...row, workspace: row.scope === "project" ? paths.workspace : "" });
       try {
@@ -328,7 +347,7 @@ export class SkillManager {
       await mkdir(root.root, { recursive: true, mode: 0o700 });
       const links = [];
       try {
-        for (const target of row.targets.filter((target) => target !== row.harness)) {
+        for (const target of row.linkedTargets) {
           links.push(await this.link(paths, row.name, row.directory, target, archive));
         }
         await rename(archive, row.directory);

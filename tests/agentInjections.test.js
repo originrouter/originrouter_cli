@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { configureAgyDeviceMcp } from "../src/adapters/agy/mcpSettings.js";
 import { test } from "node:test";
 import { AgentInjectionService, appendedInstructions, deviceToolGroups } from "../src/context/agentInjections.js";
 import { agentGatewayMcpConfig, codexAgentGatewayConfigArgs } from "../src/mcp/agentGatewayConfig.js";
@@ -48,4 +52,26 @@ test("validates config, scopes instructions to the selected runtime, and applies
   assert.equal(appendedInstructions("agy", config), "");
   assert.deepEqual(sync, [true]);
   assert.equal(config.ignored, true);
+});
+
+test("Disabling AGY devices removes owned MCP entries and preserves a running session's forwarder", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "agy-device-injections-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const configDir = join(home, ".gemini", "config");
+  await mkdir(configDir, { recursive: true });
+  const forwarder = join(configDir, "originrouter", "agy-device-mcp-forwarder.cjs");
+  const { path } = await configureAgyDeviceMcp({ home });
+  const config = JSON.parse(await readFile(path, "utf8"));
+  config.mcpServers.originrouter_device = config.mcpServers.originrouter_native_device;
+  config.mcpServers.user = { command: "user-tool" };
+  await writeFile(path, JSON.stringify(config));
+  const script = await readFile(forwarder, "utf8");
+  const service = new AgentInjectionService({
+    read: () => ({}), write: () => {}, syncAgy: (options) => configureAgyDeviceMcp({ ...options, home }),
+  });
+  await service.set({ deviceTools: { remoteEnv: false, scheduled: false }, customInstructions: [] });
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")).mcpServers, { user: { command: "user-tool" } });
+  assert.equal(await readFile(forwarder, "utf8"), script);
+  await configureAgyDeviceMcp({ home, remove: true, keepForwarder: false });
+  await assert.rejects(readFile(forwarder), { code: "ENOENT" });
 });

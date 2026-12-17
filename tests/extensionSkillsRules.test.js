@@ -3,6 +3,8 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, realpath, symlink, lstat } fro
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { readContextFile } from "../src/context/staticScanner.js";
+import { buildSessionContextManifest } from "../src/context/sessionContextManifest.js";
 import { ExtensionService } from "../src/extensions/extensionService.js";
 
 async function fixture(run) {
@@ -48,25 +50,102 @@ test("Rules reject traversals and symlinks, use optimistic saves, and create ref
   });
 });
 
-test("Skills share one master directory, restore links, and reject arbitrary paths", async () => {
-  await fixture(async ({ root, home, service }) => {
+test("Managed Skills distribute independently, restore links, and preview from the custom state directory", async () => {
+  await fixture(async ({ root, home, stateDir, service }) => {
     const source = join(root, "source");
     await mkdir(source);
-    await writeFile(join(source, "SKILL.md"), "---\ndescription: Example\n---\n");
-    const installed = await service.handle("skills.install", { source, name: "example", targets: ["claude", "codex"] });
-    const [skill] = installed.skills;
-    assert.deepEqual(skill.targets, ["shared", "claude", "codex"]);
-    const shared = join(home, ".agents", "skills", "example");
-    const claude = join(home, ".claude", "skills", "example");
+    const markdown = "---\ndescription: Example\n---\n";
+    await writeFile(join(source, "SKILL.md"), markdown);
+    const request = (action, input) => service.handle(action, input);
+    const { skills: [skill] } = await request("skills.install", { source, name: "example", targets: ["claude"] });
+    assert.deepEqual(skill.targets, ["claude"]);
+    assert.equal(skill.managedStore, true);
+    assert.deepEqual(skill.nativeTargets, []);
+    const managed = join(stateDir, "managed-skills", "example");
+    const links = {
+      claude: join(home, ".claude", "skills", "example"),
+      codex: join(home, ".codex", "skills", "example"),
+      agy: join(home, ".gemini", "antigravity-cli", "skills", "example"),
+    };
+    assert.equal(await realpath(links.claude), managed);
+    await assert.rejects(lstat(join(home, ".agents", "skills", "example")), { code: "ENOENT" });
+    for (const agent of ["codex", "agy"]) await assert.rejects(lstat(links[agent]), { code: "ENOENT" });
+    const manifest = (agent) => buildSessionContextManifest({ require: () => ({ agent }) },
+      "session-a", { home, stateDir });
+    const [preview] = (await manifest("claude")).skills;
+    assert.equal(preview.path, join(links.claude, "SKILL.md"));
+    assert.equal((await readContextFile({ path: preview.path, home, stateDir })).content, markdown);
+    assert.deepEqual((await manifest("codex")).skills, []);
+    assert.deepEqual((await manifest("agy")).skills, []);
+    for (const [harness, link] of Object.entries(links)) {
+      await request("skills.target", { id: skill.id, harness, enabled: true });
+      assert.equal(await realpath(link), managed);
+      await request("skills.target", { id: skill.id, harness, enabled: false });
+      await assert.rejects(lstat(link), { code: "ENOENT" });
+    }
+    await request("skills.target", { id: skill.id, harness: "claude", enabled: true });
+    const { skills: [disabled] } = await request("skills.target", { id: skill.id, enabled: false });
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.managedStore, true);
+    await assert.rejects(lstat(links.claude), { code: "ENOENT" });
+    await assert.rejects(request("skills.install", { source, name: "example" }), { code: "extensions_conflict" });
+    await request("skills.target", { id: skill.id, enabled: true });
+    assert.equal(await realpath(links.claude), managed);
+    await assert.rejects(request("skills.delete", { id: source }), { statusCode: 403 });
+    await request("skills.delete", { id: skill.id });
+    await assert.rejects(lstat(managed), { code: "ENOENT" });
+    assert.equal(await readFile(join(source, "SKILL.md"), "utf8"), markdown);
+  });
+});
+
+test("Legacy shared Skills report native targets and remove only links that actually exist", async () => {
+  await fixture(async ({ home, stateDir, service }) => {
+    const shared = join(home, ".agents", "skills", "legacy");
+    const claude = join(home, ".claude", "skills", "legacy");
+    const codex = join(home, ".codex", "skills", "legacy");
+    await mkdir(shared, { recursive: true });
+    await writeFile(join(shared, "SKILL.md"), "# Legacy");
+    await mkdir(join(codex, ".."), { recursive: true });
+    await symlink(shared, codex, process.platform === "win32" ? "junction" : "dir");
+    const { skills: [skill] } = await service.handle("inventory");
+    assert.equal(skill.managedStore, false);
+    assert.deepEqual(skill.nativeTargets, ["codex", "agy"]);
+    assert.deepEqual(skill.targets, ["codex", "agy"]);
+    for (const harness of skill.nativeTargets) {
+      await assert.rejects(service.handle("skills.target", { id: skill.id, harness, enabled: false }),
+        { statusCode: 400, code: "native_shared_target" });
+    }
+    await service.handle("skills.target", { id: skill.id, harness: "claude", enabled: true });
     assert.equal(await realpath(claude), shared);
-    const disabled = await service.handle("skills.target", { id: skill.id, enabled: false }, { remote: true });
-    assert.equal(disabled.skills[0].enabled, false);
-    await assert.rejects(lstat(claude), { code: "ENOENT" });
+    const { skills: [disabled] } = await service.handle("skills.target", { id: skill.id, enabled: false });
+    assert.deepEqual(disabled.nativeTargets, ["codex", "agy"]);
+    assert.equal(disabled.enabled, false);
+    for (const path of [shared, claude, codex]) await assert.rejects(lstat(path), { code: "ENOENT" });
+    assert.equal(await readFile(join(stateDir, "disabled-skills", skill.id, "SKILL.md"), "utf8"), "# Legacy");
     await service.handle("skills.target", { id: skill.id, enabled: true });
     assert.equal(await realpath(claude), shared);
-    await assert.rejects(service.handle("skills.delete", { id: source }), { statusCode: 403 });
-    await service.handle("skills.delete", { id: skill.id });
-    await assert.rejects(lstat(shared), { code: "ENOENT" });
-    assert.equal(await readFile(join(source, "SKILL.md"), "utf8"), "---\ndescription: Example\n---\n");
+    assert.equal(await realpath(codex), shared);
+    await assert.rejects(service.handle("skills.install", { source: shared, name: "legacy", targets: ["codex"] }),
+      { statusCode: 409, code: "extensions_conflict" });
+    await service.handle("skills.target", { id: skill.id, harness: "claude", enabled: false });
+    await assert.rejects(lstat(claude), { code: "ENOENT" });
+  });
+});
+
+test("Context previews reject a redirected managed Skill root", async () => {
+  await fixture(async ({ root, home, stateDir }) => {
+    const external = join(root, "external");
+    const skill = join(external, "example");
+    const claudeSkills = join(home, ".claude", "skills");
+    await mkdir(skill, { recursive: true });
+    await mkdir(claudeSkills, { recursive: true });
+    await writeFile(join(skill, "SKILL.md"), "# Outside managed store");
+    const managed = join(stateDir, "managed-skills");
+    const native = join(claudeSkills, "example");
+    const type = process.platform === "win32" ? "junction" : "dir";
+    await symlink(external, managed, type);
+    await symlink(join(managed, "example"), native, type);
+    await assert.rejects(readContextFile({ path: join(native, "SKILL.md"), home, stateDir }),
+      { statusCode: 403, code: "context_path_forbidden" });
   });
 });

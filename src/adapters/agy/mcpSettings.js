@@ -5,10 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../../utils/atomicFile.js';
 
 // Preserve user servers; do not put session IDs or credentials in global config.
-export async function configureAgyDeviceMcp({ home = homedir(), remove = false, onlyIfConfigured = false } = {}) {
+export async function configureAgyDeviceMcp({ home = homedir(), remove = false, onlyIfConfigured = false, keepForwarder = true } = {}) {
   const target = join(home, '.gemini/config/mcp_config.json');
   const forwarder = join(home, '.gemini/config/originrouter/agy-device-mcp-forwarder.cjs');
-  if ((remove || onlyIfConfigured) && !existsSync(target)) return { path: target };
+  if ((remove || onlyIfConfigured) && !existsSync(target)) {
+    if (remove && !keepForwarder) rmSync(forwarder, { force: true });
+    return { path: target };
+  }
   mkdirSync(dirname(target), { recursive: true });
   const lock = `${target}.originrouter-lock`;
   let acquired = false;
@@ -54,7 +57,7 @@ export async function configureAgyDeviceMcp({ home = homedir(), remove = false, 
       if (original) atomicWriteFileSync(`${target}.bak`, original, { mode: 0o600 });
       atomicWriteFileSync(target, content, { mode: 0o600 });
     }
-    if (remove && (existing || legacyOwned)) rmSync(forwarder, { force: true });
+    if (remove && !keepForwarder) rmSync(forwarder, { force: true });
     return { path: target };
   } finally { rmSync(temporary, { force: true }); rmSync(lock, { recursive: true, force: true }); }
 }

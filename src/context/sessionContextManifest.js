@@ -70,7 +70,7 @@ export function injectionManifest(session, servers) {
   ];
 }
 
-export async function buildSessionContextManifest(registry, sessionId, { deviceId, home, scanner = scanStaticContext } = {}) {
+export async function buildSessionContextManifest(registry, sessionId, { deviceId, home, stateDir, scanner = scanStaticContext } = {}) {
   let session;
   try {
     session = registry.require(sessionId);
@@ -79,7 +79,7 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
   }
   const runtime = normalizeRuntime(session.agent);
   const workspacePath = session.cwd || "";
-  const inventory = await scanner(runtime, workspacePath, { home });
+  const inventory = await scanner(runtime, workspacePath, { home, stateDir });
   const wire = getProxySnapshot(sessionId);
   const metadata = session.contextMetadata || {};
   const runtimeTools = texts(metadata.tools);
@@ -104,7 +104,7 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
     mcpServers,
     builtinTools: { provenance: "runtime", known: Array.isArray(metadata.tools), count: toolNames.length, names: toolNames },
     rules: inventory.rules.map(({ root, ...row }) => row),
-    skills: skills.map(({ root, sharedSkillRoot, ...row }) => row),
+    skills: skills.map(({ root, permittedSkillRoots, ...row }) => row),
     hooks: inventory.hooks, slashCommands,
     wirePayloadPreview: wire?.wirePayloadPreview || { available: false },
   };
