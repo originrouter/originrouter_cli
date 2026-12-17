@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { VERSION } from "../constants.js";
-import { isUpdateLockActive, readUpdateLock, readUpdateState, writeUpdateState } from "./state.js";
+import { isUpdateLockActive, isUpdateOperationRunning, readUpdateLock, readUpdateState, writeUpdateState } from "./state.js";
 import { compareSemver, isNewerVersion, parseSemver } from "./semver.js";
 import { managedLayout, isValidSlotDir, readActiveManagedState } from "./managedSlots.js";
 import { updateChannelFromConfig, updateModeFromConfig } from "./settings.js";
@@ -138,6 +138,11 @@ export function buildUpdateStatus({
   const effectiveLastResult = state.last_result === "installing" && lockActive === false
     ? "interrupted"
     : (state.last_result || null);
+  const { pid: _operationPid, ...operation } = state.last_operation ?? {};
+  if (operation.id && operation.state === "running" && !isUpdateOperationRunning(state.last_operation)) {
+    operation.state = "failed";
+    operation.message = "The update process ended before it reported a result.";
+  }
   let status = "idle";
   if (lockActive) {
     status = lockPhase === "staging" ? "staging" : lockPhase === "refreshing_service" ? "restarting" : "installing";
@@ -171,7 +176,7 @@ export function buildUpdateStatus({
       ? `https://github.com/originrouter/originrouter_cli/releases/tag/v${latestVersion}` : null,
     failed_versions: Array.isArray(state.failed_versions) ? state.failed_versions.filter(parseSemver).slice(-10) : [],
     active_blockers: activeBlockers,
-    last_operation: state.last_operation ?? null,
+    last_operation: operation.id ? operation : null,
     last_checked_at: state.last_checked_at || null,
     last_check_attempt_at: state.last_check_attempt_at || null,
     last_check_error: state.last_check_error || null,

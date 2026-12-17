@@ -48,6 +48,20 @@ import {
   rollbackApprovalPolicy,
 } from "../runtime/approvalPolicyStore.js";
 
+import { cachedUpdateStatus, checkForUpdate } from "../update/checker.js";
+import { inspectUpdateActivity } from "../update/coordinator.js";
+import { spawnDetachedUpdate } from "../update/detached.js";
+import { detectInstallContext } from "../update/installContext.js";
+import { setUpdateConfig, updateChannelFromConfig, updateModeFromConfig } from "../update/settings.js";
+import { completeUpdateOperation, isUpdateOperationRunning, readUpdateState, writeUpdateState } from "../update/state.js";
+
+function summarizeUpdateBlockers(activity) {
+  if (!activity.details || activity.reason === "daemon_activity_unknown") return null;
+  return Object.fromEntries(["managed_agents", "sessions", "collaborations"].map(
+    (key) => [key, activity.details[key]?.length ?? 0],
+  ));
+}
+
 export class SessionManager {
   constructor({
     relayClient,
@@ -72,6 +86,10 @@ export class SessionManager {
     onLocalControlChanged = null,
     stateDir = ensureStateDir(),
     compatibilityAutomaticUpdates = true,
+    updatesInstallContextFn = detectInstallContext,
+    updatesInspectActivityFn = inspectUpdateActivity,
+    updatesCheckFn = checkForUpdate,
+    updatesSpawnFn = spawnDetachedUpdate,
     telemetry = null,
   }) {
     this.relayClient = relayClient;
@@ -96,6 +114,11 @@ export class SessionManager {
     this.onLocalControlChanged = onLocalControlChanged;
     this.stateDir = stateDir;
     this.compatibilityAutomaticUpdates = compatibilityAutomaticUpdates;
+    this.updatesInstallContextFn = updatesInstallContextFn;
+    this.updatesInspectActivityFn = updatesInspectActivityFn;
+    this.updatesCheckFn = updatesCheckFn;
+    this.updatesSpawnFn = updatesSpawnFn;
+    this.updatesRequestActive = false;
     this.telemetry = telemetry;
     this.auditQueryPlanner = new AiAuditQueryPlanner({
       stateDir,
@@ -149,6 +172,142 @@ export class SessionManager {
       return `http://${status.host || "127.0.0.1"}:${status.port}`;
     }
     return null;
+  }
+
+  updatesStatus(activeBlockers = null) {
+    return {
+      ...cachedUpdateStatus({
+        stateDir: this.stateDir,
+        config: readConfig(),
+        installContext: this.updatesInstallContextFn(),
+      }),
+      active_blockers: activeBlockers,
+    };
+  }
+
+  async updatesStatusWithActivity() {
+    const activity = await this.updatesInspectActivityFn({
+      stateDir: this.stateDir, timeoutMs: 1_000, includeDetails: true,
+    }).catch(() => null);
+    return this.updatesStatus(activity ? summarizeUpdateBlockers(activity) : null);
+  }
+
+  notifyUpdatesChanged() {
+    void Promise.resolve().then(() => this.onLocalControlChanged?.()).catch(() => {});
+  }
+
+  async setUpdatesConfig(payload) {
+    const config = readConfig();
+    let next;
+    try {
+      next = setUpdateConfig(config, payload);
+    } catch (error) {
+      return { http_status: 400, ok: false, error: error.message, updates: this.updatesStatus() };
+    }
+    writeConfig(next);
+    const channelChanged = updateChannelFromConfig(config) !== updateChannelFromConfig(next);
+    const modeChanged = updateModeFromConfig(config) !== updateModeFromConfig(next);
+    if (channelChanged) {
+      writeUpdateState(this.stateDir, {
+        latest_version: null, latest_channel: null, staged_version: null,
+        staged_at: null, staged_channel: null, last_checked_at: null,
+        last_check_error: null, next_check_after: null, consecutive_check_failures: 0,
+      });
+    }
+    const updates = this.updatesStatus();
+    if (channelChanged || (modeChanged && updates.mode !== "off")) {
+      void this.checkUpdatesNow().catch(() => {}).finally(() => this.notifyUpdatesChanged());
+    }
+    this.notifyUpdatesChanged();
+    return { http_status: 200, ok: true, updates };
+  }
+
+  checkUpdatesNow() {
+    return this.daemonUpdateScheduler?.triggerCheckNow() ?? this.updatesCheckFn({
+      stateDir: this.stateDir, config: readConfig(), installContext: this.updatesInstallContextFn(), force: true,
+    });
+  }
+
+  async runUpdatesAction(action, options = {}) {
+    const stateDir = this.stateDir;
+    const operationId = options.operation_id ?? randomUUID();
+    const conflict = (reason, error, activity = null) => ({
+      http_status: 409, ok: false, reason, error,
+      ...(activity ? { activity_reason: activity.reason, active_blockers: summarizeUpdateBlockers(activity) } : {}),
+      updates: this.updatesStatus(activity ? summarizeUpdateBlockers(activity) : null),
+    });
+    if (typeof operationId !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(operationId)
+      || [options.force, options.repair].some((value) => value !== undefined && typeof value !== "boolean")) {
+      return { http_status: 400, ok: false, error: "Invalid update action options.", updates: this.updatesStatus() };
+    }
+
+    const status = this.updatesStatus();
+    const previousOperation = readUpdateState(stateDir).last_operation;
+    if (action === "install" && (!status.can_install || status.blocked_reason)) {
+      return conflict(status.blocked_reason ?? "unsupported_install_method", "This installation cannot be updated remotely.");
+    }
+    if (action === "rollback" && !status.can_rollback) {
+      return conflict("rollback_unavailable", "No previous CLI version is available.");
+    }
+    if (action !== "check" && previousOperation?.id === operationId && previousOperation.action === action
+      && (isUpdateOperationRunning(previousOperation) || previousOperation.state === "succeeded")) {
+      return { http_status: 202, ok: true, accepted: true, operation_id: operationId, updates: status };
+    }
+    if (this.updatesRequestActive || status.update_in_progress || isUpdateOperationRunning(previousOperation)) {
+      return conflict("update_in_progress", "Another CLI update operation is running.");
+    }
+
+    this.updatesRequestActive = true;
+    try {
+      if (action !== "check" && !options.force) {
+        const activity = await this.updatesInspectActivityFn({ stateDir, includeDetails: true });
+        if (activity.active) return conflict("active_work_present", "Active work is running on this device.", activity);
+        if (this.updatesStatus().update_in_progress) {
+          return conflict("update_in_progress", "Another CLI update operation is running.");
+        }
+      }
+
+      writeUpdateState(stateDir, {
+        last_operation: { id: operationId, action, state: "running", started_at: new Date().toISOString() },
+      });
+      if (action === "check") {
+        try {
+          await this.checkUpdatesNow();
+          completeUpdateOperation(stateDir, operationId, "succeeded");
+          return { http_status: 200, ok: true, updates: this.updatesStatus() };
+        } catch (error) {
+          const message = String(error?.message || error);
+          completeUpdateOperation(stateDir, operationId, "failed", message);
+          return conflict("update_check_failed", message);
+        } finally {
+          this.notifyUpdatesChanged();
+        }
+      }
+
+      const onError = (error) => {
+        completeUpdateOperation(stateDir, operationId, "failed", String(error?.message || error));
+        this.notifyUpdatesChanged();
+      };
+      try {
+        const child = this.updatesSpawnFn([
+          `__run-remote-${action}`,
+          ...(options.force ? ["--force"] : []),
+          ...(options.repair && action === "install" ? ["--repair"] : []),
+          "--operation-id", operationId,
+        ], { stateDir, onError });
+        const operation = readUpdateState(stateDir).last_operation;
+        if (operation?.id === operationId && operation.state === "running" && Number.isInteger(child?.pid)) {
+          writeUpdateState(stateDir, { last_operation: { ...operation, pid: child.pid } });
+        }
+      } catch (error) {
+        onError(error);
+        return conflict("update_launch_failed", String(error?.message || error));
+      }
+      this.notifyUpdatesChanged();
+      return { http_status: 202, ok: true, accepted: true, operation_id: operationId, updates: this.updatesStatus() };
+    } finally {
+      this.updatesRequestActive = false;
+    }
   }
 
   compatibilityStatus() {
@@ -327,6 +486,13 @@ export class SessionManager {
   }
 
   async handleLocalControlEvent(payload) {
+    const updateAction = String(payload.type || "").match(/^local_control\.updates\.(config\.set|check|install|rollback)$/)?.[1];
+    if (updateAction) {
+      const result = updateAction === "config.set"
+        ? await this.setUpdatesConfig(payload)
+        : await this.runUpdatesAction(updateAction, payload);
+      return { action: `updates.${updateAction}`, persisted: result.ok, ...result };
+    }
     const compatibilityMatch = String(payload.type || "").match(/^local_control\.compatibility\.(check|update|rollback)$/);
     if (compatibilityMatch) {
       const result = await this.runCompatibilityAction(
@@ -543,6 +709,14 @@ export class SessionManager {
         state: details?.persisted === false ? "failed" : "succeeded",
         persisted: details?.persisted === true,
         ...(details?.error ? { error: String(details.error).slice(0, 512) } : {}),
+        ...(details?.action?.startsWith("updates.") ? {
+          http_status: details.http_status,
+          updates: details.updates,
+          ...(details.accepted ? { accepted: true } : {}),
+          ...(details.reason ? { reason: details.reason } : {}),
+          ...(details.activity_reason ? { activity_reason: details.activity_reason } : {}),
+          ...(details.active_blockers ? { active_blockers: details.active_blockers } : {}),
+        } : {}),
       });
       return details;
     } catch (error) {

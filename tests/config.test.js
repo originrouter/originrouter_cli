@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +23,15 @@ const home = mkdtempSync(join(tmpdir(), "originrouter-config-test-"));
 process.env.ORIGINROUTER_HOME = home;
 
 try {
+  const entry = fileURLToPath(new URL("../bin/originrouter.js", import.meta.url));
+  const cli = (...args) => execFileSync(process.execPath, [entry, "config", ...args], { encoding: "utf8" });
+  assert.match(cli("set", "updates.mode", "manual"), /Update mode: manual/);
+  assert.match(cli("set", "updates.channel", "beta"), /Update channel: beta/);
+  assert.deepEqual(readConfig().updates, { mode: "manual", channel: "beta" });
+  assert.match(cli("set", "updates.mode", "prompt"), /Update mode: manual/);
+  assert.equal(readConfig().updates.mode, "manual");
+  assert.match(cli("unset", "updates.channel"), /Update channel: stable/);
+  assert.match(cli("unset", "updates.mode"), /Update mode: manual/);
   let config = {};
   config = setClaudeConfigValue(config, "baseUrl", "https://api.easytransnote.com/coding");
   config = setClaudeConfigValue(config, "apiKey", "sk-v1-1234567890abcdef");

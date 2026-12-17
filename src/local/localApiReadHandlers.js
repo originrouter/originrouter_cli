@@ -56,7 +56,7 @@ export async function handleLocalStatus(ctx) {
     agentDefaults: agentDefaultsSnapshotFromConfig(config),
     sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
     compatibility: ctx.sessionManager?.compatibilityStatus?.(),
-    updates: cachedUpdateStatus({
+    updates: ctx.sessionManager?.updatesStatus?.() ?? cachedUpdateStatus({
       stateDir: ctx.stateDir || getStateDir(),
       config,
       installContext: detectInstallContext(),

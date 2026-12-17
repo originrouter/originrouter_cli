@@ -79,6 +79,21 @@ function processStatus(pid) {
   }
 }
 
+export function isUpdateOperationRunning(operation, now = Date.now()) {
+  if (operation?.state !== "running") return false;
+  if (operation.pid != null) return processStatus(operation.pid) !== "dead";
+  return now - Date.parse(operation.started_at ?? "") < 5_000;
+}
+
+export function completeUpdateOperation(stateDir, id, state, message = null) {
+  const operation = readUpdateState(stateDir).last_operation;
+  if (operation?.id !== id || operation.state !== "running") return false;
+  writeUpdateState(stateDir, {
+    last_operation: { ...operation, state, message, completed_at: new Date().toISOString() },
+  });
+  return true;
+}
+
 function lockIsStale(value, nowMs, staleMs, { fileAgeMs = null } = {}) {
   if (!value || typeof value !== "object") {
     // A brand-new lock file may briefly be 0 bytes between open("wx") and

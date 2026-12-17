@@ -88,6 +88,7 @@ import {
   requireAuth,
   sendError,
   sendOk,
+  sendJson,
 } from "./localApiHttp.js";
 import {
   flattenCollaborationSnapshot,
@@ -459,6 +460,20 @@ async function dispatch(ctx, req, res) {
     // Static routes first.
     if (req.method === "GET" && pathname === "/local/status") {
       return sendOk(res, await handleLocalStatus(ctx));
+    }
+    if (req.method === "GET" && pathname === "/updates/status") {
+      return sendOk(res, await ctx.sessionManager?.updatesStatusWithActivity?.() ?? cachedUpdateStatus({
+        stateDir: ctx.stateDir, config: readConfig(), installContext: detectInstallContext(),
+      }));
+    }
+    const updateAction = pathname.match(/^\/updates\/(config|check|install|rollback)$/)?.[1];
+    if (updateAction && req.method === (updateAction === "config" ? "PUT" : "POST")) {
+      const body = await readJsonBody(req).catch(() => null);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return sendError(res, 400, "Invalid update request.");
+      const { http_status, ...result } = updateAction === "config"
+        ? await ctx.sessionManager.setUpdatesConfig(body)
+        : await ctx.sessionManager.runUpdatesAction(updateAction, body);
+      return sendJson(res, http_status, result);
     }
     if (req.method === "GET" && pathname === "/compatibility") {
       return sendOk(res, { compatibility: ctx.sessionManager.compatibilityStatus() });
@@ -1034,13 +1049,6 @@ async function dispatch(ctx, req, res) {
     }
     if (req.method === "GET" && pathname === "/proxy/status") {
       return sendOk(res, await ctx.getProxyStatus());
-    }
-    if (req.method === "GET" && pathname === "/updates/status") {
-      return sendOk(res, cachedUpdateStatus({
-        stateDir: ctx.stateDir || getStateDir(),
-        config: readConfig(),
-        installContext: detectInstallContext(),
-      }));
     }
     if (req.method === "POST" && (pathname === "/proxy/start" || pathname === "/proxy/stop" || pathname === "/proxy/restart")) {
       const action = pathname.slice("/proxy/".length); // start | stop | restart

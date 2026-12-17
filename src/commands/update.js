@@ -5,7 +5,7 @@ import { cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, updateC
 import { spawnDetachedUpdate } from "../update/detached.js";
 import { activateStagedManagedUpdate, installLatestVersion, rollbackManagedUpdate } from "../update/coordinator.js";
 import { detectInstallContext } from "../update/installContext.js";
-import { readUpdateState, writeUpdateState } from "../update/state.js";
+import { completeUpdateOperation, readUpdateState, writeUpdateState } from "../update/state.js";
 import { updateChannelFromConfig, updateModeFromConfig } from "../update/settings.js";
 
 export const TERMINAL_NOTICE_COOLDOWN_MS = 12 * 60 * 60_000;
@@ -349,12 +349,7 @@ export async function handleUpdateCommand(args, dependencies = {}) {
       message = String(error?.message || error);
       throw error;
     } finally {
-      const operation = readUpdateState(stateDir).last_operation;
-      if (operationId && operation?.id === operationId && operation.state === "running") {
-        writeUpdateState(stateDir, {
-          last_operation: { ...operation, state, message: message ?? null, completed_at: new Date().toISOString() },
-        });
-      }
+      if (operationId) completeUpdateOperation(stateDir, operationId, state, message ?? null);
     }
   }
   if (action === "status") {

@@ -8,6 +8,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
+import { SessionManager } from "../src/daemon/sessionManager.js";
+import { managedLayout, writeActiveManagedState } from "../src/update/managedSlots.js";
+import { readUpdateState, writeUpdateState } from "../src/update/state.js";
 import { startLocalApi, projectSession } from "../src/local/localApi.js";
 import { RuntimeTaskStore } from "../src/runtime/runtimeTaskStore.js";
 import { addProvider, setCurrentProvider } from "../src/config/providers.js";
@@ -95,7 +98,37 @@ try {
     currentProviders: [],
     mode: "share",
   };
+  const updateRoot = join(home, "managed-update-test");
+  const layout = managedLayout(updateRoot);
+  const previous = "0.7.0";
+  mkdirSync(join(layout.slotPackageRoot(previous), "bin"), { recursive: true });
+  writeFileSync(layout.slotPackageJsonPath(previous), JSON.stringify({ version: previous }));
+  writeFileSync(layout.slotEntryPath(previous), "");
+  writeActiveManagedState(updateRoot, { version: CLI_VERSION, previous_version: previous });
+  let activeWork = true;
+  let checkFailed = false;
+  const launchedUpdates = [];
+  const updateRelayResults = [];
+  const updatesManager = new SessionManager({
+    stateDir: home,
+    relayClient: { send: async (...args) => updateRelayResults.push(args) },
+    updatesInstallContextFn: () => ({ method: "managed", managed_root: updateRoot, command: "npm", writable: true }),
+    updatesInspectActivityFn: async () => ({
+      active: activeWork,
+      reason: activeWork ? "active_managed_agent" : null,
+      details: { managed_agents: activeWork ? [{}] : [], sessions: [], collaborations: [] },
+    }),
+    updatesCheckFn: async () => {
+      if (checkFailed) throw new Error("registry unavailable");
+      writeUpdateState(home, { latest_version: "9.1.0", latest_channel: readConfig().updates?.channel ?? "stable" });
+    },
+    updatesSpawnFn: (args) => { launchedUpdates.push(args); return { pid: process.pid }; },
+  });
   const fakeSessionManager = {
+    updatesStatus: updatesManager.updatesStatus.bind(updatesManager),
+    updatesStatusWithActivity: updatesManager.updatesStatusWithActivity.bind(updatesManager),
+    setUpdatesConfig: updatesManager.setUpdatesConfig.bind(updatesManager),
+    runUpdatesAction: updatesManager.runUpdatesAction.bind(updatesManager),
     compatibility: {
       engine_version: "2.0.0",
       source: "builtin",
@@ -412,7 +445,7 @@ try {
     assert.equal(body.compatibility.revision, 2);
     assert.equal(body.compatibility.automatic_updates, true);
     assert.equal(body.updates.current_version, CLI_VERSION);
-    assert.equal(body.updates.mode, "prompt");
+    assert.equal(body.updates.mode, "manual");
   }
 
   // ---------- CLI update status ----------
@@ -420,7 +453,51 @@ try {
     const { status, body } = await getJson("/updates/status");
     assert.equal(status, 200);
     assert.equal(body.current_version, CLI_VERSION);
-    assert.equal(body.mode, "prompt");
+    assert.equal(body.mode, "manual");
+    assert.equal(body.active_blockers.managed_agents, 1);
+    assert.equal((await putJson("/updates/config", { channel: "nightly" })).status, 400);
+    assert.equal((await putJson("/updates/config", { mode: "manual" }, { noAuth: true })).status, 401);
+    const configured = await putJson("/updates/config", { mode: "prompt", channel: "beta" });
+    assert.equal(configured.status, 200);
+    assert.deepEqual(readConfig().updates, { mode: "manual", channel: "beta" });
+    const checked = await postJson("/updates/check", { operation_id: "check-update-test" });
+    assert.equal(checked.status, 200);
+    assert.equal(checked.body.updates.latest_version, "9.1.0");
+    assert.equal(checked.body.updates.last_operation.state, "succeeded");
+    checkFailed = true;
+    const failedCheck = await postJson("/updates/check", {});
+    assert.equal(failedCheck.status, 409);
+    assert.equal(failedCheck.body.updates.last_operation.state, "failed");
+    checkFailed = false;
+
+    for (const action of ["install", "rollback"]) {
+      const blocked = await postJson(`/updates/${action}`, { force: false });
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.body.reason, "active_work_present");
+      assert.equal(blocked.body.active_blockers.managed_agents, 1);
+      const accepted = await postJson(`/updates/${action}`, { force: true, operation_id: `test-${action}` });
+      assert.equal(accepted.status, 202);
+      assert.equal(accepted.body.accepted, true);
+      assert.equal(accepted.body.operation_id, `test-${action}`);
+      assert.deepEqual(launchedUpdates.at(-1), [`__run-remote-${action}`, "--force", "--operation-id", `test-${action}`]);
+      assert.equal(readUpdateState(home).last_operation.state, "running");
+      const duplicate = await postJson(`/updates/${action}`, { force: true, operation_id: `test-${action}` });
+      assert.equal(duplicate.status, 202);
+      writeUpdateState(home, { last_operation: null });
+    }
+    assert.equal(launchedUpdates.length, 2);
+    const relayResult = await updatesManager.handleLocalControlEventWithResult({
+      type: "local_control.updates.install", operation_id: "relay-install",
+    });
+    assert.equal(relayResult.reason, "active_work_present");
+    assert.equal(updateRelayResults.at(-1)[1].http_status, 409);
+    activeWork = false;
+    assert.equal((await updatesManager.handleLocalControlEventWithResult({
+      type: "local_control.updates.rollback", operation_id: "relay-rollback",
+    })).http_status, 202);
+    assert.equal(updateRelayResults.at(-1)[1].accepted, true);
+    writeUpdateState(home, { last_operation: null });
+    await putJson("/updates/config", { channel: "stable" });
   }
 
   // ---------- Compatibility status and synchronous local action ----------

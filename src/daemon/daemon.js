@@ -1,4 +1,3 @@
-import { cachedUpdateStatus } from "../update/checker.js";
 import { DaemonUpdateScheduler } from "../update/daemonUpdater.js";
 import { detectInstallContext } from "../update/installContext.js";
 import { confirmActiveManagedVersionVerified } from "../update/managedSlots.js";
@@ -613,7 +612,9 @@ export async function startDaemon(args) {
     stateKey: "remote-share-proxy",
   });
   const remoteCodingIdentity = ensureRemoteCodingIdentity(stateDir);
+  const cliInstallContext = detectInstallContext();
   const sessionManager = new SessionManager({
+    updatesInstallContextFn: () => cliInstallContext,
     relayClient: deviceE2eeRelay,
     deviceId: effectiveDeviceId,
     defaultExecutor: executor,
@@ -898,7 +899,6 @@ export async function startDaemon(args) {
       : "no local API port available";
     throw new Error(`${detail} (${lastError?.message ?? "no candidates"})`);
   }
-  const cliInstallContext = detectInstallContext();
   const verifyCliHealthTimer = setTimeout(() => {
     const root = cliInstallContext.managed_root;
     if (!root) return;
@@ -967,6 +967,7 @@ export async function startDaemon(args) {
     installContextFn: () => cliInstallContext,
     onStatusChanged: () => sessionManager.onLocalControlChanged?.(),
   });
+  sessionManager.daemonUpdateScheduler = daemonUpdateScheduler;
   let deviceNameTimer = null;
   const sessionLifecycleSweeper = new SessionLifecycleSweeper({
     registry: externalAgentRegistry,
@@ -1168,7 +1169,7 @@ export async function startDaemon(args) {
         agentDefaults: agentDefaultsSnapshotFromConfig(config),
         sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
         compatibility: sessionManager.compatibilityStatus(),
-        updates: cachedUpdateStatus({ stateDir, config, installContext: cliInstallContext }),
+        updates: sessionManager.updatesStatus(),
       },
       { stateDir },
     ).catch(() => ({ ok: false, error: "request_failed" }));
