@@ -92,7 +92,7 @@ import {
   handleStartupUpdate,
   handleUpdateCommand,
 } from "./commands/update.js";
-import { setUpdateMode, updateModeFromConfig } from "./update/settings.js";
+import { setUpdateChannel, setUpdateMode, updateChannelFromConfig, updateModeFromConfig } from "./update/settings.js";
 import {
   agentInteractionTimeoutMsFromConfig,
   setAgentInteractionTimeoutMs,
@@ -238,18 +238,25 @@ function handleConfig(args) {
   if (!action || action === "show") {
     printClaudeConfig(config);
     console.log(`Update mode: ${updateModeFromConfig(config)}`);
+    console.log(`Update channel: ${updateChannelFromConfig(config)}`);
     printInteractionTimeout(config);
     return;
   }
 
   if (action === "set") {
     if (!path || value === undefined) {
-      throw new Error("Usage: originrouter config set updates.mode prompt|auto|off | originrouter config set agent.interactionTimeoutMs <duration> | originrouter config set claude.<key> <value>");
+      throw new Error("Usage: originrouter config set updates.mode auto|manual|off | originrouter config set updates.channel stable|beta | originrouter config set agent.interactionTimeoutMs <duration> | originrouter config set claude.<key> <value>");
     }
     if (path === "updates.mode") {
       const next = setUpdateMode(config, value);
       writeConfig(next);
       console.log(`Update mode: ${updateModeFromConfig(next)}`);
+      return;
+    }
+    if (path === "updates.channel") {
+      const next = setUpdateChannel(config, value);
+      writeConfig(next);
+      console.log(`Update channel: ${updateChannelFromConfig(next)}`);
       return;
     }
     if (path === "agent.interactionTimeoutMs") {
@@ -266,13 +273,15 @@ function handleConfig(args) {
 
   if (action === "unset") {
     if (!path) {
-      throw new Error("Usage: originrouter config unset claude.<key> | originrouter config unset agent.interactionTimeoutMs");
+      throw new Error("Usage: originrouter config unset updates.mode|updates.channel|agent.interactionTimeoutMs|claude.<key>");
     }
-    if (path === "updates.mode") {
+    if (path === "updates.mode" || path === "updates.channel") {
       const next = { ...config, updates: { ...(config.updates || {}) } };
-      delete next.updates.mode;
+      delete next.updates[path.slice("updates.".length)];
       writeConfig(next);
-      console.log(`Update mode: ${updateModeFromConfig(next)}`);
+      console.log(path === "updates.mode"
+        ? `Update mode: ${updateModeFromConfig(next)}`
+        : `Update channel: ${updateChannelFromConfig(next)}`);
       return;
     }
     if (path === "agent.interactionTimeoutMs") {
@@ -1538,8 +1547,8 @@ export async function main(argv) {
 
   if (!command) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
-      const update = await handleStartupUpdate();
-      if (update.continue) await handleAgentWorkspaceCommand([]);
+      handleStartupUpdate();
+      await handleAgentWorkspaceCommand([]);
     }
     else printSummaryHelp();
     return;
@@ -1833,17 +1842,9 @@ export async function main(argv) {
   const agentCommand = resolveAgentCommand(command, args);
   if (agentCommand) {
     // The one moment update logic can still speak: once the runtime spawns, the
-    // terminal (or the silence around a headless session) belongs to the agent.
-    // Unattended sessions the daemon launches for the App are filtered inside —
-    // they must start exactly as asked, whatever the update state is. A prompt
-    // only makes sense on a terminal, and piped stdin is how some wrappers drive
-    // these commands, so non-TTY launches fall back to a silent cache refresh —
-    // the same posture non-interactive shells already get. When an install did
-    // run, the process must end here rather than start a session on the version
-    // it just replaced.
+    // Keep update output out of headless sessions and wrappers.
     const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    const update = await handleStartupUpdate({ interactivePrompt: interactive });
-    if (!update.continue) return;
+    handleStartupUpdate({ interactivePrompt: interactive });
     if (agentCommand.runtime === 'agy-acp') {
       await runLocalAgentSession('agy', [...agentCommand.args, '--native-config'], { runtime: 'agy-acp' });
       return;
@@ -1865,7 +1866,7 @@ export async function main(argv) {
       return;
     }
   }
-  await handleStartupUpdate({ interactivePrompt: false });
+  handleStartupUpdate({ interactivePrompt: false });
   await handleAgentWorkspaceCommand([command, ...args]);
 }
 

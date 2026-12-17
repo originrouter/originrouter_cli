@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { cachedUpdateStatus, checkForUpdate, resolveNpmLatestUrl, updateCheckIsDue } from "../src/update/checker.js";
+import { cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, resolveNpmLatestUrl, updateCheckIsDue } from "../src/update/checker.js";
 import {
   forceStopUpdateActivity,
   inspectUpdateActivity,
@@ -29,7 +29,7 @@ import {
 } from "../src/update/managedSlots.js";
 import { renderUpdatePrompt, updateSelectionForKey } from "../src/update/prompt.js";
 import { compareSemver, isNewerVersion } from "../src/update/semver.js";
-import { setUpdateMode, updateModeFromConfig } from "../src/update/settings.js";
+import { setUpdateChannel, setUpdateMode, updateModeFromConfig } from "../src/update/settings.js";
 import {
   acquireUpdateLock,
   dismissUpdateVersion,
@@ -61,9 +61,13 @@ try {
   assert.equal(isNewerVersion("0.3.0", "0.2.9"), true);
   assert.equal(compareSemver("invalid", "0.2.1"), null);
 
-  assert.equal(updateModeFromConfig({}), "prompt");
+  assert.equal(updateModeFromConfig({}), "manual");
+  assert.equal(updateModeFromConfig({ updates: { mode: "prompt" } }), "manual");
+  assert.equal(setUpdateMode({}, "prompt").updates.mode, "manual");
+  assert.equal(setUpdateChannel({}, "beta").updates.channel, "beta");
+  assert.throws(() => setUpdateChannel({}, "nightly"), /stable or beta/);
   assert.equal(updateModeFromConfig(setUpdateMode({}, "auto")), "auto");
-  assert.throws(() => setUpdateMode({}, "sometimes"), /prompt, auto, or off/);
+  assert.throws(() => setUpdateMode({}, "sometimes"), /auto, manual, or off/);
 
   const stateDir = join(root, "state");
   writeUpdateState(stateDir, { latest_version: "0.2.2" });
@@ -119,20 +123,53 @@ try {
   assert.equal(checked.update_available, true);
   assert.equal(checked.latest_version, "0.2.2");
   assert.equal(updateCheckIsDue(readUpdateState(checkDir), {
-    now: new Date("2026-08-23T11:00:00.000Z"),
+    now: new Date("2026-08-23T10:59:00.000Z"),
   }), false);
+  assert.equal(updateCheckIsDue(readUpdateState(checkDir), {
+    now: new Date("2026-08-23T11:00:00.000Z"),
+  }), true);
 
   const failureDir = join(root, "failure");
-  await assert.rejects(
-    () => checkForUpdate({
-      stateDir: failureDir,
-      force: true,
-      fetchFn: async () => ({ ok: false, status: 503 }),
-    }),
-    (error) => error.code === "UPDATE_CHECK_FAILED",
-  );
+  let failureTime = checkedAt;
+  for (const minutes of [5, 15, 60, 60]) {
+    await assert.rejects(
+      () => checkForUpdate({
+        stateDir: failureDir,
+        now: failureTime,
+        fetchFn: async () => ({ ok: false, status: 503 }),
+      }),
+      (error) => error.code === "UPDATE_CHECK_FAILED",
+    );
+    const state = readUpdateState(failureDir);
+    assert.equal(updateCheckIsDue(state, { now: failureTime }), false);
+    failureTime = new Date(failureTime.getTime() + minutes * 60_000);
+    assert.equal(state.next_check_after, failureTime.toISOString());
+    assert.equal(updateCheckIsDue(state, { now: failureTime }), true);
+  }
   assert.equal(readUpdateState(failureDir).last_checked_at, undefined);
-  assert.equal(updateCheckIsDue(readUpdateState(failureDir)), true);
+  await checkForUpdate({
+    stateDir: failureDir, now: failureTime,
+    fetchFn: async () => ({ ok: true, json: async () => ({ version: "0.8.1" }) }),
+  });
+  assert.equal(readUpdateState(failureDir).consecutive_check_failures, 0);
+  for (const [latest, beta, expected] of [
+    ["0.8.1", "0.8.1-beta.2", "0.8.1"],
+    ["0.8.0", "0.8.1-beta.2", "0.8.1-beta.2"],
+    ["0.8.1", null, "0.8.1"],
+  ]) {
+    const betaStatus = await checkForUpdate({
+      stateDir: checkDir, config: { updates: { channel: "beta" } }, force: true,
+      fetchFn: async (url) => {
+        const version = url.endsWith("/beta") ? beta : latest;
+        return version ? { ok: true, json: async () => ({ version }) } : { ok: false, status: 404 };
+      },
+    });
+    assert.equal(betaStatus.latest_version, expected);
+    assert.equal(cachedUpdateStatus({ stateDir: checkDir }).latest_version, null);
+  }
+  for (const env of [{ CI: "true" }, { NO_UPDATE_NOTIFIER: "1" }, { ORIGINROUTER_DISABLE_UPDATE_CHECK: "1" }]) {
+    assert.equal(isUpdateCheckDisabledByEnv(env), true);
+  }
 
   assert.match(
     renderUpdatePrompt({ currentVersion: "0.2.1", latestVersion: "0.2.2" }),
@@ -156,39 +193,34 @@ try {
     latest_version: "9.9.9",
     last_checked_at: checkedAt.toISOString(),
   });
-  const dismissed = await handleStartupUpdate({
+  const noticeLines = [];
+  const detached = [];
+  const startupOptions = {
     stateDir: startupDir,
     config: { updates: { mode: "prompt" } },
     installContext: npmContext,
-    promptFn: async () => "dismiss",
-  });
-  assert.equal(dismissed.continue, true);
-  assert.equal(readUpdateState(startupDir).dismissed_version, "9.9.9");
+    env: {},
+    stderr: { isTTY: true, write: (line) => noticeLines.push(line) },
+    spawnFn: (...args) => {
+      detached.push(args);
+      return { on() {}, unref() {} };
+    },
+  };
+  assert.equal(handleStartupUpdate({ ...startupOptions, now: checkedAt }).continue, true);
+  assert.equal(handleStartupUpdate({ ...startupOptions, now: new Date(checkedAt.getTime() + 1) }).continue, true);
+  assert.equal(noticeLines.length, 1);
+  assert.match(noticeLines[0], /Update available: .* → 9\.9\.9/);
+  const afterCooldown = new Date(checkedAt.getTime() + 12 * 60 * 60_000);
+  assert.equal(handleStartupUpdate({ ...startupOptions, now: afterCooldown }).continue, true);
+  assert.equal(noticeLines.length, 2);
+  assert.equal(detached.length, 1);
+  assert.deepEqual(detached[0][1].slice(-3), ["update", "check", "--quiet"]);
+  assert.equal(detached[0][2].detached, true);
+  assert.equal(handleStartupUpdate({
+    ...startupOptions, config: { updates: { mode: "auto" } }, now: afterCooldown,
+  }).continue, true);
+  assert.equal(noticeLines.length, 2);
 
-  const failedStartupDir = join(root, "failed-startup");
-  writeUpdateState(failedStartupDir, {
-    latest_version: "9.9.9",
-    last_checked_at: checkedAt.toISOString(),
-  });
-  const originalLog = console.log;
-  console.log = () => {};
-  let failedStartup;
-  try {
-    failedStartup = await handleStartupUpdate({
-      stateDir: failedStartupDir,
-      config: { updates: { mode: "prompt" } },
-      installContext: npmContext,
-      promptFn: async () => "update",
-      installFn: async () => { throw new Error("simulated install failure"); },
-    });
-  } finally {
-    console.log = originalLog;
-  }
-  assert.equal(failedStartup.continue, true);
-  assert.match(failedStartup.error.message, /simulated install failure/);
-
-  // Sessions the daemon spawns for the App must never run update logic — an
-  // auto-mode install would end the process before the session even starts.
   assert.equal(isUnattendedSessionLaunch({
     argv: ["node", "originrouter.js", "claude-sdk"],
     env: { ORIGINROUTER_MANAGED_AGENT: "1" },
@@ -407,7 +439,7 @@ try {
   else process.env.ORIGINROUTER_HOME = oldHome;
 
   const status = cachedUpdateStatus({
-    stateDir: checkDir,
+    stateDir: failureDir,
     config: { updates: { mode: "auto" } },
     currentVersion: "0.2.1",
     installContext: npmContext,
@@ -896,43 +928,6 @@ try {
 
   // Startup update (auto mode) refreshes completion and does not fire a racing
   // background checkForUpdate when installing.
-  {
-    const autoDir = join(root, "startup-auto-completion");
-    const autoHome = join(root, "startup-auto-home");
-    mkdirSync(autoHome, { recursive: true });
-    writeFileSync(
-      join(autoHome, ".zshrc"),
-      "# >>> originrouter completion >>>\nstale\n# <<< originrouter completion <<<\n",
-    );
-    // Deliberately omit last_checked_at so a racing background check would have fired previously.
-    writeUpdateState(autoDir, { latest_version: "9.9.9" });
-    let fetchCalled = false;
-    let receivedWaitForLock;
-    const originalLog2 = console.log;
-    console.log = () => {};
-    let autoOutcome;
-    try {
-      autoOutcome = await handleStartupUpdate({
-        stateDir: autoDir,
-        config: { updates: { mode: "auto" } },
-        installContext: { ...npmContext, writable: true },
-        fetchFn: async () => { fetchCalled = true; return { ok: true, json: async () => ({ version: "9.9.9" }) }; },
-        installFn: async (opts) => {
-          receivedWaitForLock = opts.waitForLock;
-          return { updated: true, from_version: VERSION, to_version: "9.9.9" };
-        },
-        shell: "zsh",
-        env: { HOME: autoHome, SHELL: "/bin/zsh" },
-      });
-    } finally {
-      console.log = originalLog2;
-    }
-    assert.equal(autoOutcome.continue, false);
-    assert.equal(fetchCalled, false, "background checkForUpdate must not race with active installFn");
-    assert.equal(receivedWaitForLock, false, "automatic startup updates must not block waiting on another lock");
-    assert.equal(autoOutcome.result.completion?.installed, true);
-  }
-
   // =========================================================================
   // P1: Managed Immutable Versioned Slots (atomic switch, rollback, GC, shims)
   // =========================================================================

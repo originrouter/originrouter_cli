@@ -1,12 +1,16 @@
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { VERSION } from "../constants.js";
 import { detectShell, refreshCompletion } from "./completion.js";
-import { getStateDir, readConfig } from "../persistence/state.js";
-import { cachedUpdateStatus, checkForUpdate, updateCheckIsDue } from "../update/checker.js";
+import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
+import { cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, updateCheckIsDue } from "../update/checker.js";
 import { installLatestVersion, rollbackManagedUpdate } from "../update/coordinator.js";
 import { detectInstallContext } from "../update/installContext.js";
-import { dismissUpdateVersion, readUpdateState } from "../update/state.js";
-import { promptForUpdate } from "../update/prompt.js";
-import { updateModeFromConfig } from "../update/settings.js";
+import { readUpdateState, writeUpdateState } from "../update/state.js";
+import { updateChannelFromConfig, updateModeFromConfig } from "../update/settings.js";
+
+export const TERMINAL_NOTICE_COOLDOWN_MS = 12 * 60 * 60_000;
+const CLI_ENTRY = fileURLToPath(new URL("../../bin/originrouter.js", import.meta.url));
 
 const FAILURE_KIND_LABELS = {
   interrupted: "interrupted by user",
@@ -299,7 +303,7 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     printUpdateUsage();
     return;
   }
-  const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg));
+  const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg) && !(action === "check" && arg === "--quiet"));
   if (unknownFlag) {
     throw new Error(
       `Unknown option '${unknownFlag}' for \`originrouter update\`. Run \`originrouter update --help\` for usage.`,
@@ -316,14 +320,19 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     return;
   }
   if (action === "check") {
-    const status = await checkForUpdate({
-      stateDir,
-      config,
-      installContext,
-      force: true,
-      fetchFn: dependencies.fetchFn,
-    });
-    printStatus(status, { json });
+    const quiet = args.includes("--quiet");
+    try {
+      const status = await checkForUpdate({
+        stateDir,
+        config,
+        installContext,
+        force: true,
+        fetchFn: dependencies.fetchFn,
+      });
+      if (!quiet) printStatus(status, { json });
+    } catch (error) {
+      if (!quiet) throw error;
+    }
     return;
   }
   if (action === "install" || action === "now" || action === "repair") {
@@ -404,12 +413,7 @@ export async function handleUpdateCommand(args, dependencies = {}) {
   throw new Error("Usage: originrouter update [status|check|install|repair|rollback] [--force] [--repair] [--json]");
 }
 
-// Sessions the daemon spawns for the App (`node bin/originrouter.js claude-sdk
-// --originrouter-session …`, stdio ignored, nobody watching) enter main() through
-// the same agent-command branches a person typing `originrouter claude` uses.
-// Update logic must never run there: an interactive prompt has no one to answer
-// it, and an auto-mode install would end the process before the session even
-// starts — the App would read that as a launch failure.
+// The daemon launches managed sessions through the same commands as a terminal.
 export function isUnattendedSessionLaunch({
   argv = process.argv,
   env = process.env,
@@ -418,103 +422,70 @@ export function isUnattendedSessionLaunch({
   return Array.isArray(argv) && argv.includes("--originrouter-session");
 }
 
-export async function handleStartupUpdate({
+export function spawnDetachedUpdate(args, { stateDir, env = process.env, spawnFn = spawn } = {}) {
+  const child = spawnFn(process.execPath, [CLI_ENTRY, "update", ...args], {
+    env: { ...env, ORIGINROUTER_HOME: stateDir, ORIGINROUTER_DISABLE_UPDATE_CHECK: "1" },
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.on("error", () => {});
+  child.unref();
+  return child;
+}
+
+function daemonIsRunning(stateDir) {
+  const pid = Number(readDaemonState(stateDir)?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+export function handleStartupUpdate({
   stateDir = getStateDir(),
   config = readConfig(),
   installContext = detectInstallContext(),
-  fetchFn = globalThis.fetch,
-  promptFn = promptForUpdate,
-  installFn = installLatestVersion,
   interactivePrompt = true,
-  shell = null,
-  env,
-  platformName,
+  env = process.env,
+  argv = process.argv,
+  stderr = process.stderr,
+  now = new Date(),
+  spawnFn,
 } = {}) {
   const mode = updateModeFromConfig(config);
-  if (mode === "off" || process.env.ORIGINROUTER_DISABLE_UPDATE_CHECK === "1") {
-    return { continue: true, mode };
-  }
-  if (isUnattendedSessionLaunch()) {
-    return { continue: true, mode, unattended: true };
-  }
+  if (mode === "off" || isUpdateCheckDisabledByEnv(env)) return { continue: true, mode };
+  if (isUnattendedSessionLaunch({ argv, env })) return { continue: true, mode, unattended: true };
+
+  const channel = updateChannelFromConfig(config);
+  const state = readUpdateState(stateDir);
   const cached = cachedUpdateStatus({ stateDir, config, installContext });
-  const maybeCheckInBackground = () => {
-    if (updateCheckIsDue(readUpdateState(stateDir))) {
-      void checkForUpdate({ stateDir, config, installContext, fetchFn })
-        .catch(() => {});
-    }
-  };
-  if (!interactivePrompt || !cached.update_available || !installContext.command) {
-    maybeCheckInBackground();
-    return { continue: true, mode, status: cached };
+  if (updateCheckIsDue(state, { channel, now }) && !daemonIsRunning(stateDir)) {
+    try { spawnDetachedUpdate(["check", "--quiet"], { stateDir, env, spawnFn }); } catch {}
   }
 
-  if (mode === "auto") {
-    let result;
+  let version;
+  let notice;
+  if (mode === "auto" && cached.state === "ready_to_activate") {
+    version = cached.staged_version;
+    notice = `OriginRouter v${version} is ready and will activate when idle (or run \`originrouter update\`).`;
+  } else if (mode === "manual" && cached.update_available && cached.latest_version !== cached.dismissed_version) {
+    version = cached.latest_version;
+    const label = channel === "beta" ? "Beta update available" : "Update available";
+    notice = `${label}: ${cached.current_version} → ${version} — run \`originrouter update\` to upgrade`;
+  }
+
+  const notifiedAt = Date.parse(state.last_notified_at ?? "");
+  if (notice && interactivePrompt && stderr.isTTY
+    && (state.last_notified_version !== version || !Number.isFinite(notifiedAt)
+      || now.getTime() - notifiedAt >= TERMINAL_NOTICE_COOLDOWN_MS)) {
+    stderr.write(notice + "\n");
     try {
-      result = await installFn({
-        stateDir,
-        config,
-        installContext,
-        fetchFn,
-        forceCheck: false,
-        automatic: true,
-        waitForLock: false,
-      });
-    } catch (error) {
-      console.log(`Automatic update failed: ${error?.message || error}. Continuing with ${VERSION}.`);
-      return { continue: true, mode, error };
-    }
-    if (result.updated) {
-      result.completion = refreshCompletionAfterUpdate({ shell, env, platformName });
-      printUpdatedResult(result);
-      return { continue: false, mode, result };
-    }
-    if (result.reason && result.reason !== "already_current") {
-      printDeferredUpdate(result, { action: "update", automatic: true });
-    }
-    return { continue: true, mode, result };
+      writeUpdateState(stateDir, { last_notified_version: version, last_notified_at: now.toISOString() });
+    } catch {}
   }
-
-  if (cached.dismissed_version === cached.latest_version) {
-    maybeCheckInBackground();
-    return { continue: true, mode, status: cached };
-  }
-  const selection = await promptFn({
-    currentVersion: cached.current_version,
-    latestVersion: cached.latest_version,
-  });
-  if (selection === "dismiss") {
-    dismissUpdateVersion(stateDir, cached.latest_version);
-    maybeCheckInBackground();
-    return { continue: true, mode, selection };
-  }
-  if (selection === "skip") {
-    maybeCheckInBackground();
-    return { continue: true, mode, selection };
-  }
-  let result;
-  try {
-    result = await installFn({
-      stateDir,
-      config,
-      installContext,
-      fetchFn,
-      forceCheck: false,
-    });
-  } catch (error) {
-    console.log(`Update failed: ${error?.message || error}. Continuing with ${VERSION}.`);
-    return { continue: true, mode, selection, error };
-  }
-  if (result.updated) {
-    result.completion = refreshCompletionAfterUpdate({ shell, env, platformName });
-    printUpdatedResult(result);
-    return { continue: false, mode, selection, result };
-  }
-  if (result.reason === "already_current") {
-    console.log(`OriginRouter CLI ${VERSION} is current.`);
-  } else {
-    printDeferredUpdate(result, { action: "update", automatic: false });
-  }
-  return { continue: true, mode, selection, result };
+  return { continue: true, mode, status: cached };
 }

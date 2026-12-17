@@ -386,5 +386,7 @@ export function writeConfig(config) {
     version: VERSION,
     updatedAt: new Date().toISOString(),
     ...config,
+    ...(typeof config?.updates?.mode === "string" && config.updates.mode.trim().toLowerCase() === "prompt"
+      ? { updates: { ...config.updates, mode: "manual" } } : {}),
   });
 }

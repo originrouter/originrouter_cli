@@ -157,7 +157,9 @@ Local API inspection and App pairing:
 
 Configuration:
   originrouter config show
-  originrouter config set updates.mode prompt|auto|off
+  originrouter config set updates.mode auto|manual|off
+  originrouter config set updates.channel stable|beta
+  originrouter config unset updates.mode|updates.channel
   originrouter config set agent.interactionTimeoutMs 0|5m|2h
                                       How long a blocking request waits for an answer before
                                       expiring. 0 (default) waits indefinitely.

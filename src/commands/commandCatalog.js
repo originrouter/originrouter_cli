@@ -386,7 +386,7 @@ export const COMMAND_CATALOG = [
       leaf("show", "Print the current configuration"),
       leaf("set", "Set a configuration value", {
         positional: ["<key>", "<value>"],
-        valuesFor: { "(positional)": ["updates.mode"] },
+        valuesFor: { "(positional)": ["updates.mode", "updates.channel"] },
       }),
       leaf("unset", "Remove a configuration value", { positional: ["<key>"] }),
     ],
@@ -620,5 +620,6 @@ export const COMPLETION_VALUES = {
   "--allow-lan": ["on", "off"],
   "--format": ["json", "markdown"],
   "--shell": SHELLS,
-  "updates.mode": ["prompt", "auto", "off"],
+  "updates.mode": ["auto", "manual", "off"],
+  "updates.channel": ["stable", "beta"],
 };

@@ -2,13 +2,21 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { VERSION } from "../constants.js";
-import { isUpdateLockActive, readUpdateState, writeUpdateState } from "./state.js";
-import { isNewerVersion, parseSemver } from "./semver.js";
-import { updateModeFromConfig } from "./settings.js";
+import { isUpdateLockActive, readUpdateLock, readUpdateState, writeUpdateState } from "./state.js";
+import { compareSemver, isNewerVersion, parseSemver } from "./semver.js";
+import { managedLayout, isValidSlotDir, readActiveManagedState } from "./managedSlots.js";
+import { updateChannelFromConfig, updateModeFromConfig } from "./settings.js";
 
 export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
 export const NPM_LATEST_URL = `${DEFAULT_NPM_REGISTRY}/@originrouter%2fcli/latest`;
-export const UPDATE_CHECK_INTERVAL_MS = 20 * 60 * 60_000;
+export const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
+
+export const CHECK_FAILURE_BACKOFF_MS = Object.freeze([5 * 60_000, 15 * 60_000, 60 * 60_000]);
+
+export function isUpdateCheckDisabledByEnv(env = process.env) {
+  return env.ORIGINROUTER_DISABLE_UPDATE_CHECK === "1"
+    || [env.NO_UPDATE_NOTIFIER, env.CI].some((value) => ["1", "true"].includes(String(value).toLowerCase()));
+}
 
 function normalizeRegistryBase(raw) {
   const trimmed = String(raw || "").trim().replace(/^["']|["']$/g, "").trim();
@@ -50,12 +58,14 @@ function readNpmrcRegistry(npmrcPath) {
   return scoped || globalRegistry;
 }
 
-export function resolveNpmLatestUrl({
+export function resolveNpmTagUrl(tag, {
   env = process.env,
   homeDir = homedir(),
   npmrcPath = null,
+  registryUrl = null,
 } = {}) {
   const envCandidates = [
+    registryUrl,
     env?.["npm_config_@originrouter:registry"],
     env?.["NPM_CONFIG_@ORIGINROUTER:REGISTRY"],
     env?.npm_config_registry,
@@ -63,7 +73,7 @@ export function resolveNpmLatestUrl({
   ];
   for (const candidate of envCandidates) {
     const normalized = normalizeRegistryBase(candidate);
-    if (normalized) return `${normalized}/@originrouter%2fcli/latest`;
+    if (normalized) return `${normalized}/@originrouter%2fcli/${encodeURIComponent(tag)}`;
   }
   const resolvedNpmrc = npmrcPath
     || env?.NPM_CONFIG_USERCONFIG
@@ -71,13 +81,22 @@ export function resolveNpmLatestUrl({
     || (homeDir ? join(homeDir, ".npmrc") : null);
   const npmrcRegistry = readNpmrcRegistry(resolvedNpmrc);
   const base = npmrcRegistry || DEFAULT_NPM_REGISTRY;
-  return `${base}/@originrouter%2fcli/latest`;
+  return `${base}/@originrouter%2fcli/${encodeURIComponent(tag)}`;
+}
+
+export function resolveNpmLatestUrl(options) {
+  return resolveNpmTagUrl("latest", options);
 }
 
 export function updateCheckIsDue(state, {
   now = new Date(),
   intervalMs = UPDATE_CHECK_INTERVAL_MS,
+  channel,
 } = {}) {
+  const attemptedChannel = state?.last_check_attempt_channel ?? state?.latest_channel;
+  if (channel && attemptedChannel && attemptedChannel !== channel) return true;
+  if (now.getTime() < Date.parse(state?.next_check_after ?? "")) return false;
+  if (channel && state?.latest_channel && state.latest_channel !== channel) return true;
   const checkedAt = Date.parse(state?.last_checked_at || "");
   return !Number.isFinite(checkedAt) || now.getTime() - checkedAt >= intervalMs;
 }
@@ -88,8 +107,23 @@ export function buildUpdateStatus({
   currentVersion = VERSION,
   installContext = null,
   lockActive = null,
+  lockPhase = null,
+  activeBlockers = null,
 } = {}) {
-  const latestVersion = parseSemver(state.latest_version) ? state.latest_version : null;
+  const channel = updateChannelFromConfig(config);
+  const latest = parseSemver(state.latest_version);
+  // Cache entries from earlier releases only queried the stable dist-tag.
+  const cacheMatches = (state.latest_channel ?? "stable") === channel;
+  const latestVersion = cacheMatches && latest && (channel === "beta" || !latest.prerelease.length)
+    ? state.latest_version : null;
+  const managedRoot = installContext?.method === "managed" ? installContext.managed_root : null;
+  const active = managedRoot ? readActiveManagedState(managedRoot) : null;
+  const layout = managedRoot ? managedLayout(managedRoot) : null;
+  const previousVersion = active?.previous_version ?? null;
+  const canRollback = Boolean(parseSemver(previousVersion) && isValidSlotDir(layout.slotDir(previousVersion)));
+  const stagedVersion = cacheMatches && (!state.staged_channel || state.staged_channel === channel)
+    && parseSemver(state.staged_version) && layout && isValidSlotDir(layout.slotDir(state.staged_version))
+    ? state.staged_version : null;
   const installedVersion = parseSemver(state.installed_version) ? state.installed_version : null;
   const restartRequired = Boolean(
     installedVersion
@@ -103,7 +137,21 @@ export function buildUpdateStatus({
   const effectiveLastResult = state.last_result === "installing" && lockActive === false
     ? "interrupted"
     : (state.last_result || null);
+  let status = "idle";
+  if (lockActive) {
+    status = lockPhase === "staging" ? "staging" : lockPhase === "refreshing_service" ? "restarting" : "installing";
+  } else if (stagedVersion && isNewerVersion(stagedVersion, currentVersion)) {
+    status = "ready_to_activate";
+  } else if (restartRequired) {
+    status = "restarting";
+  } else if (["auto_rolled_back", "rolled_back"].includes(effectiveLastResult)) {
+    status = "rolled_back";
+  } else if (["failed", "service_refresh_failed"].includes(effectiveLastResult)) {
+    status = "failed";
+  }
   return {
+    supported: true,
+    state: status,
     current_version: currentVersion,
     effective_version: effectiveVersion,
     installed_version: installedVersion,
@@ -112,7 +160,16 @@ export function buildUpdateStatus({
     update_available: updateAvailable,
     update_in_progress: Boolean(lockActive),
     mode: updateModeFromConfig(config),
-    channel: "stable",
+    channel,
+    staged_version: stagedVersion,
+    previous_version: previousVersion,
+    target_version: state.target_version ?? null,
+    can_rollback: canRollback,
+    release_notes_url: latestVersion
+      ? `https://github.com/originrouter/originrouter_cli/releases/tag/v${latestVersion}` : null,
+    failed_versions: Array.isArray(state.failed_versions) ? state.failed_versions.filter(parseSemver).slice(-10) : [],
+    active_blockers: activeBlockers,
+    last_operation: state.last_operation ?? null,
     last_checked_at: state.last_checked_at || null,
     last_check_attempt_at: state.last_check_attempt_at || null,
     last_check_error: state.last_check_error || null,
@@ -143,40 +200,74 @@ export async function checkForUpdate({
   env = process.env,
   registryUrl = null,
 } = {}) {
+  const channel = updateChannelFromConfig(config);
   const current = readUpdateState(stateDir);
-  const lockActive = isUpdateLockActive(stateDir, { now });
-  if (!force && !updateCheckIsDue(current, { now })) {
-    return buildUpdateStatus({ config, state: current, currentVersion, installContext, lockActive });
-  }
-  const latestUrl = registryUrl
-    ? `${normalizeRegistryBase(registryUrl) || DEFAULT_NPM_REGISTRY}/@originrouter%2fcli/latest`
-    : resolveNpmLatestUrl({ env });
+  const status = (state) => {
+    const lockActive = isUpdateLockActive(stateDir);
+    return buildUpdateStatus({
+      config, state, currentVersion, installContext, lockActive,
+      lockPhase: lockActive ? readUpdateLock(stateDir)?.phase : null,
+    });
+  };
+  if (!force && !updateCheckIsDue(current, { now, channel })) return status(current);
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   timeout.unref?.();
-  try {
-    const response = await fetchFn(latestUrl, {
+  const fetchVersion = async (tag, stableOnly = false) => {
+    const response = await fetchFn(resolveNpmTagUrl(tag, { env, registryUrl }), {
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });
+    if (tag === "beta" && response.status === 404) return null;
     if (!response.ok) throw new Error(`npm registry returned ${response.status}`);
     const payload = await response.json();
-    const latestVersion = String(payload?.version || "").trim();
-    if (!parseSemver(latestVersion)) throw new Error("npm registry returned an invalid version");
-    const next = writeUpdateState(stateDir, {
+    const version = String(payload?.version || "").trim();
+    const parsed = parseSemver(version);
+    if (!parsed || (stableOnly && parsed.prerelease.length)) {
+      throw new Error(`npm registry returned an invalid ${tag} version`);
+    }
+    return version;
+  };
+  try {
+    let latestVersion;
+    if (channel === "beta") {
+      const results = await Promise.allSettled([fetchVersion("latest", true), fetchVersion("beta")]);
+      const versions = results.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []);
+      if (!versions.length) {
+        throw results.find((result) => result.status === "rejected")?.reason
+          ?? new Error("npm registry returned no valid version");
+      }
+      latestVersion = versions.reduce((left, right) => compareSemver(left, right) >= 0 ? left : right);
+    } else {
+      latestVersion = await fetchVersion("latest", true);
+    }
+    const timestamp = now.toISOString();
+    return status(writeUpdateState(stateDir, {
       latest_version: latestVersion,
-      last_checked_at: now.toISOString(),
+      latest_channel: channel,
+      last_checked_at: timestamp,
+      last_check_attempt_at: timestamp,
+      last_check_attempt_channel: channel,
       last_check_error: null,
-    });
-    return buildUpdateStatus({ config, state: next, currentVersion, installContext, lockActive });
+      consecutive_check_failures: 0,
+      next_check_after: null,
+    }));
   } catch (error) {
+    const previous = readUpdateState(stateDir);
+    const failures = (previous.last_check_attempt_channel === channel
+      ? Number(previous.consecutive_check_failures) || 0 : 0) + 1;
+    const delay = CHECK_FAILURE_BACKOFF_MS[Math.min(failures, CHECK_FAILURE_BACKOFF_MS.length) - 1];
     const next = writeUpdateState(stateDir, {
       last_check_attempt_at: now.toISOString(),
+      last_check_attempt_channel: channel,
       last_check_error: error?.name === "AbortError" ? "update check timed out" : String(error?.message || error),
+      consecutive_check_failures: failures,
+      next_check_after: new Date(now.getTime() + delay).toISOString(),
     });
     const wrapped = new Error(next.last_check_error);
     wrapped.code = "UPDATE_CHECK_FAILED";
-    wrapped.status = buildUpdateStatus({ config, state: next, currentVersion, installContext, lockActive });
+    wrapped.status = status(next);
     throw wrapped;
   } finally {
     clearTimeout(timeout);
@@ -184,11 +275,13 @@ export async function checkForUpdate({
 }
 
 export function cachedUpdateStatus({ stateDir, config, currentVersion = VERSION, installContext }) {
+  const lockActive = isUpdateLockActive(stateDir);
   return buildUpdateStatus({
     config,
     state: readUpdateState(stateDir),
     currentVersion,
     installContext,
-    lockActive: isUpdateLockActive(stateDir),
+    lockActive,
+    lockPhase: lockActive ? readUpdateLock(stateDir)?.phase : null,
   });
 }
