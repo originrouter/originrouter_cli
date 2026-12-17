@@ -1516,7 +1516,7 @@ async function performManagedDaemonAction(action, {
     if (install && !stagedOnly) {
       await prepareManagedSlot({
         stateDir, config, installContext, targetVersion, lock, spawnFn, currentPlatform,
-        smokeTestFn, integrityCheckFn, progressStream: null, signalTarget: null,
+        smokeTestFn, integrityCheckFn, progressStream: null, signalTarget: null, repair,
       });
     } else if (!isValidSlotDir(layout.slotDir(targetVersion))
       || (stagedOnly && readUpdateState(stateDir).staged_version !== targetVersion)) {

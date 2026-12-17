@@ -11,6 +11,7 @@ import {
   forceStopUpdateActivity,
   inspectUpdateActivity,
   installLatestVersion,
+  performInProcessManagedRestartUpdate,
   stageManagedUpdate,
   refreshInstalledService,
   reopenStoppedUpdateActivity,
@@ -1152,6 +1153,29 @@ try {
     assert.equal(cachedUpdateStatus({
       stateDir: backgroundDir, installContext: managedCtx, config: autoConfig,
     }).state, "ready_to_activate");
+
+    const repairDir = join(root, "in-process-repair");
+    writeUpdateState(repairDir, { latest_version: "9.8.0", latest_channel: "stable" });
+    let repairInstalls = 0;
+    const repaired = await performInProcessManagedRestartUpdate({
+      stateDir: repairDir,
+      installContext: managedCtx,
+      currentVersion: "1.0.0",
+      repair: true,
+      inspectActivityFn: async () => ({ active: false }),
+      isSupervisedDaemonProcessFn: () => false,
+      spawnFn: (_cmd, args) => {
+        repairInstalls++;
+        assert.ok(args.includes("@originrouter/cli@9.8.0"));
+        writeFakeStagedPackage(args[args.indexOf("--prefix") + 1], "9.8.0");
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return child;
+      },
+    });
+    assert.equal(repaired.updated, true);
+    assert.equal(repairInstalls, 1, "explicit repair must reinstall even when the target slot is intact");
+    switchManagedSlot(managedRoot, "1.0.0");
 
     let now = 0;
     let active = true;
