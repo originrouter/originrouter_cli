@@ -8,6 +8,8 @@ import { codexAdapter } from "./codexAdapter.js";
 import { agyAdapter } from "./agyAdapter.js";
 import { DisabledExtensionStore } from "./disabledStore.js";
 import { digest } from "./nativeConfig.js";
+import { accessRule, inventoryRules } from "./rules.js";
+import { SkillManager } from "./skills.js";
 import { probeMcp } from "./mcpProber.js";
 
 const adapters = [claudeAdapter, codexAdapter, agyAdapter];
@@ -95,6 +97,7 @@ export class ExtensionService {
     this.deviceId = deviceId;
     this.store = new DisabledExtensionStore(stateDir);
     this.probe = probe;
+    this.skills = new SkillManager(this.store, stateDir);
     this.tail = Promise.resolve();
     this.probes = new Map();
   }
@@ -145,8 +148,17 @@ export class ExtensionService {
     };
   }
 
-  inventory(paths) {
-    return { schemaVersion: 1, mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)) };
+  async inventory(paths) {
+    const [rules, skills] = await Promise.all([inventoryRules(paths), this.skills.list(paths)]);
+    return {
+      schemaVersion: 1,
+      mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)),
+      ...rules,
+      skills: skills.map(({ directory, workspace, key, ...row }) => row),
+      workspaces: (this.catalog?.listWorkspaces?.({ deviceId: this.deviceId, limit: 200 }) || []).map(
+        ({ canonical_path, display_name }) => ({ path: canonical_path, label: display_name }),
+      ),
+    };
   }
 
   mutation(operation) {
@@ -159,6 +171,16 @@ export class ExtensionService {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw contextError(400, "invalid_extension_request");
     const paths = await this.paths(input.workspacePath);
     if (action === "inventory") return this.inventory(paths);
+    if (action === "rules.get") return accessRule(action, paths, input, { remote });
+    if (action === "rules.set" || action === "rules.link") {
+      return this.mutation(() => accessRule(action, paths, input, { remote }));
+    }
+    if (["skills.install", "skills.target", "skills.delete"].includes(action)) {
+      return this.mutation(async () => {
+        await this.skills.change(action, paths, input, { remote });
+        return this.inventory(paths);
+      });
+    }
     if (!action.startsWith("mcp.")) throw contextError(404, "unsupported");
     const name = nameOf(input.name);
     const scope = scopeOf(input.scope);
@@ -251,6 +273,15 @@ export function extensionHttpAction(method, pathname) {
   const path = pathname.slice(base.length);
   if (method === "GET" && path === "inventory") return { action: "inventory" };
   if (method === "POST" && path === "mcp") return { action: "mcp.upsert" };
+  if (path === "rules/content" && ["GET", "PUT"].includes(method)) {
+    return { action: method === "GET" ? "rules.get" : "rules.set" };
+  }
+  if (path === "rules/link" && method === "POST") return { action: "rules.link" };
+  if (path === "skills/install" && method === "POST") return { action: "skills.install" };
+  const skill = /^skills\/([^/]+)$/.exec(path);
+  if (skill && ["PATCH", "DELETE"].includes(method)) {
+    return { action: method === "PATCH" ? "skills.target" : "skills.delete", id: skill[1] };
+  }
   const match = /^mcp\/([^/]+)(?:\/(target|test))?$/.exec(path);
   if (!match) return null;
   const actions = { "PUT:": "mcp.upsert", "DELETE:": "mcp.delete",

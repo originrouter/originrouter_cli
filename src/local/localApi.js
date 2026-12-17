@@ -1752,7 +1752,9 @@ async function dispatch(ctx, req, res) {
         const body = req.method === "GET" ? {} : await readJsonBody(req).catch(() => null);
         if (!body) return sendError(res, 400, "Invalid extension request");
         const result = await ctx.extensionService.handle(target.action, {
-          ...query, ...body, ...(target.name == null ? {} : { name: target.name }),
+          ...query, ...body,
+          ...(target.name == null ? {} : { name: target.name }),
+          ...(target.id == null ? {} : { id: target.id }),
         });
         return sendOk(res, result);
       } catch (error) {
