@@ -22,6 +22,7 @@ const provider = {
   id: "originrouter_proxy",
   name: "OriginRouter Proxy",
   baseUrl: "http://127.0.0.1:40123/coding/v1",
+  modelCatalogUrl: "http://127.0.0.1:40123/coding/v1/models",
   envKey: "OPENAI_API_KEY",
   wireApi: "responses",
 };
@@ -33,6 +34,7 @@ const values = args.filter((_, index) => index % 2 === 1);
 const select = values[0];
 assert.match(select, /^model_provider="originrouter_proxy_[a-z0-9]+"$/);
 const id = select.slice('model_provider="'.length, -1);
+assert.ok(values.includes(`model_providers.${id}.model_catalog_url=${JSON.stringify(provider.modelCatalogUrl)}`));
 
 // Every provider field we set addresses the nonced id, never the bare one a
 // user could have written in their config.toml.

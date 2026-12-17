@@ -35,6 +35,8 @@ import { fetchCodingModelCatalogue } from "./codingModelCatalogue.js";
 // for itself — so a model that has it is a model whose multi-agent level we
 // also know.
 const CODEX_MODEL_EFFORT_LEVELS = Object.freeze({
+  "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
   "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -59,6 +61,8 @@ const CODEX_MODEL_EFFORT_LEVELS = Object.freeze({
 // `medium`. A session nobody has put on a level runs on this one, so the
 // device says it rather than staying quiet.
 const CODEX_MODEL_DEFAULT_EFFORT = Object.freeze({
+  "gpt-6.3-astra": "low",
+  "gpt-6.2-astra": "low",
   "gpt-6-astra": "low",
   "gpt-6.1-sol": "low",
   "gpt-6.1-terra": "low",
@@ -86,10 +90,20 @@ const CODEX_MODEL_DEFAULT_EFFORT = Object.freeze({
 // the deepest level the model has. Only the models that say otherwise are
 // listed here.
 const CODEX_MODEL_MULTI_AGENT_EFFORT = Object.freeze({
+  "gpt-6.3-astra": "xhigh",
+  "gpt-6.2-astra": "xhigh",
   "gpt-6-astra": "xhigh",
   "gpt-6.1-sol": "xhigh",
   "gpt-6.1-terra": "xhigh",
 });
+
+const CODEX_MODEL_PERSISTENT_TURN_BUDGET = Object.freeze({
+  "gpt-6.3-astra": Object.freeze({ budget_seconds: 86400, refresh_interval_seconds: 43200 }),
+});
+
+function knownPersistentTurnBudget(modelId) {
+  return CODEX_MODEL_PERSISTENT_TURN_BUDGET[modelId] ?? null;
+}
 
 // The levels we know about a model, with nothing fetched.
 export function knownEffortLevels(modelId) {
@@ -138,6 +152,7 @@ export async function fetchCloudEffortCatalogue({
     id: model.id,
     name: model.name,
     effortLevels: model.effortLevels,
+    ...(model.persistentTurnBudget ? { persistentTurnBudget: model.persistentTurnBudget } : {}),
   }));
 }
 
@@ -206,18 +221,25 @@ export async function loadEffortCatalogue({
   }
   const models = new Map();
   for (const id of knownEffortModelIds()) {
-    models.set(id, { id, effortLevels: knownEffortLevels(id) });
+    const persistentTurnBudget = knownPersistentTurnBudget(id);
+    models.set(id, {
+      id,
+      effortLevels: knownEffortLevels(id),
+      ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
+    });
   }
   for (const model of cloud) {
     if (!model?.id) continue;
     // The catalogue speaks for itself: a model it lists without levels is a
     // model it says nothing about, and what we knew about it still stands.
+    const persistentTurnBudget = model.persistentTurnBudget ?? knownPersistentTurnBudget(model.id);
     models.set(model.id, {
       id: model.id,
       name: model.name || model.id,
       effortLevels: model.effortLevels?.length
         ? [...model.effortLevels]
         : knownEffortLevels(model.id),
+      ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
     });
   }
   return [...models.values()];
@@ -246,6 +268,7 @@ export function buildEffortCatalogue({ models = [], aliasModels = [] } = {}) {
       levels: effortLevelsForModel(id, list),
       default: knownDefaultEffort(id),
       multiAgent: knownMultiAgentEffort(id),
+      persistentTurnBudget: model.persistentTurnBudget ?? knownPersistentTurnBudget(id),
     });
   }
   return {
@@ -255,7 +278,7 @@ export function buildEffortCatalogue({ models = [], aliasModels = [] } = {}) {
     levelsFor(modelId) {
       const id = String(modelId || "").trim();
       if (!id) return null;
-      return entries.get(id) || null;
+      return entries.get(id) ?? entries.get(id.toLowerCase()) ?? null;
     },
   };
 }

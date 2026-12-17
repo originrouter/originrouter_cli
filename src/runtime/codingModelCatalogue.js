@@ -123,12 +123,24 @@ export async function fetchCodingModelCatalogue({
       ? entry.extra_properties
       : {};
     const originKey = nonEmptyString(extra.origin) || nonEmptyString(entry?.owned_by);
+    const budget = extra.reasoning?.persistent_turn_budget;
+    const persistentTurnBudget = Number.isInteger(budget?.budget_seconds) &&
+      budget.budget_seconds > 0 && budget.budget_seconds <= 0xffffffff
+      ? {
+          budget_seconds: budget.budget_seconds,
+          ...(Number.isInteger(budget.refresh_interval_seconds) &&
+            budget.refresh_interval_seconds >= 0 && budget.refresh_interval_seconds <= 0xffffffff
+            ? { refresh_interval_seconds: budget.refresh_interval_seconds }
+            : {}),
+        }
+      : null;
     models.push({
       id,
       name: nonEmptyString(entry?.name) || id,
       origin: nonEmptyString(extra.origin_name) || originKey || "OriginRouter",
       originKey,
       effortLevels: effortLevelsFromMetadata(extra),
+      ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
     });
   }
   return models;

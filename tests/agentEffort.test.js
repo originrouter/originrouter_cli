@@ -43,12 +43,13 @@ assert.deepEqual(AGENT_EFFORT_LEVELS, [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ]);
 assert.equal(normalizeAgentEffort("HIGH"), "high");
 assert.equal(normalizeAgentEffort("  medium "), "medium");
 assert.equal(normalizeAgentEffort("minimal"), "minimal");
 assert.equal(normalizeAgentEffort("ultra"), "ultra");
-assert.equal(normalizeAgentEffort("persistent"), null);
+assert.equal(normalizeAgentEffort("persistent"), "persistent");
 assert.equal(normalizeAgentEffort(""), null);
 assert.equal(normalizeAgentEffort(null), null);
 
@@ -176,5 +177,14 @@ assert.equal(results.length, 1);
 assert.equal(results[0].requestId, "req-1");
 assert.equal(results[0].accepted, false);
 assert.equal(results[0].reason, "effort_level_unsupported");
+
+registry.register({ sessionId: "codex-local-1", agent: "codex", deviceId: "device-local" });
+registry.appendEvent("codex-local-1", {
+  type: "agent.effort.status",
+  effort: "persistent",
+  effortControl: "supported",
+  availableEfforts: CODEX_EFFORT_LEVELS,
+});
+assert.deepEqual(registry.controlSnapshot("codex-local-1").availableEfforts, CODEX_EFFORT_LEVELS);
 
 console.log("agentEffort: ok");

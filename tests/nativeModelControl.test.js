@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NativeModelControl } from '../src/runtime/nativeModelControl.js';
+import { buildCodexCollaborationMode } from '../src/runtime/codexAppServerPrimitives.js';
 
 test('gateway sessions never enumerate or change official native models', async () => {
   const fail = () => { throw new Error('must not call the native API'); };
@@ -28,4 +29,13 @@ test('unavailable native catalog disables the control', async () => {
   const control = new NativeModelControl({ enabled: true, load: async () => { throw new Error('logged out'); } });
   await control.refresh();
   assert.equal(control.status().modelControl, 'unsupported');
+});
+
+test('native Codex can select Persistent when its model catalogue declares it', async () => {
+  const model = 'gpt-6.3-astra';
+  const control = new NativeModelControl({ enabled: true, provider: 'codex', runtime: 'codex-app-server',
+    current: () => model, load: async () => [{ id: model, efforts: ['medium', 'max', 'persistent'] }] });
+  await control.refresh();
+  assert.ok(control.efforts().includes('persistent'));
+  assert.equal(buildCodexCollaborationMode('default', model, 'persistent').settings.reasoning_effort, 'persistent');
 });

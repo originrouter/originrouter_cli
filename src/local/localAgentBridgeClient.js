@@ -2,6 +2,7 @@ import { readApiToken } from "../persistence/authToken.js";
 import { readDaemonState } from "../persistence/state.js";
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
 import { TurnStateTracker, normalizeTurnSeq } from "./turnStateTracker.js";
+import { MAX_AGENT_EFFORT_LEVELS } from "../runtime/agentEffort.js";
 
 const DEFAULT_POLL_MS = 250;
 
@@ -298,7 +299,7 @@ export class LocalAgentBridgeClient {
           effort: event.effort ?? null,
           effortControl: event.effortControl || "unsupported",
           availableEfforts: Array.isArray(event.availableEfforts)
-            ? event.availableEfforts.slice(0, 8)
+            ? event.availableEfforts.slice(0, MAX_AGENT_EFFORT_LEVELS)
             : [],
         };
       }

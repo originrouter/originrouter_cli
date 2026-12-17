@@ -27,8 +27,10 @@ import {
   knownDefaultEffort,
   knownEffortLevels,
   knownMultiAgentEffort,
+  loadEffortCatalogue,
 } from "../src/runtime/modelEffortCatalog.js";
 import { OriginRouterCodingAuthProxy } from "../src/runtime/originrouterCodingAuthProxy.js";
+import { CODEX_MAIN_ALIAS } from "../src/config/routes.js";
 
 // The catalogue is a list of models, and the levels belong to the model.
 const catalogue = [
@@ -137,6 +139,25 @@ test("every level a catalogue can publish is a level a runtime can take", () => 
 });
 
 test("the proxy publishes a model's levels to Codex, alias included", async () => {
+  const persistentLevels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const budget = { budget_seconds: 14400, refresh_interval_seconds: 3600 };
+  const astra = { id: "gpt-6.3-astra", extra_properties: { reasoning: {
+    enabled: true, effort_levels: persistentLevels, persistent_turn_budget: budget,
+  } } };
+  const mixedCaseAstra = "GPT-6.3-Astra";
+  const other = { id: "test-persistent-model", extra_properties: { reasoning: {
+    enabled: true, effort_levels: persistentLevels,
+    persistent_turn_budget: { budget_seconds: 3600, refresh_interval_seconds: 0 },
+  } } };
+  const models = await loadEffortCatalogue({
+    stateDir: "/tmp/originrouter-test",
+    env: {},
+    ensureFreshAccessTokenFn: async () => ({ accessTokens: { coding: { token: "or_at_models" } } }),
+    fetchFn: async () => Response.json({ data: [astra, other] }),
+  });
+  assert.deepEqual(knownEffortLevels(astra.id), persistentLevels);
+  assert.equal(knownDefaultEffort(astra.id), "low");
+  assert.equal(knownMultiAgentEffort(astra.id), "xhigh");
   const proxy = new OriginRouterCodingAuthProxy({
     stateDir: "/tmp/originrouter-test",
     ensureFreshAccessTokenFn: async () => ({
@@ -162,16 +183,22 @@ test("the proxy publishes a model's levels to Codex, alias included", async () =
       data: [
         { id: "gpt-5.4", object: "model", name: "GPT-5.4" },
         { id: "gpt-6-astra", object: "model", name: "GPT-6 Astra" },
+        astra,
+        { id: mixedCaseAstra, object: "model", name: "GPT-6.3 Astra" },
+        other,
       ],
     }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
     effortCatalogue: buildEffortCatalogue({
-      models: catalogue,
+      models,
       aliasModels: [{
-        slug: "originrouter-codex-model",
+        slug: "ordinary-test-alias",
         resolveModel: () => "gpt-6-astra",
+      }, {
+        slug: CODEX_MAIN_ALIAS,
+        resolveModel: () => ` ${mixedCaseAstra} `,
       }],
     }),
   });
@@ -198,10 +225,26 @@ test("the proxy publishes a model's levels to Codex, alias included", async () =
       ["low", "medium", "high", "xhigh", "max", "ultra"],
     );
     assert.equal(bySlug.get("gpt-6-astra").multi_agent_reasoning_effort, "xhigh");
+    assert.deepEqual(bySlug.get("gpt-6-astra").experimental_supported_tools, []);
+    for (const slug of [astra.id, mixedCaseAstra, CODEX_MAIN_ALIAS]) {
+      const model = bySlug.get(slug);
+      assert.deepEqual(model.supported_reasoning_levels.map(level => level.effort), persistentLevels);
+      assert.deepEqual(model.experimental_supported_tools, ["clock"]);
+      assert.ok(model.model_messages.persistent_instructions);
+      const persistent = model.model_messages.persistent_turn_budget;
+      assert.equal(persistent.budget_seconds, budget.budget_seconds);
+      assert.equal(persistent.refresh_interval_seconds, budget.refresh_interval_seconds);
+      assert.equal(persistent.deadline_template, "The task deadline is {{ deadline }}.");
+      assert.ok(persistent.instructions);
+    }
+    const otherMessages = bySlug.get(other.id).model_messages;
+    assert.equal(otherMessages.persistent_turn_budget.budget_seconds, 3600);
+    assert.equal(otherMessages.persistent_turn_budget.refresh_interval_seconds, 0);
+    assert.equal(Object.hasOwn(otherMessages, "persistent_instructions"), false);
 
     // The alias is in the list: the session asks for the alias, and an alias
     // Codex has never heard of is a model with no levels at all.
-    const aliasModel = bySlug.get("originrouter-codex-model");
+    const aliasModel = bySlug.get("ordinary-test-alias");
     assert.ok(aliasModel);
     assert.deepEqual(
       aliasModel.supported_reasoning_levels.map((level) => level.effort),

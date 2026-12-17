@@ -153,17 +153,22 @@ function mapCodexThreadItem(method, item = {}) {
     "sleep",
   ].includes(item.type)) {
     const tool = toolNameForItem(item);
+    const waitInput = item.type === "sleep" ? displaySafeToolInput({
+      duration_ms: item.durationMs ?? item.duration_ms,
+      seconds: item.seconds,
+      until: item.until ?? item.wakeAt ?? item.wake_at,
+      reason: item.reason ?? item.message,
+    }) : null;
     if (!completed) {
       return [{
         type: "agent.tool_call.start",
         provider: "codex",
         callId: item.id,
         tool,
-        input: displaySafeToolInput({
+        input: waitInput ?? displaySafeToolInput({
           arguments: item.arguments,
           query: item.query,
           action: item.action,
-          duration_ms: item.durationMs,
           model: item.model,
           receiver_count: Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.length : undefined,
         }),
@@ -176,6 +181,7 @@ function mapCodexThreadItem(method, item = {}) {
       provider: "codex",
       callId: item.id,
       tool,
+      ...(waitInput ? { input: waitInput } : {}),
       content: safeText(resultText, 4096),
       isError: item.success === false || ["failed", "declined", "error"].includes(String(item.status || "").toLowerCase()),
       eventId: lifecycleId ? `codex_item_${lifecycleId}_completed` : undefined,

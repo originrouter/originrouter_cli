@@ -76,6 +76,26 @@ test("the Windows installer avoids script shims and keeps execution policy chang
   assert.doesNotMatch(executableBody, /\bSet-ExecutionPolicy\b/i);
 });
 
+test("the Windows installer stops supervisor and daemon processes before overwriting an existing version slot", () => {
+  const installer = readFileSync(new URL("../scripts/install.ps1", import.meta.url), "utf8");
+  const stopFn = installer.match(/^function Stop-PreviousOriginRouterService\b[\s\S]*?^}/m)?.[0];
+  assert.ok(stopFn, "Stop-PreviousOriginRouterService should exist");
+  // Must match both `daemon` and v0.8.0 `daemon-supervisor`, and terminate supervisors first.
+  assert.match(stopFn, /daemon\(\?:-supervisor\)\?/);
+  assert.match(stopFn, /daemon-supervisor/);
+  // Must match both quoted and unquoted --originrouter-service-home arguments.
+  assert.match(stopFn, /--originrouter-service-home\\s\+\(\?:"/);
+  // Must call Stop-PreviousOriginRouterService before commitManagedSlot.js when the target slot already exists.
+  const stopCallIdx = installer.indexOf("Stop-PreviousOriginRouterService -PackageRoot");
+  const commitIdx = installer.indexOf("$activatedVersion = (& $nodeCommand $commitScript");
+  const dryRunExitIdx = installer.indexOf("Write-PowerShellPolicyNoticeIfRestricted\n        exit 0");
+  assert.ok(stopCallIdx > 0, "installer should invoke Stop-PreviousOriginRouterService for same-version refreshes");
+  assert.ok(stopCallIdx < commitIdx, "service stop must happen before commitManagedSlot.js renames the existing slot");
+  if (dryRunExitIdx > 0) {
+    assert.ok(dryRunExitIdx < stopCallIdx, "dry-run must exit before stopping any running service");
+  }
+});
+
 test("agent path refresh keeps the parent path and adds user-level bins", async () => {
   const environment = { HOME: "/tmp/originrouter-test-home", PATH: "/test/bin" };
   const refreshed = await refreshAgentPath({ env: environment, platformName: "linux" });

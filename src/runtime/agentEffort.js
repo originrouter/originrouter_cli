@@ -10,12 +10,12 @@
 //                       only as the launch-time `--effort` flag, never as a
 //                       setting a running session can hold.
 //   Codex (app-server)  none | minimal | low | medium | high | xhigh | max |
-//                       ultra
+//                       ultra | persistent
 //
-// The app-server also knows `persistent`, which asks for reasoning to persist
-// across turns. That is a session's behaviour rather than a level of this
-// turn, so it is not a level the App sends: the list below is the levels a
-// turn can run on.
+// `low` through `max` set the reasoning effort for an inference request.
+// Codex uses `ultra` for delegation and `persistent` for a long-running turn
+// with a model-defined deadline. It sends `disabled` as the upstream effort
+// for Persistent and supplies the deadline and waiting tools itself.
 //
 // So the levels a device publishes are the ones *its* runtime can apply to a
 // running turn, and the App draws exactly those. A level the runtime cannot
@@ -31,7 +31,10 @@ export const AGENT_EFFORT_LEVELS = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ];
+
+export const MAX_AGENT_EFFORT_LEVELS = 12;
 
 // What a session runs on before anyone picks a level. Both runtimes land
 // near it: Codex's protocol default is `medium`, and Claude's own default is
@@ -49,9 +52,7 @@ export const CLAUDE_EFFORT_LEVELS = [
   "xhigh",
 ];
 
-// The app-server takes every level the App knows, including `max`, and two
-// the App's shared list did not have to name: `minimal` below `low`, and
-// `ultra` above `max`.
+// `minimal`, `ultra`, and `persistent` are Codex-only options in the App.
 export const CODEX_EFFORT_LEVELS = [...AGENT_EFFORT_LEVELS];
 
 // The terminal's slider offers these five, in this order, and applies one of

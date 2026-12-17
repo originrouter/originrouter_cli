@@ -98,6 +98,7 @@ import {
   readWorkspaceApprovalPolicySafe,
 } from "../runtime/approvalPolicyStore.js";
 import { protectOriginrouterCodingEnv } from "../runtime/originrouterCodingAuthProxy.js";
+import { loadEffortCatalogue } from "../runtime/modelEffortCatalog.js";
 import {
   AGENT_DETAIL_PROFILES,
   resolveAgentDetailProfile,
@@ -317,6 +318,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         // The proxy belongs to this session, and the session's own model
         // override is what the proxy resolves the alias against.
         sessionId,
+        effortCatalogue: agent === "codex" && providerResult.source === "originrouter-coding"
+          ? await loadEffortCatalogue({ stateDir })
+          : null,
       }));
   }
   const providerEnv = providerResult.env;
@@ -332,6 +336,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       ...(codexSavedIsOriginrouter ? { exactId: codexSavedProvider, cwd } : {}),
       name: "OriginRouter Proxy",
       baseUrl: providerEnv.OPENAI_BASE_URL,
+      ...(originrouterCodingProxy ? { modelCatalogUrl: `${providerEnv.OPENAI_BASE_URL}/models` } : {}),
       envKey: "OPENAI_API_KEY",
       wireApi: "responses",
     } : null);

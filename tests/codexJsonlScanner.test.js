@@ -60,6 +60,33 @@ assert.deepEqual(
 
 const settingsEvent = mapCodexJsonLine(JSON.stringify(lines[0]), 0)[0];
 
+test("Codex sleep rollout pairs the namespaced JSON call with one completed item", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codex-sleep-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const id = "wait-1";
+  const records = [
+    { type: "response_item", payload: { type: "function_call", call_id: id,
+      namespace: "clock", name: "sleep", arguments: '{"duration_ms":30000}' } },
+    { type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1",
+      item: { type: "Extension", kind: "clock.sleep", id, durationMs: 30_000 } } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: id, output: "Sleep completed." } },
+  ];
+  for (const [index, source] of [records, [records[0], records[2], records[1]], [records[1]]].entries()) {
+    const path = join(root, `${index}.jsonl`);
+    writeFileSync(path, source.map(JSON.stringify).join("\n") + "\n");
+    const events = readCodexConversationHistory(path).messages.map(message => message.event);
+    const ends = events.filter(event => event.type === "agent.tool_call.end");
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0].callId, id);
+    assert.equal(ends[0].input.duration_ms, 30_000);
+    if (source.length > 1) {
+      assert.equal(events[0].tool, "clock.sleep");
+      assert.equal(events[0].input.duration_ms, 30_000);
+      assert.equal(ends[0].content, "Sleep completed.");
+    }
+  }
+});
+
 const compactRollout = join(mkdtempSync(join(tmpdir(), "codex-compaction-")), "session.jsonl");
 const compactItem = { type: "ContextCompaction", id: "compact-1" };
 writeFileSync(compactRollout, [

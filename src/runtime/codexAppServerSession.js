@@ -1973,6 +1973,9 @@ export async function runCodexAppServerSession(rawArgs) {
             ...(savedProviderIsOriginrouter ? { exactId: savedModelProvider, cwd } : {}),
             name: "OriginRouter Route",
             baseUrl: routedBaseUrl,
+            // Codex discovers HTTPS provider catalogues automatically. Our
+            // per-session HTTP proxy needs an explicit same-origin catalogue.
+            ...(originrouterCodingProxy ? { modelCatalogUrl: `${routedBaseUrl}/models` } : {}),
             envKey: "OPENAI_API_KEY",
             wireApi: "responses",
           }

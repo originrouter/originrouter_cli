@@ -8,6 +8,7 @@ import { readClaudeConversationHistory } from "../runtime/claudeConversationHist
 import { readCodexConversationHistory } from "../adapters/codex/jsonlScanner.js";
 import { readAgyConversationHistory } from '../adapters/agy/history.js';
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
+import { MAX_AGENT_EFFORT_LEVELS } from "../runtime/agentEffort.js";
 import {
   canonicalTurnEventType,
   isSessionActivityEvent,
@@ -809,7 +810,7 @@ export class ExternalAgentRegistry {
         existing?.effortControl ||
         "unsupported",
       availableEfforts: Array.isArray(payload?.availableEfforts)
-        ? payload.availableEfforts.slice(0, 8)
+        ? payload.availableEfforts.slice(0, MAX_AGENT_EFFORT_LEVELS)
         : existing?.availableEfforts || [],
       autonomyRevision: existing?.autonomyRevision || 0,
       autonomyProfile:
@@ -1231,7 +1232,7 @@ export class ExternalAgentRegistry {
         ? event.availableEfforts
             .map((item) => safeText(item, 16))
             .filter(Boolean)
-            .slice(0, 8)
+            .slice(0, MAX_AGENT_EFFORT_LEVELS)
         : session.availableEfforts;
       if (event.requestId) {
         session.controlResults.set(event.requestId, event);

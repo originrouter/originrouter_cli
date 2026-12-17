@@ -124,6 +124,7 @@ export function buildCodexModelProviderConfigArgs(modelProvider) {
     ["model_provider", id],
     [`model_providers.${id}.name`, modelProvider.name || "OriginRouter Proxy"],
     [`model_providers.${id}.base_url`, modelProvider.baseUrl],
+    ...(modelProvider.modelCatalogUrl ? [[`model_providers.${id}.model_catalog_url`, modelProvider.modelCatalogUrl]] : []),
     [`model_providers.${id}.env_key`, modelProvider.envKey || "OPENAI_API_KEY"],
     [`model_providers.${id}.wire_api`, modelProvider.wireApi || "responses"],
   ];

@@ -48,12 +48,12 @@ Codex 仍负责实际执行，OriginRouter 为它们提供统一的工作区、�
 
 ## 选择使用入口
 
-| 入口 | 适合场景 |
+| 入口 | 适用场景 |
 | --- | --- |
-| `originrouter` | 需要持续工作区、任务规划、分工或审查。 |
-| `originrouter claude` | 想保留 Claude Code 原生终端体验，同时使用 OriginRouter 的控制能力。 |
-| `originrouter codex` | 想保留 Codex 原生终端体验，同时使用 OriginRouter 的控制能力。 |
-| OriginRouter App | 想从另一台设备查看状态、处理审批或远程跟进。 |
+| `originrouter` | 需要持续工作区、任务规划、分工协作或独立审查。 |
+| `originrouter claude` | 保留 Claude Code 原生终端体验，同时接入 OriginRouter 控制能力。 |
+| `originrouter codex` | 保留 Codex 原生终端体验，同时接入 OriginRouter 控制能力。 |
+| OriginRouter App | 从其他设备查看实时状态、处理审批或远程跟进任务。 |
 
 App 不是必需组件。命令、工具和工作区访问始终在 CLI 所在设备执行。
 
@@ -127,8 +127,8 @@ App 跟进已有会话不会另起一个 ACP 进程。
 结构化控件不可用。已记录的 `agy-acp` 会话恢复时仍走 ACP；显式 `originrouter agy-acp`
 保留供集成使用。它有结构化表单、直接内容块和 ACP 取消接口，没有原生 TUI，App 不会按启动来源自动选择它。
 
-集成在官方全局 Hooks/MCP 配置中注册独立的环境门控入口，保留用户其他配置。裸 agy 不会
-连接 OriginRouter broker，未激活的 MCP 入口不暴露设备工具。只移除本集成使用：
+集成在官方全局 Hooks/MCP 配置中注册独立的环境门控入口，保留用户其他配置。直接运行的原生 agy 不会
+连接 OriginRouter broker，未激活的 MCP 入口不暴露设备工具。如需仅移除本集成，可执行：
 
 ```bash
 originrouter agy-integration uninstall
@@ -158,8 +158,8 @@ Windows PowerShell：
 irm https://originrouter.com/install.ps1 | iex
 ```
 
-安装程序会安装 CLI 并启动引导式初始化。初始化会检查并在确认后补齐缺少的
-Claude Code、Codex、OriginRouter 后台服务、受管 Python 和 Local Proxy 运行时。
+安装脚本完成 CLI 部署后会自动运行 `originrouter setup`，按需检测并配置
+Claude Code、Codex、OriginRouter 后台服务、受管 Python 与 Local Proxy 运行时。
 
 ### 通过 npm 安装
 
@@ -176,16 +176,15 @@ originrouter setup
 - 能访问 npm 以及 Claude Code、Codex 官方安装服务的网络环境。
 - 是否需要 Cloud 账户或模型服务凭据，取决于你之后选择的路由。
 
-完整初始化默认包含 Local Proxy，因为它支持本地、第三方、企业网关和自部署模型。
-如果你只使用 OriginRouter Cloud 或已经授权的远程设备，不需要接入第三方 API、自部署
-模型或本地模型服务，可以明确跳过：
+默认初始化包含 Local Proxy，用于接入本地模型、第三方 API、企业网关或自部署服务。
+如仅使用 OriginRouter Cloud 或已授权远程设备，可通过以下参数跳过：
 
 ```bash
 originrouter setup --no-proxy
 ```
 
-自动化环境使用 `originrouter setup --yes`，只查看计划使用
-`originrouter setup --dry-run`。平台差异和完整安装说明见
+非交互环境可使用 `originrouter setup --yes`；仅预览检测结果与计划步骤可使用
+`originrouter setup --dry-run`。平台差异与完整安装说明见
 [CLI 概览与安装](https://originrouter.com/docs/originrouter-cli/overview)。
 
 ## 快速开始
@@ -203,14 +202,14 @@ originrouter
 originrouter "修复登录超时并补充回归测试"
 ```
 
-如果你想保留智能体原生终端：
+保留 Agent 原生终端体验：
 
 ```bash
 originrouter claude
 originrouter codex
 ```
 
-首次使用 OriginRouter Cloud 路由时，登录并初始化一次：
+首次使用 OriginRouter Cloud 路由时，登录并完成初始化：
 
 ```bash
 originrouter login
@@ -218,8 +217,8 @@ originrouter agent setup --cloud
 originrouter doctor
 ```
 
-如果你希望继续使用 Claude Code 或 Codex 官方订阅、登录状态、环境变量和项目配置，
-可以使用原生配置模式：
+如需沿用 Claude Code 或 Codex 原有官方订阅、登录状态、环境变量与本地项目配置，
+可启用原生配置模式：
 
 ```bash
 originrouter claude --native-config
@@ -244,9 +243,8 @@ originrouter --mode plan-build-verify "准备并验证这次迁移"
 
 ### 接入模型服务
 
-最简单的方式是使用 Cloud 路由。如果凭据和网络必须留在本机，也可以接入本地模型
-服务、企业网关或自部署模型。使用 `provider` 和 `route` 命令配置，Local Proxy
-文档会说明可用的接入方式。
+快速接入可使用 Cloud 路由；若凭据与网络需保留在本机，亦可接入本地模型服务、
+企业网关或自部署模型。可通过 `provider` 和 `route` 命令配置，接入方式详见 Local Proxy 文档。
 
 参阅[模型与路由](https://originrouter.com/docs/originrouter-cli/routing)
 和[模型服务参考](https://originrouter.com/docs/originrouter-cli/providers-reference)。

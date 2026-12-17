@@ -90,6 +90,12 @@ export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
     // Current rollouts store visible messages as completed items. Reading generic
     // response_item messages would also publish injected environment instructions.
     const item = payload.type === "item_completed" ? payload.item : null;
+    if (item?.id && (item.type === "Sleep" ||
+        (String(item.type).toLowerCase() === "extension" && item.kind === "clock.sleep"))) {
+      return mapCodexNotification("item/completed", {
+        item: { ...item, type: "sleep" }, turnId: payload.turn_id,
+      }).map(event => ({ ...event, createdAt }));
+    }
     if (item?.id && ["ContextCompaction", "EnteredReviewMode", "ExitedReviewMode"].includes(item.type)) {
       const type = item.type[0].toLowerCase() + item.type.slice(1);
       const reviewText = item.review
@@ -255,12 +261,19 @@ export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
       }];
     }
     if (payload.type === "custom_tool_call" || payload.type === "function_call") {
+      const tool = payload.namespace && payload.name
+        ? `${payload.namespace}.${payload.name}`
+        : payload.name || "tool";
+      let input = payload.input || payload.arguments || {};
+      if (typeof input === "string" && payload.type === "function_call") {
+        try { input = JSON.parse(input); } catch { input = {}; }
+      }
       return [{
         ...base,
         type: "agent.tool_call.start",
         callId: payload.call_id || payload.id,
-        tool: payload.name || "tool",
-        input: displaySafeToolInput(payload.input || payload.arguments || {}),
+        tool,
+        input: displaySafeToolInput(input),
         eventId: eventId(raw, lineIndex, "tool-start"),
       }];
     }
@@ -624,7 +637,33 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, loca
   const state = { lineIndex: 0 };
   const events = [...codexRolloutEvents(lines, state, undefined, false, { context, local })];
   if (state.pendingCompaction) events.push(state.pendingCompaction);
+  const waitIds = new Set(events.filter(event => event.callId &&
+    (event.tool === "wait" || event.tool === "clock.sleep")).map(event => event.callId));
+  const waitEvents = new Map();
   for (const event of events) {
+    if (!waitIds.has(event.callId) || !event.type.startsWith("agent.tool_call.")) continue;
+    const phase = event.type === "agent.tool_call.start" ? "started" : "completed";
+    const id = `codex_item_${event.callId.slice(0, 195)}_${phase}`;
+    const existing = waitEvents.get(id);
+    if (existing) {
+      // The Responses item carries the result, while the native item carries
+      // duration even when there is no saved function call.
+      existing.input ??= event.input;
+      if (event.content != null && (existing.content == null || existing.content === "completed")) {
+        existing.content = event.content;
+      }
+    } else {
+      waitEvents.set(id, { ...event, tool: event.tool ?? "wait", eventId: id });
+    }
+    event.eventId = id;
+  }
+  for (let event of events) {
+    const id = event.eventId;
+    if (waitEvents.has(id)) {
+      event = waitEvents.get(id);
+      waitEvents.set(id, null);
+    }
+    if (!event) continue;
     if ((event.type === "user.text" || event.type === "agent.text") && (event.attachments?.length || String(event.text || "").trim())) {
       all.push({
         messageId: event.eventId,

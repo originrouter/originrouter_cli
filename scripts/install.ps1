@@ -238,36 +238,44 @@ function Write-PowerShellPolicyNoticeIfRestricted {
 
 function Stop-PreviousOriginRouterService {
     param(
-        [string]$PackageRoot,
+        [string]$PackageRoot = '',
         [string]$StateDir = $(if ($env:ORIGINROUTER_HOME) { $env:ORIGINROUTER_HOME } else { Join-Path $env:USERPROFILE '.originrouter' }),
         [string]$TaskName = 'OriginRouterDaemon'
     )
-    # Stop before npm replaces native modules. Keep this independent of the
+    # Stop before replacing files in an active slot. Keep this independent of the
     # installed CLI so it can recover versions whose service stop was broken.
-    $scheduler = New-Object -ComObject 'Schedule.Service'
-    $scheduler.Connect()
-    $task = $null
-    try { $task = $scheduler.GetFolder('\').GetTask($TaskName) }
-    catch {
-        $exception = $_.Exception
-        while ($exception.InnerException) { $exception = $exception.InnerException }
-        if ($exception.HResult -ne -2147024894) { throw }
-    }
-    if ($task) { $task.Stop(0) }
+    try {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $task = $scheduler.GetFolder('\').GetTask($TaskName)
+        if ($task) { $task.Stop(0) }
+    } catch { }
     $statePath = Join-Path $StateDir 'daemon.state.json'
     $legacyPid = 0
     if (Test-Path -LiteralPath $statePath) {
         try { $legacyPid = [int]((Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json).pid) } catch { }
     }
-    $marker = '--originrouter-service-home "' + $StateDir + '"'
-    $cli = '"' + (Join-Path $PackageRoot 'bin\originrouter.js') + '"'
-    $owned = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
-        $_.CommandLine -and $_.CommandLine -match '(?:^|\s)daemon(?:\s|$)' -and
-        (($_.CommandLine.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-         ($_.ProcessId -eq $legacyPid -and $_.CommandLine.IndexOf($cli, [StringComparison]::OrdinalIgnoreCase) -ge 0))
+    $escapedStateDir = [regex]::Escape($StateDir.TrimEnd('\'))
+    $homeMarkerPattern = '--originrouter-service-home\s+(?:"' + $escapedStateDir + '\\?"|' + $escapedStateDir + '\\?(?=\s|$))'
+    $cli = if ($PackageRoot) { Join-Path $PackageRoot 'bin\originrouter.js' } else { $null }
+    $allOwned = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and $_.CommandLine -match '(?:^|\s)daemon(?:-supervisor)?(?:\s|$)' -and
+        (($_.CommandLine -match $homeMarkerPattern) -or
+         ($legacyPid -gt 0 -and $_.ProcessId -eq $legacyPid -and
+          (($cli -and $_.CommandLine.IndexOf($cli, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+           ($_.CommandLine -match '(?:originrouter\.js|launcher\.cjs)'))))
     })
+    $owned = if ($allOwned.Count -gt 0) {
+        @($allOwned | Sort-Object -Property @{
+            Expression = { if ($_.CommandLine -match '(?:^|\s)daemon-supervisor(?:\s|$)') { 0 } else { 1 } }
+        })
+    } else {
+        @()
+    }
+    $taskkillExe = if ($env:WINDIR) { Join-Path $env:WINDIR 'System32\taskkill.exe' } else { 'taskkill.exe' }
     foreach ($item in $owned) {
-        $current = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $item.ProcessId)
+        if ($null -eq $item) { continue }
+        $current = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $item.ProcessId) -ErrorAction SilentlyContinue
         if (-not $current -or $current.CreationDate -ne $item.CreationDate) { continue }
         $process = $null
         try {
@@ -278,13 +286,13 @@ function Stop-PreviousOriginRouterService {
             $savedPreference = $ErrorActionPreference
             try {
                 $ErrorActionPreference = 'Continue'
-                & taskkill.exe /PID $item.ProcessId /T /F 2>&1 | Out-Null
+                & $taskkillExe /PID $item.ProcessId /T /F 2>&1 | Out-Null
             } finally { $ErrorActionPreference = $savedPreference }
             if (-not $process.WaitForExit(5000)) { throw "Previous OriginRouter daemon PID $($item.ProcessId) did not exit within 5000ms." }
         } catch [ArgumentException] { }
         finally { if ($process) { $process.Dispose() } }
     }
-    if (Test-Path -LiteralPath $statePath) { Remove-Item -LiteralPath $statePath -Force }
+    if (Test-Path -LiteralPath $statePath) { Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue }
 }
 
 function Invoke-WithSpinner {
@@ -585,6 +593,23 @@ try {
         $commitScript = Join-Path $stagingDir "node_modules\@originrouter\cli\src\update\commitManagedSlot.js"
         if (-not (Test-Path -LiteralPath $commitScript)) {
             throw "Staged OriginRouter package is missing commitManagedSlot.js."
+        }
+        $stagedPkgJsonPath = Join-Path $stagingDir "node_modules\@originrouter\cli\package.json"
+        $stagedVersion = $null
+        if (Test-Path -LiteralPath $stagedPkgJsonPath) {
+            try {
+                $stagedPkg = Get-Content -LiteralPath $stagedPkgJsonPath -Raw | ConvertFrom-Json
+                if ($stagedPkg -and $stagedPkg.PSObject.Properties['version'] -and $stagedPkg.version) {
+                    $stagedVersion = [string]$stagedPkg.version
+                }
+            } catch { }
+        }
+        if ($stagedVersion) {
+            $existingTargetSlot = Join-Path $managedVersionsDir $stagedVersion
+            if (Test-Path -LiteralPath $existingTargetSlot) {
+                Write-Host "==> Stopping existing OriginRouter background service before refreshing $stagedVersion"
+                Stop-PreviousOriginRouterService -PackageRoot (Join-Path $existingTargetSlot "node_modules\@originrouter\cli") -StateDir $managedRoot
+            }
         }
         $activatedVersion = (& $nodeCommand $commitScript --managed-root $managedRoot --staging-dir $stagingDir --expected-version $Release).Trim()
         if ($LASTEXITCODE -ne 0) {

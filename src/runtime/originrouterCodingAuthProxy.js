@@ -5,6 +5,7 @@ import { ensureFreshAccessToken } from "./oauthTokenRefresher.js";
 import { OAUTH_RESOURCES, accessTokenFor } from "./authContract.js";
 import { rewriteModelInBody, createAgentModelResolver, fallbackModelsFor } from "./agentModelRewrite.js";
 import { buildEffortCatalogue } from "./modelEffortCatalog.js";
+import { codexAstraPersistentModelMessages } from "./codexAstraPersistentModelMessages.js";
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
 import {
   DEFAULT_ORIGINROUTER_BASE_URL,
@@ -134,12 +135,14 @@ const CODEX_EFFORT_DESCRIPTIONS = Object.freeze({
   xhigh: "Extra high reasoning depth for complex problems",
   max: "Maximum reasoning depth for the hardest problems",
   ultra: "Maximum reasoning with automatic task delegation",
+  persistent: "Persistent mode with extended task budget and automatic wait/resume",
 });
 
-function codexModelInfo(model, levels = [], defaults = {}) {
+function codexModelInfo(model, levels = [], defaults = {}, concreteModelId = model?.id) {
   const slug = typeof model?.id === "string" ? model.id.trim() : "";
   if (!slug) return null;
   const supported = Array.isArray(levels) ? levels : [];
+  const persistentBudget = supported.includes("persistent") ? defaults.persistentTurnBudget : null;
   return {
     slug,
     display_name: typeof model.name === "string" && model.name.trim()
@@ -158,7 +161,18 @@ function codexModelInfo(model, levels = [], defaults = {}) {
     priority: 0,
     support_verbosity: false,
     truncation_policy: { mode: "bytes", limit: 10000 },
-    experimental_supported_tools: [],
+    experimental_supported_tools: persistentBudget ? ["clock"] : [],
+    ...(persistentBudget ? {
+      model_messages: {
+        ...(String(concreteModelId || "").trim().toLowerCase() === "gpt-6.3-astra" ? {
+          persistent_instructions: codexAstraPersistentModelMessages.persistent_instructions,
+        } : {}),
+        persistent_turn_budget: {
+          ...codexAstraPersistentModelMessages.persistent_turn_budget,
+          ...persistentBudget,
+        },
+      },
+    } : {}),
   };
 }
 
@@ -173,10 +187,7 @@ async function normalizeCodexModelsResponse(req, response, catalogue = null) {
   const models = payload.data
     .map((model) => {
       const known = catalogue?.levelsFor(model?.id) || null;
-      return codexModelInfo(model, known?.levels || [], {
-        default: known?.default || null,
-        multiAgent: known?.multiAgent || null,
-      });
+      return codexModelInfo(model, known?.levels, known ?? undefined);
     })
     .filter(Boolean);
   // The alias is the model the session actually asks for, so it has to be in
@@ -191,8 +202,9 @@ async function normalizeCodexModelsResponse(req, response, catalogue = null) {
       const known = catalogue.levelsFor(concrete);
       models.push(codexModelInfo(
         { id: slug, name: concrete || slug },
-        known?.levels || [],
-        { default: known?.default || null, multiAgent: known?.multiAgent || null },
+        known?.levels,
+        known ?? undefined,
+        concrete,
       ));
     }
   }
