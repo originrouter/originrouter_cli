@@ -1,3 +1,4 @@
+import { estimateTokens, redactText } from "../context/tokenEstimator.js";
 import { ATTACHMENT_CAPABILITIES, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { buildCodexAppServerInputs, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
 import { handleCodexSubagentInput } from "../agent/nativeSubagents.js";
@@ -274,6 +275,21 @@ export async function runCodexAppServerSession(rawArgs) {
   const effortCatalogue = options.nativeConfig === true ? [] : await loadEffortCatalogue({ stateDir });
   let originrouterCodingProxy = null;
   let localAgentBridge = null;
+  async function publishContextMcpStatus(result) {
+    if (!Array.isArray(result?.data)) return;
+    const servers = result.data.slice(0, 64).map((server) => ({
+      name: redactText(server?.name).slice(0, 191),
+      authStatus: redactText(server?.authStatus).slice(0, 32),
+      tools: Object.fromEntries(Object.entries(server?.tools || {}).slice(0, 128).map(([name, tool]) => [
+        redactText(name).slice(0, 191), { name: redactText(tool?.name || name).slice(0, 191),
+          description: redactText(tool?.description).slice(0, 400),
+          estimatedTokens: estimateTokens(tool?.inputSchema) },
+      ])),
+    }));
+    await localAgentBridge?.sendEvent({ type: "agent.activity", activity: "mcp_status",
+      provider: "codex", visibility: "diagnostic", metadata: { servers } });
+  }
+
   let relayViaDaemon = false;
   let emitGatewayResponseIds = null;
   if (options.nativeConfig !== true) ({ providerResult, proxy: originrouterCodingProxy } =
@@ -1513,6 +1529,7 @@ export async function runCodexAppServerSession(rawArgs) {
           error: String(error?.message || "mcp_status_failed"),
         }));
         const ok = !servers?.error;
+        if (ok) await publishContextMcpStatus(servers);
         await agentEventQueue.enqueue(commandResult(command, {
           accepted: ok,
           action: "mcp",
@@ -2169,6 +2186,7 @@ export async function runCodexAppServerSession(rawArgs) {
       detailSource: detail.source,
       transcriptPath,
     });
+    void client.mcpServerStatus().then(publishContextMcpStatus).catch(() => {});
     stopHeartbeat = collaborationWorker
       ? () => {}
       : startAgentSessionHeartbeat({

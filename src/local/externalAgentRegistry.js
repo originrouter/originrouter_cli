@@ -555,6 +555,8 @@ export class ExternalAgentRegistry {
       deviceId: safeText(payload?.deviceId, 191),
       deviceName: safeText(payload?.deviceName, 191),
       cwd: safeText(payload?.cwd, 1024),
+      contextMetadata: conversationChanged ? null : existing?.contextMetadata,
+      contextMcpStatus: conversationChanged ? null : existing?.contextMcpStatus,
       pid: Number(payload?.pid) || null,
       startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || "app-remote",
       managed: true,
@@ -1125,6 +1127,12 @@ export class ExternalAgentRegistry {
       };
     }
     if (event?.type === 'agent.commands' && Array.isArray(event.commands)) session.commandMenu = event.commands.slice(0, 128);
+    if (event?.type === "agent.activity" && event.activity === "session_metadata") {
+      session.contextMetadata = event.metadata;
+    }
+    if (event?.type === "agent.activity" && event.activity === "mcp_status") {
+      session.contextMcpStatus = event.metadata?.servers;
+    }
     if (event?.type === 'agent.usage') {
       const tokenUsage = usageEventTokens(event);
       if (tokenUsage) event = { ...event, tokenUsage };

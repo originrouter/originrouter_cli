@@ -531,6 +531,8 @@ export async function startDaemon(args) {
   }).start();
   const externalAgentRelayRouter = new ExternalAgentRelayRouter({
     registry: externalAgentRegistry,
+    catalog: agentCatalog,
+    deviceId: effectiveDeviceId,
     usageIndexer,
     relayClient: deviceE2eeRelay,
     attachmentTransfers,

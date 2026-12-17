@@ -5,6 +5,8 @@ import { join } from "node:path";
 import net from "node:net";
 
 import { CompatibilityEngine } from "./engine.js";
+import { publishProxySnapshot } from "../context/proxyPayloadTap.js";
+import { sessionIdFromHeaders } from "../proxy/sessionModels.js";
 import { createCompatibilityGateway } from "./gateway.js";
 import { createSessionModelResolver } from "../proxy/sessionModels.js";
 import {
@@ -115,6 +117,9 @@ async function main() {
       routeMap,
       engineProvider: () => engine,
       sessionModelProvider: resolveSessionModel,
+      onForwardRequest: (req, document) => publishProxySnapshot(
+        options["state-dir"], sessionIdFromHeaders(req.headers), req.url, document, req.headers,
+      ),
     });
     await new Promise((resolve, reject) => {
       gateway.once("error", reject);

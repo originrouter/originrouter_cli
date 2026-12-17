@@ -1,3 +1,4 @@
+import { publishProxySnapshot } from "../context/proxyPayloadTap.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 
@@ -229,8 +230,10 @@ export class OriginRouterCodingAuthProxy {
     onGatewayResponseIds = null,
     modelResolver = null,
     effortCatalogue = null,
+    sessionId = "",
   }) {
     this.stateDir = stateDir;
+    this.sessionId = sessionId;
     this.upstreamBaseUrl = trimBaseUrl(upstreamBaseUrl);
     this.runId = String(runId || "").trim();
     this.fetchFn = fetchFn;
@@ -365,6 +368,7 @@ export class OriginRouterCodingAuthProxy {
         ? rewriteModelInBody(rawBody, this.modelResolver)
         : rawBody;
       let token = await this._codingToken();
+      publishProxySnapshot(this.stateDir, this.sessionId, req.url, body, req.headers);
       let upstream = await this._fetchUpstream(req, body, token, controller.signal);
       if (upstream.status === 401) {
         try { await upstream.body?.cancel(); } catch {}
@@ -429,6 +433,7 @@ export async function protectOriginrouterCodingEnv(agent, providerResult, {
     stateDir,
     upstreamBaseUrl: DEFAULT_ORIGINROUTER_BASE_URL,
     runId,
+    sessionId,
     onGatewayResponseIds,
     modelResolver,
     // What the models on offer can do, so the model list Codex reads is the

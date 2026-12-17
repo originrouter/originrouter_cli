@@ -76,6 +76,9 @@ import { buildAuditEvidenceBundle } from "../inquiry/auditEvidenceAdapter.js";
 import { AiAuditQueryPlanner } from "../runtime/aiAuditQueryPlanner.js";
 import { AgentBudgetStore } from "../agent/agentBudgetStore.js";
 import { CollaborationStore } from "../collaboration/collaborationStore.js";
+import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
+import { readContextFile } from "../context/staticScanner.js";
+import { saveProxySnapshot } from "../context/proxyPayloadTap.js";
 import { PlanImplementVerifyCoordinator } from "../collaboration/planImplementVerifyCoordinator.js";
 import { browseAgentWorkspaces } from "../daemon/workspaceBrowser.js";
 import { buildCollaborationCapabilities } from "../collaboration/collaborationCapabilities.js";
@@ -1738,8 +1741,30 @@ async function dispatch(ctx, req, res) {
       }
     }
 
+    if (req.method === "GET" && pathname === "/agent/local/context/file") {
+      try {
+        return sendOk(res, await readContextFile({
+          path: url.searchParams.get("path"), workspacePath: url.searchParams.get("workspacePath"),
+          catalog: ctx.agentCatalog, deviceId: ctx.deviceId,
+        }));
+      } catch (error) {
+        return sendError(res, error.statusCode || 404, "Context file unavailable", { reason: error.code });
+      }
+    }
+    if (req.method === "POST" && pathname === "/agent/local/context/wire-snapshot") {
+      if (!LOOPBACK_ADDRESSES.has(String(req.socket.remoteAddress || "").toLowerCase())) {
+        return sendError(res, 403, "Context snapshots require loopback");
+      }
+      const body = await readJsonBody(req).catch(() => null);
+      if (!body || !ctx.externalAgentRegistry?.has(body.sessionId) ||
+          !saveProxySnapshot(body.sessionId, body.summary)) {
+        return sendError(res, 400, "Invalid context snapshot");
+      }
+      return sendOk(res, {});
+    }
+
     const localAgentMatch = pathname.match(
-      /^\/agent\/local\/sessions\/([^/]+)\/(update|unregister|events|observation|commands|snapshot|history|audit|message|command|interrupt|stop|interaction|mode|model|effort|autonomy|usage)$/,
+      /^\/agent\/local\/sessions\/([^/]+)\/(update|unregister|events|observation|commands|snapshot|history|audit|message|command|interrupt|stop|interaction|mode|model|effort|autonomy|usage|context)$/,
     );
     if (localAgentMatch) {
       const sessionId = decodeURIComponent(localAgentMatch[1]);
@@ -1759,6 +1784,14 @@ async function dispatch(ctx, req, res) {
         });
       }
       try {
+        if (req.method === "GET" && action === "context") {
+          try {
+            const data = await buildSessionContextManifest(ctx.externalAgentRegistry, sessionId, { deviceId: ctx.deviceId });
+            return sendOk(res, data);
+          } catch (error) {
+            return sendError(res, error.statusCode || 500, "Session context unavailable");
+          }
+        }
         if (req.method === "GET" && action === "usage") {
           const usage = await ctx.usageIndexer?.sessionUsage(sessionId, url.searchParams.get("agent"));
           return usage ? sendOk(res, usage) : sendError(res, 404, "Session usage unavailable");

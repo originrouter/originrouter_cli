@@ -1,3 +1,5 @@
+import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
+import { readContextFile } from "../context/staticScanner.js";
 import { agyPromptContent } from "../adapters/agy/acpContent.js";
 import { attachmentRefForClient } from "../attachments/sessionAttachmentStore.js";
 import { materializeIncomingAttachments } from "../attachments/ossAttachmentTransfer.js";
@@ -45,13 +47,15 @@ function withoutUndefined(value) {
 }
 
 export class ExternalAgentRelayRouter {
-  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null, usageIndexer = null }) {
+  constructor({ registry, relayClient, targetDeviceForSession = null, isCollaborationSession = null, attachmentTransfers = null, usageIndexer = null, catalog = null, deviceId = "" }) {
     this.registry = registry;
     this.relayClient = relayClient;
     this.targetDeviceForSession = targetDeviceForSession;
     this.isCollaborationSession = isCollaborationSession;
     this.attachmentTransfers = attachmentTransfers;
     this.usageIndexer = usageIndexer;
+    this.catalog = catalog;
+    this.deviceId = deviceId;
   }
 
   async handle(payload) {
@@ -64,6 +68,25 @@ export class ExternalAgentRelayRouter {
         targetDeviceId: payload.__originrouterSourceDeviceId,
       }, { replySessionId });
     };
+
+    if (payload.type === "agent.context.session.request" || payload.type === "agent.context.file.request") {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const { requestId, sessionId } = payload;
+      const result = { requestId, sessionId: typeof sessionId === "string" ? sessionId : "" };
+      try {
+        result.data = payload.type === "agent.context.session.request"
+          ? await buildSessionContextManifest(this.registry, sessionId, { deviceId: this.deviceId })
+          : await readContextFile({ path: payload.path, workspacePath: payload.workspacePath,
+            catalog: this.catalog, deviceId: this.deviceId });
+        result.ok = true;
+      } catch (error) {
+        result.ok = false;
+        result.error = error.statusCode === 403 ? "context_path_forbidden" : "context_unavailable";
+      }
+      await reply(payload.type.replace(/request$/, "result"), result);
+      return true;
+    }
 
     if (payload.type === "agent.usage.session.request" || payload.type === "agent.usage.device.request") {
       if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||

@@ -375,7 +375,7 @@ export class DeviceE2eeLocalGateway {
     const rpc = opened.payload;
     const method = String(rpc.method || "GET").toUpperCase();
     const path = String(rpc.path || "");
-    if (!path.startsWith("/") || path.startsWith("/local/e2ee/")) {
+    if (!path.startsWith("/") || path.startsWith("/local/e2ee/") || path === "/agent/local/context/wire-snapshot") {
       const error = new Error("invalid local RPC path");
       error.code = "invalid_local_rpc_path";
       throw error;

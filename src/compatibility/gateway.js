@@ -246,6 +246,7 @@ export function createCompatibilityGateway({
   // happens before the compatibility context is built so patches see the
   // provider family the request will actually reach.
   sessionModelProvider = null,
+  onForwardRequest = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   logger = console,
 } = {}) {
@@ -299,6 +300,7 @@ export function createCompatibilityGateway({
       const activeEngine = typeof engineProvider === "function" ? engineProvider() : engine;
       const result = await activeEngine.apply("request", context, document);
       const body = Buffer.from(JSON.stringify(result.document));
+      try { onForwardRequest?.(req, result.document); } catch {}
       if (result.applied.length) {
         logger.log?.("[compatibility] request patches applied", {
           protocol,
