@@ -10,7 +10,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "../src/daemon/sessionManager.js";
 import { managedLayout, writeActiveManagedState } from "../src/update/managedSlots.js";
-import { readUpdateState, writeUpdateState } from "../src/update/state.js";
+import { acquireUpdateLock, readUpdateState, writeUpdateState } from "../src/update/state.js";
 import { startLocalApi, projectSession } from "../src/local/localApi.js";
 import { RuntimeTaskStore } from "../src/runtime/runtimeTaskStore.js";
 import { addProvider, setCurrentProvider } from "../src/config/providers.js";
@@ -464,6 +464,15 @@ try {
     assert.equal(checked.status, 200);
     assert.equal(checked.body.updates.latest_version, "9.1.0");
     assert.equal(checked.body.updates.last_operation.state, "succeeded");
+    const staging = acquireUpdateLock(home, { phase: "staging", targetVersion: "9.1.0" });
+    try {
+      const checkedWhileStaging = await postJson("/updates/check", {});
+      assert.equal(checkedWhileStaging.status, 200);
+      assert.equal(checkedWhileStaging.body.updates.state, "staging");
+      assert.equal(checkedWhileStaging.body.updates.latest_version, "9.1.0");
+    } finally {
+      staging.release();
+    }
     checkFailed = true;
     const failedCheck = await postJson("/updates/check", {});
     assert.equal(failedCheck.status, 409);
@@ -498,6 +507,24 @@ try {
     assert.equal(updateRelayResults.at(-1)[1].accepted, true);
     writeUpdateState(home, { last_operation: null });
     await putJson("/updates/config", { channel: "stable" });
+  }
+
+  // Update status can be read before a session manager is attached.
+  {
+    const standalone = await startLocalApi({ stateDir: home }, { port: 0 });
+    try {
+      const endpoint = `http://127.0.0.1:${standalone.port}`;
+      const status = await fetch(`${endpoint}/updates/status`, { headers: AUTH });
+      assert.equal(status.status, 200);
+      await status.json();
+      for (const [method, action] of [["PUT", "config"], ["POST", "check"], ["POST", "install"], ["POST", "rollback"]]) {
+        const response = await fetch(`${endpoint}/updates/${action}`, { method, headers: AUTH });
+        assert.equal(response.status, 503);
+        assert.equal((await response.json()).error, "update control unavailable");
+      }
+    } finally {
+      await standalone.close();
+    }
   }
 
   // ---------- Compatibility status and synchronous local action ----------

@@ -1149,6 +1149,7 @@ ${originalEntry}`);
 
     // 5. Successful atomic managed update on Windows does NOT stop daemon before staging,
     //    syncs originrouter-windows-service.js + .cmd shims, and switches atomically!
+    writeUpdateState(managedStateDir, { rolled_back_from: "9.7.0" });
     let stopCalled = false;
     let refreshedLauncherArg = null;
     const winUpdate = await installLatestVersion({
@@ -1170,6 +1171,7 @@ ${originalEntry}`);
     });
     assert.equal(stopCalled, false, "managed slot update must not stop Windows daemon before staging");
     assert.equal(winUpdate.updated, true);
+    assert.equal(readUpdateState(managedStateDir).rolled_back_from, null);
     assert.equal(winUpdate.atomic_slot, true);
     assert.equal(winUpdate.previous_version, "1.0.0");
     assert.equal(refreshedLauncherArg, managedRoot);
@@ -1195,6 +1197,35 @@ ${originalEntry}`);
     );
 
     // 6. Instant rollback switches back to 9.8.0, dismisses 9.9.0, and launcher immediately runs 9.8.0!
+    // A newer slot may already be prepared while the current version is rolled back.
+    const preparedVersion = "9.10.0";
+    writeFakeStagedPackage(layout.slotDir(preparedVersion), preparedVersion);
+    writeUpdateState(managedStateDir, {
+      latest_version: preparedVersion,
+      latest_channel: "stable",
+      staged_version: preparedVersion,
+      staged_at: new Date().toISOString(),
+      staged_channel: "stable",
+      target_version: preparedVersion,
+    });
+    const rollbackStatusOptions = {
+      stateDir: managedStateDir,
+      installContext: managedCtx,
+      config: autoConfig,
+      currentVersion: "9.8.0",
+    };
+    assert.equal(cachedUpdateStatus(rollbackStatusOptions).state, "ready_to_activate");
+    const statusLines = [];
+    const originalStatusLog = console.log;
+    console.log = (line) => statusLines.push(line);
+    try {
+      await handleUpdateCommand(["status"], rollbackStatusOptions);
+    } finally {
+      console.log = originalStatusLog;
+    }
+    assert.match(statusLines.join("\n"), /Update channel:\s+stable/);
+    assert.match(statusLines.join("\n"), /Staged version:\s+9\.10\.0/);
+
     let rollbackRefreshed = false;
     const rolledBack = await rollbackManagedUpdate({
       stateDir: managedStateDir,
@@ -1207,8 +1238,27 @@ ${originalEntry}`);
     assert.equal(rolledBack.to_version, "9.8.0");
     assert.equal(rollbackRefreshed, true);
     assert.equal(readActiveManagedVersion(managedRoot), "9.8.0");
-    assert.equal(readUpdateState(managedStateDir).last_result, "rolled_back");
-    assert.equal(readUpdateState(managedStateDir).dismissed_version, "9.9.0");
+    const rollbackState = readUpdateState(managedStateDir);
+    assert.equal(rollbackState.last_result, "rolled_back");
+    assert.equal(rollbackState.dismissed_version, "9.9.0");
+    for (const key of ["staged_version", "staged_at", "staged_channel", "target_version"]) {
+      assert.equal(rollbackState[key], null, key);
+    }
+    assert.equal(cachedUpdateStatus(rollbackStatusOptions).state, "rolled_back");
+    const postRollbackScheduler = new DaemonUpdateScheduler({
+      stateDir: managedStateDir,
+      readConfigFn: () => autoConfig,
+      installContextFn: () => managedCtx,
+      inspectUpdateActivityFn: async () => ({ active: false }),
+      isServiceInstalledFn: () => true,
+      isServiceStoppedByUserFn: () => false,
+      spawnDetachedApplyFn: () => assert.fail("rollback must clear the pending activation"),
+      now: () => now,
+      env: {},
+    });
+    await postRollbackScheduler.checkIdle();
+    now += 180_000;
+    await postRollbackScheduler.checkIdle();
     assert.equal(
       execFileSync(process.execPath, [launcherBin, "--version"], { encoding: "utf8" }).trim(),
       "9.8.0",

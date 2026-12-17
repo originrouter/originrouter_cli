@@ -253,7 +253,10 @@ export class SessionManager {
       && (isUpdateOperationRunning(previousOperation) || previousOperation.state === "succeeded")) {
       return { http_status: 202, ok: true, accepted: true, operation_id: operationId, updates: status };
     }
-    if (this.updatesRequestActive || status.update_in_progress || isUpdateOperationRunning(previousOperation)) {
+    // The config-triggered check can start staging before the App asks for
+    // the same channel's result. Checking the registry can run alongside it.
+    const blockingLock = status.update_in_progress && !(action === "check" && status.state === "staging");
+    if (this.updatesRequestActive || blockingLock || isUpdateOperationRunning(previousOperation)) {
       return conflict("update_in_progress", "Another CLI update operation is running.");
     }
 

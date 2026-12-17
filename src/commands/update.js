@@ -225,7 +225,9 @@ function printStatus(status, { json = false } = {}) {
     console.log(`Installed version: ${status.installed_version} (restart required)`);
   }
   console.log(`Latest version:  ${status.latest_version || "not checked"}`);
+  if (status.staged_version) console.log(`Staged version:  ${status.staged_version}`);
   console.log(`Update mode:     ${status.mode}`);
+  console.log(`Update channel:  ${status.channel}`);
   console.log(`Install method:  ${status.install_method || "unknown"}`);
   console.log(`Last checked:    ${status.last_checked_at || "never"}`);
   if (status.update_in_progress) console.log("Update status:   in progress");

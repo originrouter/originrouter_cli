@@ -468,6 +468,7 @@ async function dispatch(ctx, req, res) {
     }
     const updateAction = pathname.match(/^\/updates\/(config|check|install|rollback)$/)?.[1];
     if (updateAction && req.method === (updateAction === "config" ? "PUT" : "POST")) {
+      if (!ctx.sessionManager) return sendError(res, 503, "update control unavailable");
       const body = await readJsonBody(req).catch(() => null);
       if (!body || typeof body !== "object" || Array.isArray(body)) return sendError(res, 400, "Invalid update request.");
       const { http_status, ...result } = updateAction === "config"

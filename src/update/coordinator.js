@@ -1188,6 +1188,7 @@ async function reconcileCompletedInstall({
       }
     }
     writeUpdateState(stateDir, {
+      rolled_back_from: null,
       last_result: service_restart_error ? "service_refresh_failed" : "updated",
       last_error: service_restart_error,
       last_failure_kind: service_restart_error ? "service_refresh_failed" : null,
@@ -1773,6 +1774,7 @@ export async function installLatestVersion({
           .filter((version) => version !== installedVersion),
       }),
       target_version: null,
+      rolled_back_from: null,
       last_result: service_restart_error ? "service_refresh_failed" : "updated",
       last_error: service_restart_error,
       last_failure_kind: service_restart_error ? "service_refresh_failed" : null,
@@ -1951,6 +1953,10 @@ export async function rollbackManagedUpdate({
       };
     }
     const state = writeUpdateState(stateDir, {
+      staged_version: null,
+      staged_at: null,
+      staged_channel: null,
+      target_version: null,
       last_result: service_restart_error ? "service_refresh_failed" : "rolled_back",
       last_error: service_restart_error,
       last_failure_kind: service_restart_error ? "service_refresh_failed" : null,
