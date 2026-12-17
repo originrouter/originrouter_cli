@@ -614,7 +614,6 @@ export async function startDaemon(args) {
   const remoteCodingIdentity = ensureRemoteCodingIdentity(stateDir);
   const cliInstallContext = detectInstallContext();
   const sessionManager = new SessionManager({
-    updatesInstallContextFn: () => cliInstallContext,
     relayClient: deviceE2eeRelay,
     deviceId: effectiveDeviceId,
     defaultExecutor: executor,
@@ -964,7 +963,6 @@ export async function startDaemon(args) {
   let compatibilityUpdateTimer = null;
   const daemonUpdateScheduler = new DaemonUpdateScheduler({
     stateDir,
-    installContextFn: () => cliInstallContext,
     onStatusChanged: () => sessionManager.onLocalControlChanged?.(),
   });
   sessionManager.daemonUpdateScheduler = daemonUpdateScheduler;

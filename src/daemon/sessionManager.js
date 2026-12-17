@@ -268,7 +268,10 @@ export class SessionManager {
       }
 
       writeUpdateState(stateDir, {
-        last_operation: { id: operationId, action, state: "running", started_at: new Date().toISOString() },
+        last_operation: {
+          id: operationId, action, state: "running", started_at: new Date().toISOString(),
+          ...(action === "check" ? { pid: process.pid } : {}),
+        },
       });
       if (action === "check") {
         try {

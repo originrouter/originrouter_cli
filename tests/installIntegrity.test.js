@@ -584,12 +584,13 @@ test("shouldStartServiceAfterUpdate recovers unexpectedly dead daemon while resp
     assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: false, automatic: false }), true);
     assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: false, automatic: true }), false);
 
-    // Explicit user stop marker present: respect stopped state even on manual update.
+    // A running daemon without a user-stop request is restarted automatically.
+    assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: true, automatic: true }), true);
+
+    // A user can request a stop while the old process is still shutting down.
     writeFileSync(serviceUserStoppedMarkerPath(root), "2026-12-03T00:00:00Z\n");
     assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: false, automatic: false }), false);
-
-    // Live daemon always restarts after update.
-    assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: true, automatic: true }), true);
+    assert.equal(shouldStartServiceAfterUpdate({ stateDir: root, daemonRunning: true, automatic: true }), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -613,7 +614,7 @@ test("installLatestVersion self-heals unexpectedly dead daemon during manual upd
     // Case 1: Daemon died unexpectedly (stale dead PID, no user-stop marker) -> manual update recovers it.
     const deadStateDir = join(root, "dead-state");
     mkdirSync(deadStateDir, { recursive: true });
-    writeFileSync(join(deadStateDir, "update-state.json"), JSON.stringify({ latest_version: "9.9.9" }));
+    writeFileSync(join(deadStateDir, "update-state.json"), JSON.stringify({ latest_version: "9.9.9", latest_channel: "stable" }));
     writeFileSync(join(deadStateDir, "daemon.state.json"), JSON.stringify({ pid: 99999999, localApiPort: 7437 }));
     let deadRefreshOpts = null;
     const recovered = await installLatestVersion({
@@ -638,7 +639,7 @@ test("installLatestVersion self-heals unexpectedly dead daemon during manual upd
     // Case 2: User explicitly ran `service stop` -> update respects stop marker and does not start.
     const stoppedStateDir = join(root, "stopped-state");
     mkdirSync(stoppedStateDir, { recursive: true });
-    writeFileSync(join(stoppedStateDir, "update-state.json"), JSON.stringify({ latest_version: "9.9.9" }));
+    writeFileSync(join(stoppedStateDir, "update-state.json"), JSON.stringify({ latest_version: "9.9.9", latest_channel: "stable" }));
     writeFileSync(join(stoppedStateDir, "daemon.state.json"), JSON.stringify({ pid: 99999999, localApiPort: 7437 }));
     writeFileSync(serviceUserStoppedMarkerPath(stoppedStateDir), "2026-12-03T00:00:00Z\n");
     let stoppedRefreshOpts = null;

@@ -35,6 +35,7 @@ export class DaemonUpdateScheduler {
       spawnDetachedApplyFn, onStatusChanged, env, now, random,
     });
     this.running = false;
+    this.generation = 0;
     this.idleSinceMs = null;
     this.idleTarget = null;
     this.checkPending = null;
@@ -52,6 +53,7 @@ export class DaemonUpdateScheduler {
 
   stop() {
     this.running = false;
+    this.generation++;
     clearTimeout(this.checkTimer);
     clearInterval(this.idleTimer);
     this.idleSinceMs = null;
@@ -65,8 +67,22 @@ export class DaemonUpdateScheduler {
     this.checkTimer.unref?.();
   }
 
+  scheduleNextCheck() {
+    const now = this.now();
+    const state = readUpdateState(this.stateDir);
+    const config = this.readConfigFn();
+    const channel = updateChannelFromConfig(config);
+    const backoff = Date.parse(state.next_check_after ?? "") - now;
+    const checked = Date.parse(state.last_checked_at ?? "");
+    const interval = UPDATE_CHECK_INTERVAL_MS + Math.floor(this.random() * JITTER_MS);
+    const untilNextCheck = state.latest_channel === channel && Number.isFinite(checked)
+      ? Math.max(1_000, checked + interval - now) : interval;
+    const disabled = updateModeFromConfig(config) === "off" || isUpdateCheckDisabledByEnv(this.env);
+    this.scheduleCheck(disabled ? interval
+      : state.last_check_attempt_channel === channel && backoff > 0 ? backoff : untilNextCheck);
+  }
+
   async runScheduledCheck() {
-    let delay = UPDATE_CHECK_INTERVAL_MS + Math.floor(this.random() * JITTER_MS);
     try {
       const config = this.readConfigFn();
       if (updateModeFromConfig(config) === "off" || isUpdateCheckDisabledByEnv(this.env)) return;
@@ -74,9 +90,7 @@ export class DaemonUpdateScheduler {
     } catch {
       // The checker persists the next allowed attempt and the error.
     } finally {
-      const backoff = Date.parse(readUpdateState(this.stateDir).next_check_after ?? "") - this.now();
-      if (Number.isFinite(backoff) && backoff > 0) delay = backoff;
-      this.scheduleCheck(delay);
+      this.scheduleNextCheck();
     }
   }
 
@@ -84,9 +98,7 @@ export class DaemonUpdateScheduler {
     try {
       return await this.check({ force: true, config: this.readConfigFn() });
     } finally {
-      const delay = Date.parse(readUpdateState(this.stateDir).next_check_after ?? "") - this.now();
-      this.scheduleCheck(Number.isFinite(delay) && delay > 0
-        ? delay : UPDATE_CHECK_INTERVAL_MS + Math.floor(this.random() * JITTER_MS));
+      this.scheduleNextCheck();
     }
   }
 
@@ -101,17 +113,22 @@ export class DaemonUpdateScheduler {
 
     const stateDir = this.stateDir;
     const installContext = this.installContextFn();
+    const isCurrentChannel = () => updateChannelFromConfig(this.readConfigFn()) === channel;
+    if (!isCurrentChannel()) return cachedUpdateStatus({ stateDir, config: this.readConfigFn(), installContext });
     const check = { channel, force };
-    check.promise = (async () => {
+    check.promise = Promise.resolve().then(async () => {
       try {
-        const status = await this.checkForUpdateFn({ stateDir, config, installContext, force, env: this.env });
+        const status = await this.checkForUpdateFn({
+          stateDir, config, installContext, force, env: this.env,
+          now: new Date(this.now()), shouldPersist: isCurrentChannel,
+        });
         if (this.running && !isUpdateCheckDisabledByEnv(this.env)) this.maybeStage(status, installContext);
         return status;
       } finally {
         if (this.checkPending === check) this.checkPending = null;
         this.notify();
       }
-    })();
+    });
     this.checkPending = check;
     return check.promise;
   }
@@ -125,7 +142,8 @@ export class DaemonUpdateScheduler {
     if (updateModeFromConfig(config) !== "auto" || updateChannelFromConfig(config) !== status.channel
       || !status.update_available || status.update_in_progress || this.staging
       || installContext.method !== "managed" || !installContext.writable
-      || status.staged_version === status.latest_version || status.failed_versions.includes(status.latest_version)) return;
+      || status.staged_version === status.latest_version || status.dismissed_version === status.latest_version
+      || status.failed_versions.includes(status.latest_version)) return;
     this.staging = this.stageManagedUpdateFn({
       stateDir: this.stateDir, config, installContext, targetVersion: status.latest_version,
     });
@@ -141,11 +159,13 @@ export class DaemonUpdateScheduler {
     const config = this.readConfigFn();
     const installContext = this.installContextFn();
     const status = cachedUpdateStatus({ stateDir: this.stateDir, config, installContext });
+    const generation = this.generation;
     const managed = installContext.method === "managed";
     const target = managed && status.state === "ready_to_activate"
       ? status.staged_version : !managed && status.update_available ? status.latest_version : null;
     if (!status.can_auto_update || status.mode !== "auto" || isUpdateCheckDisabledByEnv(this.env)
       || !target || status.update_in_progress || status.failed_versions.includes(target)
+      || status.dismissed_version === target
       || !this.isServiceInstalledFn() || this.isServiceStoppedByUserFn(this.stateDir)) {
       this.idleSinceMs = null;
       this.idleTarget = null;
@@ -154,6 +174,7 @@ export class DaemonUpdateScheduler {
     this.pollingIdle = true;
     try {
       const activity = await this.inspectUpdateActivityFn({ stateDir: this.stateDir });
+      if (generation !== this.generation) return;
       if (activity.active) {
         this.idleSinceMs = null;
         return;

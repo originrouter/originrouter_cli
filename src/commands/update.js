@@ -322,15 +322,16 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     const operationId = operationIndex === -1 ? null : args[operationIndex + 1];
     // Give the caller time to receive the HTTP/Relay acceptance before a restart.
     await new Promise((resolve) => setTimeout(resolve, 300));
+    const activeConfig = dependencies.config || readConfig();
     const options = {
-      stateDir, config: dependencies.config || readConfig(), installContext,
+      stateDir, config: activeConfig, installContext,
       fetchFn: dependencies.fetchFn, spawnFn: dependencies.spawnFn,
       refreshServiceFn: dependencies.refreshServiceFn,
       serviceInstalledFn: dependencies.serviceInstalledFn,
       forceStopActivityFn: dependencies.forceStopActivityFn,
       reopenActivityFn: dependencies.reopenActivityFn,
       automatic, force, repair, progressStream: null,
-      forceCheck: !automatic && !cachedUpdateStatus({ stateDir, config, installContext }).update_available,
+      forceCheck: !automatic && !cachedUpdateStatus({ stateDir, config: activeConfig, installContext }).update_available,
       waitForLock: false,
     };
     if (automatic && updateModeFromConfig(options.config) !== "auto") return;

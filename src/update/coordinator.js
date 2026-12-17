@@ -1077,6 +1077,7 @@ export function shouldStartServiceAfterUpdate({
   readDaemonStateFn = readDaemonState,
   serviceStoppedByUserFn = isServiceStoppedByUser,
 } = {}) {
+  if (automatic && serviceStoppedByUserFn(stateDir)) return false;
   if (daemonRunning) return true;
   if (automatic) return false;
   if (serviceStoppedByUserFn(stateDir)) return false;
@@ -1250,6 +1251,7 @@ export async function healMissingPlatformPackages({
     killGraceMs,
     forceKillWaitMs,
     onSpawn,
+    ...(progressStream ? {} : { stdio: ["ignore", "ignore", "pipe"] }),
     progressLabel: `Installing missing platform package(s): ${initial.missingPackages.join(", ")}`,
     progressStream,
     signalTarget,
@@ -1425,7 +1427,9 @@ export async function installLatestVersion({
   const checked = forceCheck
     ? await checkForUpdate({ stateDir, config, fetchFn, force: true, installContext })
     : cachedUpdateStatus({ stateDir, config, installContext });
-  const targetVersion = stagedOnly ? checked.staged_version : checked.latest_version || VERSION;
+  const targetVersion = stagedOnly
+    ? checked.staged_version
+    : checked.update_available ? checked.latest_version : checked.effective_version;
   if (stagedOnly && (!targetVersion || checked.state !== "ready_to_activate")) {
     return { updated: false, reason: checked.update_in_progress ? "update_in_progress" : "staged_update_unavailable", status: checked };
   }
@@ -1582,6 +1586,9 @@ export async function installLatestVersion({
       return { updated: false, reason: "staged_update_unavailable", status: checked };
     }
     activity = await inspectUpdateActivity({ stateDir, fetchFn, includeDetails: true });
+    if (automatic && isServiceStoppedByUser(stateDir)) {
+      return { updated: false, reason: "service_stopped_by_user", status: checked };
+    }
     if (activity.active) {
       if (!force) {
         return {

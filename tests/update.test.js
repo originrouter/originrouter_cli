@@ -76,6 +76,8 @@ try {
   const stateDir = join(root, "state");
   writeUpdateState(stateDir, { latest_version: "0.2.2" });
   assert.equal(readUpdateState(stateDir).latest_version, "0.2.2");
+  assert.equal(cachedUpdateStatus({ stateDir }).latest_version, null);
+  assert.equal(updateCheckIsDue({ latest_version: "0.2.2", last_checked_at: new Date().toISOString() }, { channel: "stable" }), true);
   dismissUpdateVersion(stateDir, "0.2.2");
   assert.equal(readUpdateState(stateDir).dismissed_version, "0.2.2");
 
@@ -195,6 +197,7 @@ try {
   const startupDir = join(root, "startup");
   writeUpdateState(startupDir, {
     latest_version: "9.9.9",
+    latest_channel: "stable",
     last_checked_at: checkedAt.toISOString(),
   });
   const noticeLines = [];
@@ -241,6 +244,7 @@ try {
   const unattendedDir = join(root, "unattended-startup");
   writeUpdateState(unattendedDir, {
     latest_version: "9.9.9",
+    latest_channel: "stable",
     last_checked_at: checkedAt.toISOString(),
   });
   const oldManagedEnv = process.env.ORIGINROUTER_MANAGED_AGENT;
@@ -268,6 +272,7 @@ try {
   const installDir = join(root, "install");
   writeUpdateState(installDir, {
     latest_version: "9.9.9",
+    latest_channel: "stable",
     last_checked_at: checkedAt.toISOString(),
   });
   const oldHome = process.env.ORIGINROUTER_HOME;
@@ -360,7 +365,7 @@ try {
 
   for (const running of [false, true]) {
     const refreshDir = join(root, `refresh-${running}`);
-    writeUpdateState(refreshDir, { latest_version: "9.9.9" });
+    writeUpdateState(refreshDir, { latest_version: "9.9.9", latest_channel: "stable" });
     if (running) {
       writeApiToken(refreshDir, "b".repeat(64));
       writeFileSync(join(refreshDir, "daemon.state.json"), JSON.stringify({ pid: process.pid, localApiPort: 7437 }));
@@ -392,7 +397,7 @@ try {
   }
 
   const stopFailureDir = join(root, "stop-failure");
-  writeUpdateState(stopFailureDir, { latest_version: "9.9.9" });
+  writeUpdateState(stopFailureDir, { latest_version: "9.9.9", latest_channel: "stable" });
   await assert.rejects(installLatestVersion({
     stateDir: stopFailureDir,
     installContext: { ...npmContext, writable: true },
@@ -405,7 +410,7 @@ try {
   assert.equal(readUpdateState(stopFailureDir).last_failure_kind, "service_stop_failed");
 
   const refreshFailureDir = join(root, "refresh-failure");
-  writeUpdateState(refreshFailureDir, { latest_version: "9.9.9" });
+  writeUpdateState(refreshFailureDir, { latest_version: "9.9.9", latest_channel: "stable" });
   const refreshFailure = await installLatestVersion({
     stateDir: refreshFailureDir,
     installContext: { ...npmContext, writable: true },
@@ -454,6 +459,7 @@ try {
   const mismatchDir = join(root, "mismatch");
   writeUpdateState(mismatchDir, {
     latest_version: "9.9.9",
+    latest_channel: "stable",
     last_checked_at: checkedAt.toISOString(),
   });
   await assert.rejects(
@@ -477,6 +483,7 @@ try {
   const permissionDir = join(root, "permission");
   writeUpdateState(permissionDir, {
     latest_version: "9.9.9",
+    latest_channel: "stable",
     last_checked_at: checkedAt.toISOString(),
   });
   await assert.rejects(
@@ -659,6 +666,7 @@ try {
     const interruptDir = join(root, "interrupted-install");
     writeUpdateState(interruptDir, {
       latest_version: "9.9.9",
+      latest_channel: "stable",
       last_checked_at: checkedAt.toISOString(),
     });
     const signals = new EventEmitter();
@@ -695,6 +703,7 @@ try {
     const lockedDir = join(root, "locked-contention");
     writeUpdateState(lockedDir, {
       latest_version: "9.9.9",
+      latest_channel: "stable",
       last_result: "installing",
       target_version: "9.9.9",
     });
@@ -745,7 +754,7 @@ try {
   // Interrupting a waiter does not disturb the active updater's lock.
   {
     const waitInterruptDir = join(root, "wait-interrupt");
-    writeUpdateState(waitInterruptDir, { latest_version: "9.9.9", last_result: "installing" });
+    writeUpdateState(waitInterruptDir, { latest_version: "9.9.9", latest_channel: "stable", last_result: "installing" });
     const activeLock = acquireUpdateLock(waitInterruptDir, { targetVersion: "9.9.9" });
     const signals = new EventEmitter();
     try {
@@ -793,6 +802,7 @@ try {
     const reconcileDir = join(root, "reconcile-stuck");
     writeUpdateState(reconcileDir, {
       latest_version: VERSION,
+      latest_channel: "stable",
       last_result: "installing",
       target_version: VERSION,
     });
@@ -817,7 +827,7 @@ try {
   // Windows daemon stopped before install must be restarted on install failure.
   {
     const winRecoveryDir = join(root, "win-recovery");
-    writeUpdateState(winRecoveryDir, { latest_version: "9.9.9" });
+    writeUpdateState(winRecoveryDir, { latest_version: "9.9.9", latest_channel: "stable" });
     writeApiToken(winRecoveryDir, "c".repeat(64));
     writeFileSync(
       join(winRecoveryDir, "daemon.state.json"),
@@ -899,7 +909,7 @@ try {
 
     let spawnedEnv;
     const prefixInstallDir = join(root, "prefix-pin");
-    writeUpdateState(prefixInstallDir, { latest_version: "9.9.9" });
+    writeUpdateState(prefixInstallDir, { latest_version: "9.9.9", latest_channel: "stable" });
     await installLatestVersion({
       stateDir: prefixInstallDir,
       installContext: posixCtx,
@@ -996,7 +1006,7 @@ try {
 
     // 3. Interrupted staging (Ctrl+C) cancels IMMEDIATELY, deletes staging dir, and leaves 1.0.0 untouched!
     const managedStateDir = join(root, "managed-state");
-    writeUpdateState(managedStateDir, { latest_version: "9.8.0" });
+    writeUpdateState(managedStateDir, { latest_version: "9.8.0", latest_channel: "stable" });
     const interruptSignals = new EventEmitter();
     let capturedStagingDir = null;
     const abortedPromise = installLatestVersion({
@@ -1032,7 +1042,7 @@ try {
     );
 
     // 4. Failed pre-commit smoke test rejects BEFORE touching current or active-version.json!
-    writeUpdateState(managedStateDir, { latest_version: "9.8.0" });
+    writeUpdateState(managedStateDir, { latest_version: "9.8.0", latest_channel: "stable" });
     await assert.rejects(
       installLatestVersion({
         stateDir: managedStateDir,
@@ -1055,6 +1065,10 @@ try {
     const backgroundDir = join(root, "background-update");
     const autoConfig = { updates: { mode: "auto" } };
     writeUpdateState(backgroundDir, { latest_version: "9.8.0", latest_channel: "stable" });
+    writeFileSync(join(backgroundDir, "daemon.state.json"), JSON.stringify({
+      pid: process.pid, localApiPort: 1, localApiBindAddress: "127.0.0.1",
+    }));
+    writeApiToken(backgroundDir, "a".repeat(64));
     const beforeStaging = readFileSync(layout.activeFilePath, "utf8");
     const background = await stageManagedUpdate({
       stateDir: backgroundDir, config: autoConfig, installContext: managedCtx, targetVersion: "9.8.0",
@@ -1333,6 +1347,7 @@ try {
     writeFileSync(join(forceDir, "daemon.state.json"), JSON.stringify({ pid: process.pid, localApiPort: 7437 }));
     writeUpdateState(forceDir, {
       latest_version: "9.9.9",
+      latest_channel: "stable",
       last_checked_at: new Date().toISOString(),
       last_failure_kind: "lock_contention",
     });
@@ -1539,7 +1554,7 @@ try {
     // 3c. When service restart fails after `--force`, background sessions land in
     //     reopen_failed_agents instead of being mislabeled as interactive terminal sessions.
     writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@originrouter/cli", version: "0.7.0" }));
-    writeUpdateState(forceDir, { installed_version: null, last_result: null, latest_version: "9.9.9" });
+    writeUpdateState(forceDir, { installed_version: null, last_result: null, latest_version: "9.9.9", latest_channel: "stable" });
     const restartFailed = await installLatestVersion({
       stateDir: forceDir,
       config: {},
@@ -1787,6 +1802,7 @@ try {
       installed_version: null,
       last_result: null,
       latest_version: "9.9.9",
+      latest_channel: "stable",
     });
     await assert.rejects(
       installLatestVersion({

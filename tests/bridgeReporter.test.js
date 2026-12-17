@@ -559,6 +559,7 @@ test("reportLocalControlRuntime posts display-safe daemon status", async () => {
       cliRunning: true,
       cliVersion: "1.2.3",
       cliUptimeSeconds: 42,
+      updates: { supported: true, state: "idle", mode: "manual", channel: "stable" },
       proxyRunning: true,
       proxyBaseUrl: "http://127.0.0.1:15432",
       providers: [
@@ -598,6 +599,7 @@ test("reportLocalControlRuntime posts display-safe daemon status", async () => {
     cli_running: true,
     cli_version: "1.2.3",
     cli_uptime_seconds: 42,
+    updates: { supported: true, state: "idle", mode: "manual", channel: "stable" },
     proxy_running: true,
     proxy_base_url: "http://127.0.0.1:15432",
     remote_share_running: false,

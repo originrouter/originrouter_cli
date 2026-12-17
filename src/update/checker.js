@@ -96,7 +96,7 @@ export function updateCheckIsDue(state, {
   const attemptedChannel = state?.last_check_attempt_channel ?? state?.latest_channel;
   if (channel && attemptedChannel && attemptedChannel !== channel) return true;
   if (now.getTime() < Date.parse(state?.next_check_after ?? "")) return false;
-  if (channel && state?.latest_channel && state.latest_channel !== channel) return true;
+  if (channel && state?.latest_version && state.latest_channel !== channel) return true;
   const checkedAt = Date.parse(state?.last_checked_at || "");
   return !Number.isFinite(checkedAt) || now.getTime() - checkedAt >= intervalMs;
 }
@@ -113,8 +113,7 @@ export function buildUpdateStatus({
 } = {}) {
   const channel = updateChannelFromConfig(config);
   const latest = parseSemver(state.latest_version);
-  // Cache entries from earlier releases only queried the stable dist-tag.
-  const cacheMatches = (state.latest_channel ?? "stable") === channel;
+  const cacheMatches = state.latest_channel === channel;
   const latestVersion = cacheMatches && latest && (channel === "beta" || !latest.prerelease.length)
     ? state.latest_version : null;
   const managedRoot = installContext?.method === "managed" ? installContext.managed_root : null;
@@ -206,6 +205,7 @@ export async function checkForUpdate({
   installContext = null,
   env = process.env,
   registryUrl = null,
+  shouldPersist = () => true,
 } = {}) {
   const channel = updateChannelFromConfig(config);
   const current = readUpdateState(stateDir);
@@ -235,7 +235,7 @@ export async function checkForUpdate({
   try {
     let latestVersion;
     if (channel === "beta") {
-      const results = await Promise.allSettled([fetchVersion("latest", true), fetchVersion("beta")]);
+      const results = await Promise.allSettled([fetchVersion("latest"), fetchVersion("beta")]);
       const versions = results.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []);
       if (!versions.length) {
         throw results.find((result) => result.status === "rejected")?.reason
@@ -245,6 +245,7 @@ export async function checkForUpdate({
     } else {
       latestVersion = await fetchVersion("latest", true);
     }
+    if (!shouldPersist()) return status(readUpdateState(stateDir));
     const timestamp = now.toISOString();
     return status(writeUpdateState(stateDir, {
       latest_version: latestVersion,
@@ -257,6 +258,7 @@ export async function checkForUpdate({
       next_check_after: null,
     }));
   } catch (error) {
+    if (!shouldPersist()) return status(readUpdateState(stateDir));
     const previous = readUpdateState(stateDir);
     const failures = (previous.last_check_attempt_channel === channel
       ? Number(previous.consecutive_check_failures) || 0 : 0) + 1;
