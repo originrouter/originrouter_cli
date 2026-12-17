@@ -49,7 +49,10 @@ import {
 } from "../runtime/approvalPolicyStore.js";
 
 import { cachedUpdateStatus, checkForUpdate } from "../update/checker.js";
-import { inspectUpdateActivity } from "../update/coordinator.js";
+import {
+  inspectUpdateActivity, isWritableManagedInstall,
+  performInProcessManagedRestartUpdate, performInProcessManagedRestartRollback,
+} from "../update/coordinator.js";
 import { spawnDetachedUpdate } from "../update/detached.js";
 import { detectInstallContext } from "../update/installContext.js";
 import { setUpdateConfig, updateChannelFromConfig, updateModeFromConfig } from "../update/settings.js";
@@ -90,6 +93,9 @@ export class SessionManager {
     updatesInspectActivityFn = inspectUpdateActivity,
     updatesCheckFn = checkForUpdate,
     updatesSpawnFn = spawnDetachedUpdate,
+    updatesManagedInstallFn = performInProcessManagedRestartUpdate,
+    updatesManagedRollbackFn = performInProcessManagedRestartRollback,
+    requestDaemonRestartForUpdate = null,
     telemetry = null,
   }) {
     this.relayClient = relayClient;
@@ -118,6 +124,9 @@ export class SessionManager {
     this.updatesInspectActivityFn = updatesInspectActivityFn;
     this.updatesCheckFn = updatesCheckFn;
     this.updatesSpawnFn = updatesSpawnFn;
+    this.updatesManagedInstallFn = updatesManagedInstallFn;
+    this.updatesManagedRollbackFn = updatesManagedRollbackFn;
+    this.requestDaemonRestartForUpdate = requestDaemonRestartForUpdate;
     this.updatesRequestActive = false;
     this.telemetry = telemetry;
     this.auditQueryPlanner = new AiAuditQueryPlanner({
@@ -242,11 +251,12 @@ export class SessionManager {
     }
 
     const status = this.updatesStatus();
+    const installContext = this.updatesInstallContextFn();
     const previousOperation = readUpdateState(stateDir).last_operation;
     if (action === "install" && (!status.can_install || status.blocked_reason)) {
       return conflict(status.blocked_reason ?? "unsupported_install_method", "This installation cannot be updated remotely.");
     }
-    if (action === "rollback" && !status.can_rollback) {
+    if (action === "rollback" && (!status.can_rollback || !isWritableManagedInstall(installContext))) {
       return conflict("rollback_unavailable", "No previous CLI version is available.");
     }
     if (action !== "check" && previousOperation?.id === operationId && previousOperation.action === action
@@ -260,6 +270,8 @@ export class SessionManager {
       return conflict("update_in_progress", "Another CLI update operation is running.");
     }
 
+    const inProcess = Boolean(this.requestDaemonRestartForUpdate)
+      && isWritableManagedInstall(installContext);
     this.updatesRequestActive = true;
     try {
       if (action !== "check" && !options.force) {
@@ -273,7 +285,7 @@ export class SessionManager {
       writeUpdateState(stateDir, {
         last_operation: {
           id: operationId, action, state: "running", started_at: new Date().toISOString(),
-          ...(action === "check" ? { pid: process.pid } : {}),
+          pid: process.pid,
         },
       });
       if (action === "check") {
@@ -294,17 +306,34 @@ export class SessionManager {
         completeUpdateOperation(stateDir, operationId, "failed", String(error?.message || error));
         this.notifyUpdatesChanged();
       };
+      if (inProcess) {
+        const run = action === "install" ? this.updatesManagedInstallFn : this.updatesManagedRollbackFn;
+        setImmediate(() => {
+          Promise.resolve().then(() => run({
+            stateDir, config: readConfig(), installContext, operationId,
+            force: options.force === true, repair: options.repair === true,
+            requestDaemonRestartForUpdate: this.requestDaemonRestartForUpdate,
+            inspectActivityFn: this.updatesInspectActivityFn,
+          })).catch(onError).finally(() => this.notifyUpdatesChanged());
+        });
+        this.notifyUpdatesChanged();
+        return { http_status: 202, ok: true, accepted: true, operation_id: operationId, updates: this.updatesStatus() };
+      }
+      const onStarted = (pid) => {
+        const operation = readUpdateState(stateDir).last_operation;
+        if (operation?.id === operationId && operation.state === "running"
+          && Number.isInteger(pid) && operation.pid !== pid) {
+          writeUpdateState(stateDir, { last_operation: { ...operation, pid } });
+        }
+      };
       try {
         const child = this.updatesSpawnFn([
           `__run-remote-${action}`,
           ...(options.force ? ["--force"] : []),
           ...(options.repair && action === "install" ? ["--repair"] : []),
           "--operation-id", operationId,
-        ], { stateDir, onError });
-        const operation = readUpdateState(stateDir).last_operation;
-        if (operation?.id === operationId && operation.state === "running" && Number.isInteger(child?.pid)) {
-          writeUpdateState(stateDir, { last_operation: { ...operation, pid: child.pid } });
-        }
+        ], { stateDir, onError, onStarted, installMethod: installContext.method });
+        onStarted(child?.pid);
       } catch (error) {
         onError(error);
         return conflict("update_launch_failed", String(error?.message || error));

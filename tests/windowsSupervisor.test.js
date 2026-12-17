@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync,
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { managedLayout, readActiveManagedState, switchManagedSlot } from "../src/update/managedSlots.js";
+import { readUpdateState, writeUpdateState } from "../src/update/state.js";
 import { readWindowsSystemPath, runWindowsDaemonSupervisor } from "../src/daemon/windowsSupervisor.js";
 
 function fixture(t, source) {
@@ -16,7 +18,7 @@ function fixture(t, source) {
 
 test("supervisor forwards child exit status, anchors cwd, and rotates logs before append", async (t) => {
   const { stateDir, args, log } = fixture(t, [
-    "console.log(JSON.stringify({ argv: process.argv.slice(2), home: process.env.ORIGINROUTER_HOME, cwd: process.cwd() }));",
+    "console.log(JSON.stringify({ argv: process.argv.slice(2), home: process.env.ORIGINROUTER_HOME, cwd: process.cwd(), supervised: process.env.ORIGINROUTER_SUPERVISED }));",
     'console.error("fixture stderr");',
     "process.exitCode = 23;",
   ].join("\n"));
@@ -29,6 +31,7 @@ test("supervisor forwards child exit status, anchors cwd, and rotates logs befor
     argv: ["daemon", "--originrouter-service-home", stateDir],
     home: stateDir,
     cwd: homedir(),
+    supervised: "1",
   });
   assert.ok(existsSync(log("daemon.out.log.1")));
   assert.match(readFileSync(log("daemon.err.log"), "utf8"), /fixture stderr/);
@@ -86,4 +89,41 @@ test("registry PATH expands environment variables and ignores Windows path casin
     "C:\\Program Files\\nodejs", "C:\\OriginRouter", "C:\\Windows\\System32", "C:\\bin",
     "C:\\Users\\alice\\my bin", "C:\\Users\\alice\\AppData\\Roaming\\npm", "C:\\Users\\alice\\.local\\bin",
   ]);
+});
+
+test("supervisor retries failed pending slots until the managed launcher rolls back", async (t) => {
+  const { stateDir, log } = fixture(t, "");
+  const managedRoot = join(stateDir, "managed");
+  const layout = managedLayout(managedRoot);
+  for (const [version, code] of [["1.0.0", 0], ["1.0.1", 1]]) {
+    mkdirSync(join(layout.slotPackageRoot(version), "bin"), { recursive: true });
+    writeFileSync(layout.slotPackageJsonPath(version), JSON.stringify({ version, type: "module" }));
+    writeFileSync(layout.slotEntryPath(version), [
+      "const { readFileSync } = await import('node:fs');",
+      "const active = JSON.parse(readFileSync(" + JSON.stringify(layout.activeFilePath) + "));",
+      "console.log(JSON.stringify({ version: " + JSON.stringify(version) + ", supervised: process.env.ORIGINROUTER_SUPERVISED, attempts: active.pending_verification?.attempts }));",
+      "process.exitCode = " + code + ";",
+    ].join("\n"));
+  }
+  switchManagedSlot(managedRoot, "1.0.0");
+  switchManagedSlot(managedRoot, "1.0.1", { pendingVerification: true });
+  writeUpdateState(stateDir, {
+    last_operation: { id: "broken-install", action: "install", state: "running" },
+  });
+  const sleeps = [];
+  const code = await runWindowsDaemonSupervisor([
+    "--cli", layout.launcherPath, "--originrouter-service-home", stateDir,
+  ], { env: {}, readPath: () => process.env.PATH, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(code, 0);
+  assert.deepEqual(sleeps, [1000, 1000]);
+  assert.deepEqual(readFileSync(log("daemon.out.log"), "utf8").trim().split(/\r?\n/).map(JSON.parse), [
+    { version: "1.0.1", supervised: "1", attempts: 1 },
+    { version: "1.0.1", supervised: "1", attempts: 2 },
+    { version: "1.0.0", supervised: "1" },
+  ]);
+  assert.equal(readActiveManagedState(managedRoot).version, "1.0.0");
+  const update = readUpdateState(stateDir);
+  assert.equal(update.last_operation.state, "failed");
+  assert.match(update.last_operation.message, /failed startup health verification/);
+  assert.deepEqual(update.failed_versions, ["1.0.1"]);
 });

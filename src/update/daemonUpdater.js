@@ -1,13 +1,13 @@
 import { readConfig } from "../persistence/state.js";
-import { isServiceInstalled, isServiceStoppedByUser } from "../commands/service.js";
+import { isServiceInstalled, isServiceStoppedByUser, isSupervisedDaemonProcess } from "../commands/service.js";
 import {
   cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, UPDATE_CHECK_INTERVAL_MS,
 } from "./checker.js";
-import { inspectUpdateActivity, stageManagedUpdate } from "./coordinator.js";
+import { inspectUpdateActivity, isWritableManagedInstall, performInProcessManagedRestartUpdate, stageManagedUpdate } from "./coordinator.js";
 import { spawnDetachedUpdate } from "./detached.js";
 import { detectInstallContext } from "./installContext.js";
 import { updateChannelFromConfig, updateModeFromConfig } from "./settings.js";
-import { readUpdateState } from "./state.js";
+import { isUpdateOperationRunning, readUpdateState } from "./state.js";
 
 const JITTER_MS = 10 * 60_000;
 const IDLE_POLL_MS = 60_000;
@@ -23,7 +23,10 @@ export class DaemonUpdateScheduler {
     inspectUpdateActivityFn = inspectUpdateActivity,
     isServiceInstalledFn = isServiceInstalled,
     isServiceStoppedByUserFn = isServiceStoppedByUser,
-    spawnDetachedApplyFn = (action) => spawnDetachedUpdate([action, "--automatic"], { stateDir }),
+    spawnDetachedApplyFn = (action, installMethod) => spawnDetachedUpdate([action, "--automatic"], { stateDir, installMethod }),
+    managedApplyFn = performInProcessManagedRestartUpdate,
+    isSupervisedDaemonProcessFn = isSupervisedDaemonProcess,
+    requestDaemonRestartForUpdate = null,
     onStatusChanged,
     env = process.env,
     now = Date.now,
@@ -32,7 +35,8 @@ export class DaemonUpdateScheduler {
     Object.assign(this, {
       stateDir, readConfigFn, installContextFn, checkForUpdateFn, stageManagedUpdateFn,
       inspectUpdateActivityFn, isServiceInstalledFn, isServiceStoppedByUserFn,
-      spawnDetachedApplyFn, onStatusChanged, env, now, random,
+      spawnDetachedApplyFn, managedApplyFn, isSupervisedDaemonProcessFn, requestDaemonRestartForUpdate,
+      onStatusChanged, env, now, random,
     });
     this.running = false;
     this.generation = 0;
@@ -139,7 +143,9 @@ export class DaemonUpdateScheduler {
 
   maybeStage(status, installContext) {
     const config = this.readConfigFn();
+    const operation = readUpdateState(this.stateDir).last_operation;
     if (updateModeFromConfig(config) !== "auto" || updateChannelFromConfig(config) !== status.channel
+      || (isUpdateOperationRunning(operation) && operation.action !== "check")
       || !status.update_available || status.update_in_progress || this.staging
       || installContext.method !== "managed" || !installContext.writable
       || status.staged_version === status.latest_version || status.dismissed_version === status.latest_version
@@ -164,7 +170,8 @@ export class DaemonUpdateScheduler {
     const target = managed && status.state === "ready_to_activate"
       ? status.staged_version : !managed && status.update_available ? status.latest_version : null;
     if (!status.can_auto_update || status.mode !== "auto" || isUpdateCheckDisabledByEnv(this.env)
-      || !target || status.update_in_progress || status.failed_versions.includes(target)
+      || !target || status.update_in_progress || status.last_operation?.state === "running"
+      || status.failed_versions.includes(target)
       || status.dismissed_version === target
       || !this.isServiceInstalledFn() || this.isServiceStoppedByUserFn(this.stateDir)) {
       this.idleSinceMs = null;
@@ -186,7 +193,21 @@ export class DaemonUpdateScheduler {
       this.idleSinceMs ??= this.now();
       if (this.now() - this.idleSinceMs >= IDLE_REQUIRED_MS) {
         this.idleSinceMs = null;
-        await this.spawnDetachedApplyFn(managed ? "__apply-staged" : "__run-remote-install");
+        if (isWritableManagedInstall(installContext) && this.requestDaemonRestartForUpdate) {
+          if (!this.isSupervisedDaemonProcessFn(this.stateDir, this.env)) return;
+          try {
+            await this.managedApplyFn({
+              stateDir: this.stateDir, config: this.readConfigFn(), installContext,
+              automatic: true, stagedOnly: true, inspectActivityFn: this.inspectUpdateActivityFn,
+              isSupervisedDaemonProcessFn: (stateDir) => this.isSupervisedDaemonProcessFn(stateDir, this.env),
+              requestDaemonRestartForUpdate: this.requestDaemonRestartForUpdate,
+            });
+          } finally {
+            this.notify();
+          }
+        } else {
+          await this.spawnDetachedApplyFn(managed ? "__apply-staged" : "__run-remote-install", installContext.method);
+        }
       }
     } finally {
       this.pollingIdle = false;

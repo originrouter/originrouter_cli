@@ -6,6 +6,7 @@ import { dirname, join, resolve, win32 as win32Path } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { readApiToken } from "../persistence/authToken.js";
+import { hasPendingManagedVerification } from "../daemon/windowsSupervisor.js";
 import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
 import { DEFAULT_BIND_ADDRESS } from "../local/localApi.js";
 import { loopbackDialHost } from "../local/localApiHttp.js";
@@ -28,6 +29,20 @@ export function serviceUserStoppedMarkerPath(stateDir = getStateDir()) {
 
 export function isServiceStoppedByUser(stateDir = getStateDir()) {
   return existsSync(serviceUserStoppedMarkerPath(stateDir));
+}
+
+export function isSupervisedDaemonProcess(stateDir, env = process.env, {
+  currentPlatform = platform(),
+  serviceInstalled = isServiceInstalled,
+  serviceStoppedByUser = isServiceStoppedByUser,
+  stdinIsTTY = process.stdin.isTTY,
+  stdoutIsTTY = process.stdout.isTTY,
+} = {}) {
+  return Boolean(serviceInstalled(currentPlatform) && !serviceStoppedByUser(stateDir)
+    && (env.ORIGINROUTER_SUPERVISED === "1"
+      || (currentPlatform === "darwin" && env.XPC_SERVICE_NAME === SERVICE_LABEL)
+      || (currentPlatform === "linux" && env.INVOCATION_ID)
+      || (!stdinIsTTY && !stdoutIsTTY)));
 }
 
 function markServiceStoppedByUser(stateDir = getStateDir()) {
@@ -412,14 +427,17 @@ function runElevatedServiceAction(action, { targetUser = windowsServiceUser(), c
 // schtasks prints in the local ANSI code page (GBK on zh-CN systems), which
 // Node's utf8 decode renders as mojibake. Switch the console to UTF-8 first
 // so captured output and error messages are readable.
-function runSchtasks(args, { dryRun = false, elevationContext } = {}) {
+export function runSchtasks(args, {
+  dryRun = false, elevationContext, env = process.env,
+  exec = execFileSync, elevate = runElevatedServiceAction,
+} = {}) {
   if (dryRun) {
     console.log(`$ schtasks.exe ${args.join(" ")}`);
     return "";
   }
   const commandLine = `chcp 65001 >nul & schtasks.exe ${args.map(quoteWindowsArgument).join(" ")}`;
   try {
-    return execFileSync("cmd.exe", ["/d", "/s", "/c", commandLine], {
+    return exec("cmd.exe", ["/d", "/s", "/c", commandLine], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 15_000,
@@ -429,11 +447,14 @@ function runSchtasks(args, { dryRun = false, elevationContext } = {}) {
   } catch (error) {
     const text = `${error?.stdout || ""}\n${error?.stderr || ""}\n${error?.message || ""}`;
     const elevatedAction = args[0] === "/Create" ? "install" : args[0] === "/Delete" ? "uninstall" : null;
+    if (/Access is denied|拒绝访问/i.test(text) && env.ORIGINROUTER_NON_INTERACTIVE_SERVICE === "1") {
+      throw new Error("Windows denied access to the background service. Run the service command from an elevated PowerShell.", { cause: error });
+    }
     if (/Access is denied|拒绝访问/i.test(text) && elevatedAction
         && !process.argv.includes(ELEVATION_FLAG)) {
       // Task registration or deletion was denied: let Windows ask the user
       // directly, then relay the elevated child's exit code.
-      runElevatedServiceAction(elevatedAction, elevationContext);
+      elevate(elevatedAction, elevationContext);
       return "";
     }
     if (/Access is denied|拒绝访问/i.test(text)) {
@@ -622,13 +643,31 @@ export async function waitForRelayOnlineStatus({
 }
 
 function writeWindowsTaskXml(path, body) {
-  writeFileSync(path, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, "utf16le")]));
+  writeFileSync(path, windowsTaskXmlBytes(body));
+}
+
+function windowsTaskXmlBytes(body) {
+  return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, "utf16le")]);
+}
+
+function verifyRegisteredWindowsTask(configPath, { dryRun = false, runCommand = run } = {}) {
+  const verify = `$ErrorActionPreference = 'Stop'; $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect(); $task = $scheduler.GetFolder('\\').GetTask(${psSingleQuote(WINDOWS_TASK)}); [xml]$expected = Get-Content -LiteralPath ${psSingleQuote(configPath)} -Raw; [xml]$actual = $task.Xml; if ($expected.Task.Actions.Exec.Command -cne $actual.Task.Actions.Exec.Command -or $expected.Task.Actions.Exec.Arguments -cne $actual.Task.Actions.Exec.Arguments -or $expected.Task.Actions.Exec.WorkingDirectory -cne $actual.Task.Actions.Exec.WorkingDirectory) { throw 'The registered service action differs from its configuration file.' }`;
+  runCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(verify)], { dryRun });
 }
 
 function registerWindowsTask(configPath, { dryRun = false, elevationContext } = {}) {
   runSchtasks(["/Create", "/TN", WINDOWS_TASK, "/XML", configPath, "/F"], { dryRun, elevationContext: { ...elevationContext, configPath } });
-  const verify = `$ErrorActionPreference = 'Stop'; $scheduler = New-Object -ComObject 'Schedule.Service'; $scheduler.Connect(); $task = $scheduler.GetFolder('\\').GetTask(${psSingleQuote(WINDOWS_TASK)}); [xml]$expected = Get-Content -LiteralPath ${psSingleQuote(configPath)} -Raw; [xml]$actual = $task.Xml; if ($expected.Task.Actions.Exec.Command -cne $actual.Task.Actions.Exec.Command -or $expected.Task.Actions.Exec.Arguments -cne $actual.Task.Actions.Exec.Arguments -or $expected.Task.Actions.Exec.WorkingDirectory -cne $actual.Task.Actions.Exec.WorkingDirectory) { throw 'The registered service action differs from its configuration file.' }`;
-  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", powershellEncodedCommand(verify)], { dryRun });
+  verifyRegisteredWindowsTask(configPath, { dryRun });
+}
+
+export function windowsServiceTaskMatches({ paths, body }, { runCommand = run } = {}) {
+  try {
+    if (!readFileSync(paths.configPath).equals(windowsTaskXmlBytes(body))) return false;
+    verifyRegisteredWindowsTask(paths.configPath, { runCommand });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function installService({ dryRun = false, targetUser, workingDirectory, elevated = false } = {}) {
@@ -802,6 +841,9 @@ export async function startService({ dryRun = false } = {}) {
       localApiUrl = await waitForLocalApiReady({ dryRun });
     } catch (error) {
       const diagnostics = windowsServiceDiagnostics();
+      if (hasPendingManagedVerification(cliEntryPath())) {
+        throw new Error(`${error.message} The service is still verifying the newly installed version and can roll back automatically.\n${diagnostics}`, { cause: error });
+      }
       let cleanupError = null;
       try {
         // Scheduled retries must not resurrect a start that we reported as
@@ -1068,6 +1110,28 @@ export function daemonServiceAction(args) {
     : null;
 }
 
+export async function refreshService({
+  dryRun = false, start = false, currentPlatform = platform(), env = process.env,
+  configForPlatform = serviceConfigForPlatform, matchesTask = windowsServiceTaskMatches,
+  install = installService, restart = restartService, stop = stopService, startServiceFn = startService,
+} = {}) {
+  if (currentPlatform === "win32" && matchesTask(configForPlatform(currentPlatform))) {
+    if (start) await restart({ dryRun });
+    else stop({ dryRun, recordUserStop: false });
+    return;
+  }
+  if (currentPlatform !== "win32") stop({ dryRun, recordUserStop: false });
+  try {
+    install({ dryRun });
+  } catch (error) {
+    if (currentPlatform === "win32" && start && env.ORIGINROUTER_NON_INTERACTIVE_SERVICE === "1") {
+      try { await startServiceFn({ dryRun }); } catch {}
+    }
+    throw error;
+  }
+  if (start) await startServiceFn({ dryRun });
+}
+
 export async function handleServiceCommand(args) {
   const { action, dryRun, stateDir, targetUser, workingDirectory } = parseServiceArgs(args);
   const elevated = platform() === "win32" && args.includes(ELEVATION_FLAG) && Boolean(stateDir);
@@ -1084,11 +1148,7 @@ export async function handleServiceCommand(args) {
     return;
   }
   if (action === "refresh") {
-    // Called in a fresh CLI process after updating the installed package.
-    // Rebuild the task/unit with the new implementation and executable paths.
-    if (platform() !== "win32") stopService({ dryRun, recordUserStop: false });
-    installService({ dryRun });
-    if (args.includes("--start")) await startService({ dryRun });
+    await refreshService({ dryRun, start: args.includes("--start") });
     return;
   }
   if (action === "start") {

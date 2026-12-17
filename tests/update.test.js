@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, resolveNpmLatestUrl, updateCheckIsDue } from "../src/update/checker.js";
 import {
@@ -30,6 +30,7 @@ import {
   readActiveManagedState,
   readActiveManagedVersion,
 } from "../src/update/managedSlots.js";
+import { spawnDetachedUpdate } from "../src/update/detached.js";
 import { DaemonUpdateScheduler } from "../src/update/daemonUpdater.js";
 import { renderUpdatePrompt, updateSelectionForKey } from "../src/update/prompt.js";
 import { compareSemver, isNewerVersion } from "../src/update/semver.js";
@@ -223,6 +224,73 @@ try {
   assert.equal(detached.length, 1);
   assert.deepEqual(detached[0][1].slice(-3), ["update", "check", "--quiet"]);
   assert.equal(detached[0][2].detached, true);
+  assert.equal(detached[0][2].cwd, homedir());
+  {
+    const calls = [];
+    const started = [];
+    const spawnFn = (command, args, options) => {
+      const child = new EventEmitter();
+      child.unref = () => {};
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      calls.push({ command, args, options, child });
+      return child;
+    };
+    spawnDetachedUpdate(["__run-remote-install"], {
+      stateDir: startupDir, currentPlatform: "linux", installMethod: "npm",
+      env: { INVOCATION_ID: "systemd" }, spawnFn,
+    });
+    assert.equal(calls[0].command, "systemd-run");
+    assert.deepEqual(calls[0].args.slice(0, 3), ["--user", "--scope", "--quiet"]);
+    calls[0].child.emit("error", Object.assign(new Error("missing"), { code: "ENOENT" }));
+    assert.equal(calls[1].command, process.execPath);
+    assert.equal(calls[1].options.cwd, homedir());
+    assert.equal(calls[1].options.env.ORIGINROUTER_NON_INTERACTIVE_SERVICE, "1");
+    assert.equal(spawnDetachedUpdate(["__run-remote-rollback", "--operation-id", "rollback-1"], {
+      stateDir: "C:\\Users\\O'Brien\\update state", currentPlatform: "win32", installMethod: "npm",
+      spawnFn, onStarted: (pid) => started.push(pid),
+    }), null);
+    assert.equal(calls[2].command, "powershell.exe");
+    assert.deepEqual(calls[2].args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+    const script = Buffer.from(calls[2].args.at(-1), "base64").toString("utf16le");
+    assert.match(script, /Invoke-CimMethod -ClassName Win32_Process -MethodName Create/);
+    assert.match(script, /--originrouter-service-home "C:\\Users\\O''Brien\\update state"/);
+    assert.match(script, /--originrouter-non-interactive-service/);
+    calls[2].child.stdout.emit("data", "4201\n");
+    calls[2].child.emit("close", 0);
+    assert.deepEqual(started, [4201]);
+  }
+
+  {
+    const loader = join(root, "cloud-seeding-loader.mjs");
+    const preloader = join(root, "cloud-seeding-preload.mjs");
+    const calls = join(root, "cloud-seeding-called");
+    writeFileSync(loader, [
+      "export async function load(url, context, nextLoad) {",
+      "  const result = await nextLoad(url, context);",
+      "  if (!url.endsWith('/src/commands/agentRouteSetup.js')) return result;",
+      "  const probe = \"import { writeFileSync } from 'node:fs';\" +",
+      "    \"export async function initializeDefaultCloudRoutes() { writeFileSync(process.env.ORIGINROUTER_TEST_CLOUD_PROBE, 'called'); } \";",
+      "  const source = String(result.source).replace('export async function initializeDefaultCloudRoutes(', 'async function originalInitializeDefaultCloudRoutes(');",
+      "  return { ...result, source: source + '\\n' + probe };",
+      "}",
+    ].join("\n"));
+    writeFileSync(preloader, [
+      "import { register } from 'node:module';",
+      "register(" + JSON.stringify(pathToFileURL(loader).href) + ");",
+      "globalThis.fetch = async () => new Response(JSON.stringify({ version: '99.9.9' }));",
+    ].join("\n"));
+    const entry = fileURLToPath(new URL("../bin/originrouter.js", import.meta.url));
+    for (const command of ["update", "upgrade"]) {
+      const output = execFileSync(process.execPath, [
+        "--import", pathToFileURL(preloader).href, entry, command, "check", "--quiet",
+      ], { env: { ...process.env, ORIGINROUTER_HOME: join(root, "quiet-check"), ORIGINROUTER_TEST_CLOUD_PROBE: calls } });
+      assert.equal(String(output), "");
+    }
+    assert.equal(existsSync(calls), false);
+    assert.equal(readUpdateState(join(root, "quiet-check")).latest_version, "99.9.9");
+  }
+
   assert.equal(handleStartupUpdate({
     ...startupOptions, config: { updates: { mode: "auto" } }, now: afterCooldown,
   }).continue, true);
@@ -1117,6 +1185,36 @@ try {
     await scheduler.checkIdle();
     assert.deepEqual(apply, ["__apply-staged"]);
 
+    // The daemon scheduler uses the same in-process activation as remote control.
+    const automaticDir = join(root, "automatic-in-process");
+    writeUpdateState(automaticDir, {
+      latest_version: "9.8.0", latest_channel: "stable", staged_version: "9.8.0",
+    });
+    let restarted = 0;
+    const managedScheduler = new DaemonUpdateScheduler({
+      stateDir: automaticDir,
+      readConfigFn: () => autoConfig,
+      installContextFn: () => managedCtx,
+      inspectUpdateActivityFn: async () => ({ active: false }),
+      isServiceInstalledFn: () => true,
+      isServiceStoppedByUserFn: () => false,
+      isSupervisedDaemonProcessFn: () => true,
+      requestDaemonRestartForUpdate: () => {
+        restarted++;
+        assert.equal(isUpdateLockActive(automaticDir), false);
+      },
+      spawnDetachedApplyFn: () => assert.fail("managed scheduler must not spawn a child"),
+      now: () => now,
+      env: {},
+    });
+    await managedScheduler.checkIdle();
+    now += 180_000;
+    await managedScheduler.checkIdle();
+    assert.equal(restarted, 1);
+    assert.equal(readActiveManagedVersion(managedRoot), "9.8.0");
+    assert.equal(readUpdateState(automaticDir).staged_version, null);
+    switchManagedSlot(managedRoot, "1.0.0");
+
     // The staged slot can pass its version smoke test and still fail as a daemon.
     const failingEntry = layout.slotEntryPath("9.8.0");
     const originalEntry = readFileSync(failingEntry, "utf8");
@@ -1139,6 +1237,39 @@ ${originalEntry}`);
     if (process.platform !== "win32") {
       assert.equal(readlinkSync(layout.currentLinkPath), join("versions", "1.0.0"));
     }
+    // The outer launcher and its first daemon child share one attempt. Simulate
+    // Windows refusing two atomic pointer renames while antivirus has it open.
+    const windowsSimulator = join(root, "windows-rename-retry.cjs");
+    writeFileSync(windowsSimulator, [
+      "const fs = require('node:fs');",
+      "Object.defineProperty(process, 'platform', { value: 'win32' });",
+      "const original = fs.renameSync;",
+      "let remaining = 2;",
+      "fs.renameSync = (source, target) => {",
+      "  if (target.endsWith('active-version.json') && remaining > 0) {",
+      "    throw Object.assign(new Error('file is busy'), { code: remaining-- === 2 ? 'EPERM' : 'EBUSY' });",
+      "  }",
+      "  return original(source, target);",
+      "};",
+    ].join("\n"));
+    writeFileSync(failingEntry, [
+      "import { spawnSync } from 'node:child_process';",
+      "if (process.argv[2] === 'daemon-supervisor') {",
+      "  const child = spawnSync(process.execPath, [process.argv[1], 'daemon'], { env: process.env });",
+      "  process.exitCode = child.status;",
+      "} else { process.exitCode = 1; }",
+    ].join("\n"));
+    switchManagedSlot(managedRoot, "9.8.0", { pendingVerification: true });
+    for (const attempt of [1, 2]) {
+      assert.throws(() => execFileSync(process.execPath, [
+        "--require", windowsSimulator, launcherBin, "daemon-supervisor", "--originrouter-service-home", backgroundDir,
+      ], { env: daemonEnv }), (error) => error.status === 1);
+      assert.equal(readActiveManagedState(managedRoot).pending_verification.attempts, attempt);
+    }
+    assert.match(execFileSync(process.execPath, [launcherBin, "daemon-supervisor"], { env: daemonEnv, encoding: "utf8" }),
+      /run:1\.0\.0:daemon-supervisor/);
+    assert.equal(readActiveManagedVersion(managedRoot), "1.0.0");
+
     writeFileSync(failingEntry, originalEntry);
     switchManagedSlot(managedRoot, "9.8.0", { pendingVerification: true });
     assert.equal(confirmActiveManagedVersionVerified(managedRoot, "1.0.0"), false);

@@ -1601,7 +1601,8 @@ export async function main(argv) {
   // daemon must bind its Local API immediately rather than blocking startup on
   // a 30-40s cloud token/catalogue round trip when offline or behind a proxy.
   const isForegroundDaemon = command === "daemon" && !daemonAction;
-  const skipCloudRouteSeeding = command === "service" || command === "services" || command === "daemon-port" || daemonAction;
+  const skipCloudRouteSeeding = command === "service" || command === "services" || command === "daemon-port"
+    || command === "update" || command === "upgrade" || daemonAction;
   if (!isForegroundDaemon && !skipCloudRouteSeeding) {
     try {
       await initializeDefaultCloudRoutes({ stateDir: ensureStateDir() });

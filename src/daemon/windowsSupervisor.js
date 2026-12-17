@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { getStateDir } from "../persistence/state.js";
@@ -60,6 +60,16 @@ function supervisorOptions(args) {
   };
 }
 
+export function hasPendingManagedVerification(cliPath) {
+  if (!cliPath) return false;
+  try {
+    const active = JSON.parse(readFileSync(join(dirname(dirname(resolve(cliPath))), "active-version.json"), "utf8"));
+    return Boolean(active.version && active.pending_verification?.version === active.version);
+  } catch {
+    return false;
+  }
+}
+
 export async function runWindowsDaemonSupervisor(args, {
   spawnDaemon = spawn,
   readPath = readWindowsSystemPath,
@@ -85,11 +95,15 @@ export async function runWindowsDaemonSupervisor(args, {
   for (const [signal, handler] of signals) process.on(signal, handler);
 
   let rapid = 0;
+  let firstLaunch = true;
   try {
     while (!stopping.signal.aborted && !existsSync(failedMarker)) {
       const freshPath = readPath({ nodePath, cliPath, env });
       const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== "path"));
       childEnv.PATH = freshPath;
+      childEnv.ORIGINROUTER_SUPERVISED = "1";
+      if (!firstLaunch) delete childEnv.ORIGINROUTER_SUPERVISOR_GUARDED;
+      firstLaunch = false;
       mkdirSync(logsDir, { recursive: true, mode: 0o700 });
       rotateLogFileIfNeeded(outPath);
       rotateLogFileIfNeeded(errPath);
@@ -116,7 +130,8 @@ export async function runWindowsDaemonSupervisor(args, {
         if (errFd !== undefined) closeSync(errFd);
       }
       if (stopping.signal.aborted) return 0;
-      if (code !== DAEMON_RESTART_EXIT_CODE) return code ?? 1;
+      if (code === 0) return 0;
+      if (code !== DAEMON_RESTART_EXIT_CODE && !hasPendingManagedVerification(cliPath)) return code ?? 1;
       rapid = now() - started < 15_000 ? rapid + 1 : 0;
       if (rapid >= 5) {
         appendFileSync(errPath, "[supervisor] daemon restarted rapidly 5 times; stopping supervisor\n");

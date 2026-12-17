@@ -1,3 +1,6 @@
+import {
+  completeManagedUpdateOnDaemonStart, performInProcessManagedRestartRollback, performInProcessManagedRestartUpdate,
+} from "../src/update/coordinator.js";
 // Stage 3 local API smoke. Spawns startLocalApi() in-process on an ephemeral
 // port and exercises every route with real HTTP requests. Uses a hand-crafted
 // SessionManager-shaped fake with spy executor/adapter so we can assert that
@@ -5,12 +8,12 @@
 // relay.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "../src/daemon/sessionManager.js";
-import { managedLayout, writeActiveManagedState } from "../src/update/managedSlots.js";
-import { acquireUpdateLock, readUpdateState, writeUpdateState } from "../src/update/state.js";
+import { managedLayout, readActiveManagedVersion, writeActiveManagedState } from "../src/update/managedSlots.js";
+import { acquireUpdateLock, isUpdateLockActive, readUpdateState, writeUpdateState } from "../src/update/state.js";
 import { startLocalApi, projectSession } from "../src/local/localApi.js";
 import { RuntimeTaskStore } from "../src/runtime/runtimeTaskStore.js";
 import { addProvider, setCurrentProvider } from "../src/config/providers.js";
@@ -507,6 +510,92 @@ try {
     assert.equal(updateRelayResults.at(-1)[1].accepted, true);
     writeUpdateState(home, { last_operation: null });
     await putJson("/updates/config", { channel: "stable" });
+  }
+
+  {
+    const next = "9.1.0";
+    for (const version of [CLI_VERSION, next]) {
+      mkdirSync(join(layout.slotPackageRoot(version), "bin"), { recursive: true });
+      writeFileSync(layout.slotPackageJsonPath(version), JSON.stringify({ version }));
+      writeFileSync(layout.slotEntryPath(version), "");
+    }
+    writeUpdateState(home, {
+      installed_version: CLI_VERSION,
+      last_operation: { id: "pre-switch", action: "install", state: "running" },
+    });
+    assert.equal(await completeManagedUpdateOnDaemonStart({ stateDir: home }), false);
+    assert.equal(readUpdateState(home).last_operation.state, "running");
+    writeUpdateState(home, { last_operation: null });
+    const pendingPath = join(home, "update-pending-reopen.json");
+    const stopped = { stopped_agents: [{ session_id: "agent-1", reopenable: true }] };
+    const stoppedGate = Promise.withResolvers();
+    const restartGate = Promise.withResolvers();
+    const startRecovery = [];
+    let supervised = true;
+    let restartCalls = 0;
+    updatesManager.requestDaemonRestartForUpdate = () => {
+      restartCalls++;
+      restartGate.resolve({ unlocked: !isUpdateLockActive(home), active: readActiveManagedVersion(updateRoot) });
+    };
+    updatesManager.updatesSpawnFn = () => assert.fail("managed daemon should not spawn an updater");
+    updatesManager.updatesManagedInstallFn = (options) => performInProcessManagedRestartUpdate({
+      ...options,
+      isSupervisedDaemonProcessFn: () => supervised,
+      inspectActivityFn: async () => ({ active: true, reason: "active_managed_agent" }),
+      forceStopActivityFn: () => stoppedGate.promise,
+      smokeTestFn: () => ({ ok: true }),
+      integrityCheckFn: () => ({ ok: true }),
+      spawnFn: () => assert.fail("a verified slot should be reused without spawning an installer"),
+    });
+    const accepted = await postJson("/updates/install", { force: true, operation_id: "in-process-install" });
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.body.updates.last_operation.state, "running");
+    assert.equal(readActiveManagedVersion(updateRoot), CLI_VERSION);
+    assert.equal(restartCalls, 0);
+    stoppedGate.resolve(stopped);
+    const handoff = await Promise.race([
+      restartGate.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Managed restart did not occur")), 1_000).unref()),
+    ]);
+    assert.deepEqual(handoff, { unlocked: true, active: next });
+    const pending = JSON.parse(readFileSync(pendingPath, "utf8"));
+    assert.equal(pending.operation_id, "in-process-install");
+    assert.equal(pending.target_version, next);
+    assert.deepEqual(pending.stopped, stopped);
+    if (process.platform !== "win32") assert.equal(statSync(pendingPath).mode & 0o777, 0o600);
+    assert.equal(readUpdateState(home).last_operation.state, "running");
+    assert.equal(await completeManagedUpdateOnDaemonStart({
+      stateDir: home, runningVersion: next,
+      reopenActivityFn: async (details) => startRecovery.push(details),
+    }), true);
+    assert.equal(readUpdateState(home).last_operation.state, "succeeded");
+    assert.equal(existsSync(pendingPath), false);
+    assert.deepEqual(startRecovery, [{ stateDir: home, stopped, expectNewDaemon: false }]);
+    assert.equal(await completeManagedUpdateOnDaemonStart({
+      stateDir: home, runningVersion: next, reopenActivityFn: () => assert.fail("handoff was already consumed"),
+    }), false);
+
+    const rollbackDone = Promise.withResolvers();
+    supervised = false;
+    updatesManager.updatesManagedRollbackFn = async (options) => {
+      try {
+        rollbackDone.resolve(await performInProcessManagedRestartRollback({
+          ...options, currentVersion: next, isSupervisedDaemonProcessFn: () => supervised,
+        }));
+      } catch (error) {
+        rollbackDone.reject(error);
+        throw error;
+      }
+    };
+    const rollback = await postJson("/updates/rollback", { operation_id: "foreground-rollback" });
+    assert.equal(rollback.status, 202);
+    assert.equal((await rollbackDone.promise).rolled_back, true);
+    assert.equal(restartCalls, 1);
+    assert.equal(readActiveManagedVersion(updateRoot), CLI_VERSION);
+    const result = readUpdateState(home);
+    assert.equal(result.restart_required, true);
+    assert.equal(result.last_operation.state, "succeeded");
+    assert.match(result.last_operation.message, /Restart the manually started daemon/);
   }
 
   // Update status can be read before a session manager is attached.

@@ -81,6 +81,7 @@ function processStatus(pid) {
 
 export function isUpdateOperationRunning(operation, now = Date.now()) {
   if (operation?.state !== "running") return false;
+  if (operation.restart_requested_at && now - Date.parse(operation.restart_requested_at) < 120_000) return true;
   if (operation.pid != null) return ["alive", "unknown"].includes(processStatus(operation.pid));
   return now - Date.parse(operation.started_at ?? "") < 5_000;
 }

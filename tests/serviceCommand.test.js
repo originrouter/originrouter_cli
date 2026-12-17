@@ -18,6 +18,10 @@ import {
   buildWindowsElevationCommand,
   daemonServiceAction,
   isServiceStoppedByUser,
+  isSupervisedDaemonProcess,
+  refreshService,
+  runSchtasks,
+  windowsServiceTaskMatches,
   serviceUserStoppedMarkerPath,
   waitForLocalApiReady,
   waitForLaunchdUnloaded,
@@ -467,6 +471,66 @@ for (const [state, fetchFn, failure] of [
     assert.deepEqual(gunzipSync(Buffer.from(payload, "base64")), xml);
     assert.match(script, /schtasks\.exe'\) \/Create \/TN 'OriginRouterDaemon' \/XML \$file \/F/);
     assert.ok(!script.includes(path));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+{
+  const signals = { serviceInstalled: () => true, serviceStoppedByUser: () => false, stdinIsTTY: true, stdoutIsTTY: true };
+  assert.equal(isSupervisedDaemonProcess(".", {}, signals), false);
+  assert.equal(isSupervisedDaemonProcess(".", { ORIGINROUTER_SUPERVISED: "1" }, signals), true);
+  assert.equal(isSupervisedDaemonProcess(".", { XPC_SERVICE_NAME: "com.originrouter.daemon" }, { ...signals, currentPlatform: "darwin" }), true);
+  assert.equal(isSupervisedDaemonProcess(".", { INVOCATION_ID: "systemd" }, { ...signals, currentPlatform: "linux" }), true);
+  assert.equal(isSupervisedDaemonProcess(".", {}, { ...signals, stdinIsTTY: false, stdoutIsTTY: false }), true);
+  assert.equal(isSupervisedDaemonProcess(".", { ORIGINROUTER_SUPERVISED: "1" }, { ...signals, serviceStoppedByUser: () => true }), false);
+}
+
+{
+  const root = mkdtempSync(join(tmpdir(), "originrouter-refresh-"));
+  try {
+    const configPath = join(root, "originrouter-task.xml");
+    const body = buildWindowsTaskXml(common);
+    writeFileSync(configPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, "utf16le")]));
+    const windowsConfig = { paths: { configPath }, body };
+    const calls = [];
+    const runCommand = (command, args) => {
+      assert.equal(command, "powershell.exe");
+      const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
+      assert.match(script, /Schedule\.Service/);
+      for (const field of ["Command", "Arguments", "WorkingDirectory"]) {
+        assert.ok(script.includes(".Exec." + field + " -cne "));
+      }
+    };
+    const options = {
+      currentPlatform: "win32", configForPlatform: () => windowsConfig,
+      matchesTask: (config) => windowsServiceTaskMatches(config, { runCommand }),
+      install: () => assert.fail("An identical scheduled task must not be registered again"),
+      restart: () => calls.push("restart"),
+      stop: (options) => calls.push(options),
+    };
+    await refreshService({ ...options, start: true });
+    await refreshService(options);
+    assert.deepEqual(calls, ["restart", { dryRun: false, recordUserStop: false }]);
+    assert.equal(windowsServiceTaskMatches({ ...windowsConfig, body: body + "\n" }, {
+      runCommand: () => assert.fail("Mismatched XML does not need a COM query"),
+    }), false);
+    assert.equal(windowsServiceTaskMatches(windowsConfig, {
+      runCommand() { throw new Error("registered action changed"); },
+    }), false);
+    const denied = () => { throw Object.assign(new Error("Access is denied."), { status: 1 }); };
+    assert.throws(() => runSchtasks(["/Create"], {
+      env: { ORIGINROUTER_NON_INTERACTIVE_SERVICE: "1" },
+      exec: denied, elevate: () => assert.fail("Background service refresh must never elevate"),
+    }), /elevated PowerShell/);
+    const attempted = [];
+    await assert.rejects(refreshService({
+      ...options, start: true, env: { ORIGINROUTER_NON_INTERACTIVE_SERVICE: "1" },
+      matchesTask: () => false,
+      install() { attempted.push("install"); denied(); },
+      startServiceFn() { attempted.push("restore previous registration"); },
+    }), /Access is denied/);
+    assert.deepEqual(attempted, ["install", "restore previous registration"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

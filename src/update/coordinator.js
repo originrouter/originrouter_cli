@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readApiToken } from "../persistence/authToken.js";
 import { DEFAULT_BIND_ADDRESS } from "../local/localApi.js";
 import { loopbackDialHost } from "../local/localApiHttp.js";
 import { getStateDir, readDaemonState } from "../persistence/state.js";
-import { isServiceInstalled, isServiceStoppedByUser } from "../commands/service.js";
+import { isServiceInstalled, isServiceStoppedByUser, isSupervisedDaemonProcess } from "../commands/service.js";
+import { atomicWriteFileSync, renameSyncWithWindowsRetry } from "../utils/atomicFile.js";
 import { verifyPackageIntegrity } from "../utils/installIntegrity.js";
 import { spawnCommand } from "../utils/spawn.js";
 import { inheritSystemProxyEnv } from "../utils/systemProxy.js";
@@ -27,10 +28,11 @@ import {
   switchManagedSlot,
   verifyStagedSlot,
 } from "./managedSlots.js";
-import { updateChannelFromConfig } from "./settings.js";
+import { updateChannelFromConfig, updateModeFromConfig } from "./settings.js";
 import { compareSemver, parseSemver } from "./semver.js";
 import {
   acquireUpdateLock,
+  completeUpdateOperation,
   isUpdateLockActive,
   readUpdateState,
   writeUpdateState,
@@ -1389,6 +1391,197 @@ export async function stageManagedUpdate({
   } finally {
     lock.release();
   }
+}
+
+const MANUAL_RESTART_MESSAGE = "Updated on disk. Restart the manually started daemon to apply.";
+const PENDING_REOPEN_TTL_MS = 15 * 60_000;
+
+function pendingReopenPath(stateDir) {
+  return join(stateDir, "update-pending-reopen.json");
+}
+
+export async function completeManagedUpdateOnDaemonStart({
+  stateDir, runningVersion = VERSION, reopenActivityFn = reopenStoppedUpdateActivity,
+} = {}) {
+  const state = readUpdateState(stateDir);
+  const operation = state.last_operation;
+  let changed = false;
+  if (state.installed_version === runningVersion) {
+    if (state.restart_required) {
+      writeUpdateState(stateDir, { restart_required: false });
+      changed = true;
+    }
+    if (operation?.state === "running" && operation.restart_requested_at
+      && ["install", "rollback"].includes(operation.action)) {
+      changed = completeUpdateOperation(stateDir, operation.id, "succeeded") || changed;
+    }
+  }
+
+  const pendingPath = pendingReopenPath(stateDir);
+  const claimedPath = pendingPath + "." + process.pid + ".claimed";
+  try {
+    renameSyncWithWindowsRetry(pendingPath, claimedPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return changed;
+    throw error;
+  }
+  let pending;
+  try {
+    pending = JSON.parse(readFileSync(claimedPath, "utf8"));
+  } finally {
+    unlinkSync(claimedPath);
+  }
+  const age = Date.now() - Date.parse(pending.created_at);
+  const rolledBack = state.last_result === "auto_rolled_back" && state.installed_version === runningVersion
+    && state.rolled_back_from === pending.target_version;
+  if (age >= 0 && age <= PENDING_REOPEN_TTL_MS && pending.stopped
+    && (pending.target_version === runningVersion || rolledBack)) {
+    await reopenActivityFn({ stateDir, stopped: pending.stopped, expectNewDaemon: false });
+    changed = true;
+  }
+  return changed;
+}
+
+export function isWritableManagedInstall(installContext) {
+  return installContext?.method === "managed" && Boolean(installContext.managed_root && installContext.writable);
+}
+
+export function performInProcessManagedRestartUpdate(options) {
+  return performManagedDaemonAction("install", options);
+}
+
+export function performInProcessManagedRestartRollback(options) {
+  return performManagedDaemonAction("rollback", options);
+}
+
+async function performManagedDaemonAction(action, {
+  stateDir, config = {}, installContext = detectInstallContext(),
+  operationId = null, automatic = false, force = false, repair = false, stagedOnly = false,
+  currentVersion = VERSION, currentPlatform = process.platform,
+  requestDaemonRestartForUpdate, isSupervisedDaemonProcessFn = isSupervisedDaemonProcess,
+  inspectActivityFn = inspectUpdateActivity, forceStopActivityFn = forceStopUpdateActivity,
+  reopenActivityFn = reopenStoppedUpdateActivity, fetchFn = globalThis.fetch,
+  spawnFn = spawnCommand, smokeTestFn = defaultSmokeTestSlot, integrityCheckFn = verifyPackageIntegrity,
+} = {}) {
+  const finish = (state, message = null) => {
+    if (operationId) completeUpdateOperation(stateDir, operationId, state, message);
+  };
+  const fail = (reason) => {
+    finish("failed", reason);
+    return { updated: false, rolled_back: false, reason };
+  };
+  const install = action === "install";
+  if (!isWritableManagedInstall(installContext)) return fail("managed_install_unavailable");
+  const managedRoot = installContext.managed_root;
+  const layout = managedLayout(managedRoot);
+  const context = { stateDir, config, currentVersion, installContext };
+  let lock;
+  let stopped;
+  let pendingWritten = false;
+  let switched;
+  let fromVersion;
+  let restart = false;
+  try {
+    if (automatic && (updateModeFromConfig(config) !== "auto" || !isSupervisedDaemonProcessFn(stateDir))) {
+      return fail("automatic_update_disabled");
+    }
+    let status = cachedUpdateStatus(context);
+    if (install && !stagedOnly && !status.latest_version) {
+      status = await checkForUpdate({ ...context, fetchFn, force: true });
+    }
+    fromVersion = readActiveManagedVersion(managedRoot) || currentVersion;
+    let targetVersion = status.previous_version;
+    if (install) {
+      if (stagedOnly) targetVersion = status.staged_version;
+      else targetVersion = status.update_available ? status.latest_version : repair ? fromVersion : null;
+    }
+    if (install && !stagedOnly && !repair && (!targetVersion || compareSemver(targetVersion, fromVersion) <= 0)) {
+      finish("succeeded");
+      return { updated: false, reason: "already_current" };
+    }
+    if (!targetVersion || (!install && targetVersion === fromVersion)) {
+      return fail(install ? "staged_update_unavailable" : "rollback_unavailable");
+    }
+    if (automatic && (status.failed_versions.includes(targetVersion) || status.dismissed_version === targetVersion)) {
+      return fail("automatic_update_disabled");
+    }
+
+    lock = acquireUpdateLock(stateDir, {
+      targetVersion, phase: install ? stagedOnly ? "activating" : "staging" : "rolling_back",
+    });
+    const activeState = readActiveManagedState(managedRoot);
+    if (activeState?.version !== fromVersion || (!install && activeState.previous_version !== targetVersion)) {
+      return fail("active_version_changed");
+    }
+    if (install && !stagedOnly) {
+      await prepareManagedSlot({
+        stateDir, config, installContext, targetVersion, lock, spawnFn, currentPlatform,
+        smokeTestFn, integrityCheckFn, progressStream: null, signalTarget: null,
+      });
+    } else if (!isValidSlotDir(layout.slotDir(targetVersion))
+      || (stagedOnly && readUpdateState(stateDir).staged_version !== targetVersion)) {
+      return fail(install ? "staged_update_unavailable" : "rollback_unavailable");
+    }
+    lock.setPhase(install ? "activating" : "rolling_back");
+    const activity = await inspectActivityFn({ stateDir, fetchFn, includeDetails: true });
+    if (activity.active && !force) return fail(activity.reason);
+    if (automatic && !isSupervisedDaemonProcessFn(stateDir)) return fail("service_stopped_by_user");
+    if (activity.active) {
+      stopped = await forceStopActivityFn({ stateDir, fetchFn, activity, progressStream: null });
+      atomicWriteFileSync(pendingReopenPath(stateDir), JSON.stringify({
+        operation_id: operationId, target_version: targetVersion, created_at: new Date().toISOString(), stopped,
+      }) + "\n", { mode: 0o600 });
+      pendingWritten = true;
+    }
+
+    switched = switchManagedSlot(managedRoot, targetVersion, {
+      platformName: currentPlatform, pendingVerification: install,
+    });
+    restart = Boolean(requestDaemonRestartForUpdate && isSupervisedDaemonProcessFn(stateDir));
+    const state = readUpdateState(stateDir);
+    const operation = state.last_operation;
+    writeUpdateState(stateDir, {
+      staged_version: null, staged_at: null, staged_channel: null, target_version: null,
+      installed_version: switched.version, previous_version: switched.previous_version,
+      installed_at: new Date().toISOString(), restart_required: true,
+      last_result: install ? "updated" : "rolled_back",
+      last_error: null, last_failure_kind: null, service_restart_error: null,
+      dismissed_version: install ? null : fromVersion,
+      ...(install ? { rolled_back_from: null } : {}),
+      ...(install && !automatic ? {
+        failed_versions: (Array.isArray(state.failed_versions) ? state.failed_versions : [])
+          .filter((version) => version !== targetVersion),
+      } : {}),
+      ...(restart && operationId && operation?.id === operationId && operation.state === "running" ? {
+        last_operation: { ...operation, restart_requested_at: new Date().toISOString() },
+      } : {}),
+    });
+    if (!restart) finish("succeeded", MANUAL_RESTART_MESSAGE);
+    if (install) {
+      try { pruneManagedSlots(managedRoot, { keepVersions: [currentVersion] }); } catch {}
+    }
+  } catch (error) {
+    if (!switched && stopped) {
+      if (pendingWritten) {
+        try { unlinkSync(pendingReopenPath(stateDir)); } catch {}
+      }
+      try { await reopenActivityFn({ stateDir, fetchFn, stopped, expectNewDaemon: false }); } catch {}
+    }
+    if (error?.code === "UPDATE_LOCKED") return fail("update_in_progress");
+    finish("failed", String(error?.message || error));
+    if (lock) {
+      writeUpdateState(stateDir, {
+        last_result: "failed", last_error: String(error?.message || error),
+        last_failure_kind: classifyUpdateFailure(error),
+      });
+    }
+    throw error;
+  } finally {
+    lock?.release();
+  }
+  if (restart) requestDaemonRestartForUpdate();
+  return { updated: install, rolled_back: !install, from_version: fromVersion,
+    to_version: switched.version, restart_required: true };
 }
 
 export async function activateStagedManagedUpdate(options = {}) {

@@ -127,8 +127,8 @@ export function buildUpdateStatus({
   const installedVersion = parseSemver(state.installed_version) ? state.installed_version : null;
   const restartRequired = Boolean(
     installedVersion
-    && isNewerVersion(installedVersion, currentVersion)
-    && state.last_result === "updated",
+    && ((state.restart_required === true && installedVersion !== currentVersion)
+      || (isNewerVersion(installedVersion, currentVersion) && state.last_result === "updated")),
   );
   const effectiveVersion = restartRequired ? installedVersion : currentVersion;
   const updateAvailable = latestVersion

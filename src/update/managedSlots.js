@@ -208,7 +208,17 @@ function writeJson(path, data, mode) {
   const temp = path + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp";
   try {
     writeFileSync(temp, JSON.stringify(data, null, 2) + "\n", { mode, flag: "wx" });
-    renameSync(temp, path);
+    const retryDelays = [10, 25, 50];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameSync(temp, path);
+        break;
+      } catch (error) {
+        if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(error?.code)
+          || attempt >= retryDelays.length) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelays[attempt]);
+      }
+    }
   } finally {
     try { unlinkSync(temp); } catch {}
   }
@@ -227,7 +237,11 @@ function restoreCurrentLink(version) {
 }
 
 function guardDaemonStart() {
-  if (process.argv[2] !== "daemon" || (process.argv[3] && !process.argv[3].startsWith("-"))) return;
+  const command = process.argv[2];
+  const isSupervisor = command === "daemon-supervisor";
+  const isDaemon = command === "daemon" && (!process.argv[3] || process.argv[3].startsWith("-"));
+  if (!isSupervisor && (!isDaemon || process.env.ORIGINROUTER_SUPERVISOR_GUARDED === "1")) return;
+  if (isSupervisor) delete process.env.ORIGINROUTER_SUPERVISOR_GUARDED;
   try {
     const pointerPath = join(MANAGED_ROOT, "active-version.json");
     const active = readJson(pointerPath);
@@ -240,6 +254,7 @@ function guardDaemonStart() {
     if (attempts < maxAttempts || !validVersion.test(previous ?? "")
       || !existsSync(entryForSlot(join(VERSIONS_DIR, previous)))) {
       writeJson(pointerPath, { ...active, pending_verification: { ...pending, attempts: attempts + 1 } }, 0o644);
+      if (isSupervisor) process.env.ORIGINROUTER_SUPERVISOR_GUARDED = "1";
       return;
     }
 
@@ -258,13 +273,18 @@ function guardDaemonStart() {
       const statePath = join(stateDir, "update-state.json");
       const state = readJson(statePath) || {};
       const failed = Array.isArray(state.failed_versions) ? state.failed_versions : [];
+      const message = "Version " + bad + " failed startup health verification and was rolled back to " + previous + ".";
       writeJson(statePath, {
         ...state,
         failed_versions: [...failed.filter((version) => version !== bad), bad].slice(-10),
         last_result: "auto_rolled_back",
-        last_error: "Version " + bad + " failed startup health verification and was rolled back to " + previous + ".",
+        last_error: message,
+        restart_required: false,
+        ...(state.last_operation?.state === "running" ? {
+          last_operation: { ...state.last_operation, state: "failed", completed_at: new Date().toISOString(), message },
+        } : {}),
         installed_version: previous, previous_version: null, rolled_back_from: bad,
-        staged_version: null, staged_at: null, target_version: null,
+        staged_version: null, staged_at: null, staged_channel: null, target_version: null,
       }, 0o600);
     } catch {}
     console.error("[launcher] auto-rolled back " + bad + " -> " + previous);

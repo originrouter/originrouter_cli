@@ -1,3 +1,4 @@
+import { installDaemonProxyTransport } from "../utils/proxyTransport.js";
 import { VERSION } from "../constants.js";
 import { detectShell, refreshCompletion } from "./completion.js";
 import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
@@ -304,7 +305,9 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     return;
   }
   const internal = ["__apply-staged", "__run-remote-install", "__run-remote-rollback"].includes(action);
-  const internalFlags = new Set(["--automatic", "--operation-id"]);
+  const internalFlags = new Set([
+    "--automatic", "--operation-id", "--originrouter-service-home", "--originrouter-non-interactive-service",
+  ]);
   const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg)
     && !(action === "check" && arg === "--quiet") && !(internal && internalFlags.has(arg)));
   if (unknownFlag) {
@@ -312,6 +315,27 @@ export async function handleUpdateCommand(args, dependencies = {}) {
       `Unknown option '${unknownFlag}' for \`originrouter update\`. Run \`originrouter update --help\` for usage.`,
     );
   }
+  if (internal) {
+    const homeIndex = args.indexOf("--originrouter-service-home");
+    if (homeIndex >= 0) {
+      const stateDir = args[homeIndex + 1];
+      if (!stateDir || stateDir.startsWith("--")) throw new Error("Missing updater state directory.");
+      process.env.ORIGINROUTER_HOME = stateDir;
+    }
+    if (args.includes("--originrouter-non-interactive-service")) {
+      process.env.ORIGINROUTER_NON_INTERACTIVE_SERVICE = "1";
+    }
+  }
+  if (action === "status") return runUpdateCommand(action, args, dependencies);
+  const proxyTransport = installDaemonProxyTransport({ log: { log() {}, warn() {} } });
+  try {
+    return await runUpdateCommand(action, args, dependencies, internal);
+  } finally {
+    try { await proxyTransport.close(); } catch {}
+  }
+}
+
+async function runUpdateCommand(action, args, dependencies, internal = false) {
   const json = args.includes("--json");
   const repair = args.includes("--repair") || action === "repair";
   const force = args.includes("--force") || args.includes("-f");
@@ -322,6 +346,10 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     const automatic = args.includes("--automatic");
     const operationIndex = args.indexOf("--operation-id");
     const operationId = operationIndex === -1 ? null : args[operationIndex + 1];
+    const queued = readUpdateState(stateDir).last_operation;
+    if (operationId && queued?.id === operationId && queued.state === "running") {
+      writeUpdateState(stateDir, { last_operation: { ...queued, pid: process.pid } });
+    }
     // Give the caller time to receive the HTTP/Relay acceptance before a restart.
     await new Promise((resolve) => setTimeout(resolve, 300));
     const activeConfig = dependencies.config || readConfig();

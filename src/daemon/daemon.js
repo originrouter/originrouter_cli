@@ -1,3 +1,4 @@
+import { completeManagedUpdateOnDaemonStart } from "../update/coordinator.js";
 import { DaemonUpdateScheduler } from "../update/daemonUpdater.js";
 import { detectInstallContext } from "../update/installContext.js";
 import { confirmActiveManagedVersionVerified } from "../update/managedSlots.js";
@@ -623,7 +624,14 @@ export async function startDaemon(args) {
   });
   const remoteCodingIdentity = ensureRemoteCodingIdentity(stateDir);
   const cliInstallContext = detectInstallContext();
+  function requestDaemonRestartForUpdate() {
+    const timer = setTimeout(() => {
+      void shutdown("CLI_UPDATE_RESTART", { exitCode: DAEMON_RESTART_EXIT_CODE });
+    }, 300);
+    timer.unref?.();
+  }
   const sessionManager = new SessionManager({
+    requestDaemonRestartForUpdate,
     relayClient: deviceE2eeRelay,
     deviceId: effectiveDeviceId,
     defaultExecutor: executor,
@@ -975,6 +983,7 @@ export async function startDaemon(args) {
   let compatibilityUpdateTimer = null;
   const daemonUpdateScheduler = new DaemonUpdateScheduler({
     stateDir,
+    requestDaemonRestartForUpdate,
     onStatusChanged: () => sessionManager.onLocalControlChanged?.(),
   });
   sessionManager.daemonUpdateScheduler = daemonUpdateScheduler;
@@ -1380,6 +1389,12 @@ export async function startDaemon(args) {
     version: VERSION,
     status: "starting",
   }, stateDir);
+
+  if (cliInstallContext.method === "managed") {
+    void completeManagedUpdateOnDaemonStart({ stateDir })
+      .then((changed) => changed && sessionManager.onLocalControlChanged?.())
+      .catch((error) => console.warn(`[update] daemon restart recovery failed: ${error.message}`));
+  }
 
   console.log("[daemon] starting");
   console.log(`[daemon] relay: ${relayUrl} (${relayEndpointSource})`);
