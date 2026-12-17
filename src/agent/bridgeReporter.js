@@ -1172,6 +1172,7 @@ export async function reportLocalControlRuntime(payload, {
       ? { session_lifecycle: payload.sessionLifecycle }
       : {}),
     ...(compatibility ? { compatibility } : {}),
+    ...(payload?.updates?.supported === true ? { updates: payload.updates } : {}),
   };
 
   const controller = new AbortController();

@@ -1,16 +1,14 @@
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { VERSION } from "../constants.js";
 import { detectShell, refreshCompletion } from "./completion.js";
 import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
 import { cachedUpdateStatus, checkForUpdate, isUpdateCheckDisabledByEnv, updateCheckIsDue } from "../update/checker.js";
-import { installLatestVersion, rollbackManagedUpdate } from "../update/coordinator.js";
+import { spawnDetachedUpdate } from "../update/detached.js";
+import { activateStagedManagedUpdate, installLatestVersion, rollbackManagedUpdate } from "../update/coordinator.js";
 import { detectInstallContext } from "../update/installContext.js";
 import { readUpdateState, writeUpdateState } from "../update/state.js";
 import { updateChannelFromConfig, updateModeFromConfig } from "../update/settings.js";
 
 export const TERMINAL_NOTICE_COOLDOWN_MS = 12 * 60 * 60_000;
-const CLI_ENTRY = fileURLToPath(new URL("../../bin/originrouter.js", import.meta.url));
 
 const FAILURE_KIND_LABELS = {
   interrupted: "interrupted by user",
@@ -303,7 +301,10 @@ export async function handleUpdateCommand(args, dependencies = {}) {
     printUpdateUsage();
     return;
   }
-  const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg) && !(action === "check" && arg === "--quiet"));
+  const internal = ["__apply-staged", "__run-remote-install", "__run-remote-rollback"].includes(action);
+  const internalFlags = new Set(["--automatic", "--operation-id"]);
+  const unknownFlag = args.find((arg) => arg.startsWith("-") && !KNOWN_UPDATE_FLAGS.has(arg)
+    && !(action === "check" && arg === "--quiet") && !(internal && internalFlags.has(arg)));
   if (unknownFlag) {
     throw new Error(
       `Unknown option '${unknownFlag}' for \`originrouter update\`. Run \`originrouter update --help\` for usage.`,
@@ -315,6 +316,47 @@ export async function handleUpdateCommand(args, dependencies = {}) {
   const stateDir = dependencies.stateDir || getStateDir();
   const config = dependencies.config || readConfig();
   const installContext = dependencies.installContext || detectInstallContext();
+  if (internal) {
+    const automatic = args.includes("--automatic");
+    const operationIndex = args.indexOf("--operation-id");
+    const operationId = operationIndex === -1 ? null : args[operationIndex + 1];
+    // Give the caller time to receive the HTTP/Relay acceptance before a restart.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const options = {
+      stateDir, config: dependencies.config || readConfig(), installContext,
+      fetchFn: dependencies.fetchFn, spawnFn: dependencies.spawnFn,
+      refreshServiceFn: dependencies.refreshServiceFn,
+      serviceInstalledFn: dependencies.serviceInstalledFn,
+      forceStopActivityFn: dependencies.forceStopActivityFn,
+      reopenActivityFn: dependencies.reopenActivityFn,
+      automatic, force, repair, progressStream: null,
+      forceCheck: !automatic && !cachedUpdateStatus({ stateDir, config, installContext }).update_available,
+      waitForLock: false,
+    };
+    if (automatic && updateModeFromConfig(options.config) !== "auto") return;
+    const run = action === "__apply-staged" ? activateStagedManagedUpdate
+      : action === "__run-remote-install" ? installLatestVersion : rollbackManagedUpdate;
+    let state = "failed";
+    let message;
+    try {
+      const result = await run(options);
+      const succeeded = !result.service_restart_error
+        && (result.updated || result.rolled_back || (result.reason === "already_current" && result.integrity_ok !== false));
+      state = succeeded ? "succeeded" : "failed";
+      message = result.service_restart_error ?? (succeeded ? null : result.integrity_summary ?? result.reason);
+      return result;
+    } catch (error) {
+      message = String(error?.message || error);
+      throw error;
+    } finally {
+      const operation = readUpdateState(stateDir).last_operation;
+      if (operationId && operation?.id === operationId && operation.state === "running") {
+        writeUpdateState(stateDir, {
+          last_operation: { ...operation, state, message: message ?? null, completed_at: new Date().toISOString() },
+        });
+      }
+    }
+  }
   if (action === "status") {
     printStatus(cachedUpdateStatus({ stateDir, config, installContext }), { json });
     return;
@@ -420,18 +462,6 @@ export function isUnattendedSessionLaunch({
 } = {}) {
   if (env?.ORIGINROUTER_MANAGED_AGENT === "1") return true;
   return Array.isArray(argv) && argv.includes("--originrouter-session");
-}
-
-export function spawnDetachedUpdate(args, { stateDir, env = process.env, spawnFn = spawn } = {}) {
-  const child = spawnFn(process.execPath, [CLI_ENTRY, "update", ...args], {
-    env: { ...env, ORIGINROUTER_HOME: stateDir, ORIGINROUTER_DISABLE_UPDATE_CHECK: "1" },
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  child.on("error", () => {});
-  child.unref();
-  return child;
 }
 
 function daemonIsRunning(stateDir) {

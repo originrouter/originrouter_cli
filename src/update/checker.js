@@ -108,6 +108,7 @@ export function buildUpdateStatus({
   installContext = null,
   lockActive = null,
   lockPhase = null,
+  lockTarget = null,
   activeBlockers = null,
 } = {}) {
   const channel = updateChannelFromConfig(config);
@@ -163,7 +164,8 @@ export function buildUpdateStatus({
     channel,
     staged_version: stagedVersion,
     previous_version: previousVersion,
-    target_version: state.target_version ?? null,
+    target_version: lockTarget ?? state.target_version ?? null,
+    rolled_back_from: active?.rolled_back_from ?? state.rolled_back_from ?? null,
     can_rollback: canRollback,
     release_notes_url: latestVersion
       ? `https://github.com/originrouter/originrouter_cli/releases/tag/v${latestVersion}` : null,
@@ -203,11 +205,7 @@ export async function checkForUpdate({
   const channel = updateChannelFromConfig(config);
   const current = readUpdateState(stateDir);
   const status = (state) => {
-    const lockActive = isUpdateLockActive(stateDir);
-    return buildUpdateStatus({
-      config, state, currentVersion, installContext, lockActive,
-      lockPhase: lockActive ? readUpdateLock(stateDir)?.phase : null,
-    });
+    return statusWithLock(stateDir, { config, state, currentVersion, installContext });
   };
   if (!force && !updateCheckIsDue(current, { now, channel })) return status(current);
 
@@ -274,14 +272,14 @@ export async function checkForUpdate({
   }
 }
 
-export function cachedUpdateStatus({ stateDir, config, currentVersion = VERSION, installContext }) {
+function statusWithLock(stateDir, options) {
   const lockActive = isUpdateLockActive(stateDir);
+  const lock = lockActive ? readUpdateLock(stateDir) : null;
   return buildUpdateStatus({
-    config,
-    state: readUpdateState(stateDir),
-    currentVersion,
-    installContext,
-    lockActive,
-    lockPhase: lockActive ? readUpdateLock(stateDir)?.phase : null,
+    ...options, lockActive, lockPhase: lock?.phase, lockTarget: lock?.target_version,
   });
+}
+
+export function cachedUpdateStatus({ stateDir, config, currentVersion = VERSION, installContext }) {
+  return statusWithLock(stateDir, { config, state: readUpdateState(stateDir), currentVersion, installContext });
 }

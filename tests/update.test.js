@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import {
   forceStopUpdateActivity,
   inspectUpdateActivity,
   installLatestVersion,
+  stageManagedUpdate,
   refreshInstalledService,
   reopenStoppedUpdateActivity,
   rollbackManagedUpdate,
@@ -21,12 +22,15 @@ import { writeApiToken } from "../src/persistence/authToken.js";
 import { detectInstallContext, readInstalledVersion } from "../src/update/installContext.js";
 import {
   commitStagedSlot,
+  confirmActiveManagedVersionVerified,
+  switchManagedSlot,
   createStagingDir,
   listInstalledManagedVersions,
   managedLayout,
   readActiveManagedState,
   readActiveManagedVersion,
 } from "../src/update/managedSlots.js";
+import { DaemonUpdateScheduler } from "../src/update/daemonUpdater.js";
 import { renderUpdatePrompt, updateSelectionForKey } from "../src/update/prompt.js";
 import { compareSemver, isNewerVersion } from "../src/update/semver.js";
 import { setUpdateChannel, setUpdateMode, updateModeFromConfig } from "../src/update/settings.js";
@@ -1047,6 +1051,87 @@ try {
     );
     assert.equal(readActiveManagedVersion(managedRoot), "1.0.0", "broken staged build must never replace active slot");
     assert.equal(existsSync(layout.slotDir("9.8.0")), false, "broken staged build must not be promoted");
+
+    const backgroundDir = join(root, "background-update");
+    const autoConfig = { updates: { mode: "auto" } };
+    writeUpdateState(backgroundDir, { latest_version: "9.8.0", latest_channel: "stable" });
+    const beforeStaging = readFileSync(layout.activeFilePath, "utf8");
+    const background = await stageManagedUpdate({
+      stateDir: backgroundDir, config: autoConfig, installContext: managedCtx, targetVersion: "9.8.0",
+      spawnFn: (_cmd, args) => {
+        writeFakeStagedPackage(args[args.indexOf("--prefix") + 1], "9.8.0");
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return child;
+      },
+    });
+    assert.equal(background.staged, true);
+    assert.equal(readFileSync(layout.activeFilePath, "utf8"), beforeStaging);
+    assert.equal(cachedUpdateStatus({
+      stateDir: backgroundDir, installContext: managedCtx, config: autoConfig,
+    }).state, "ready_to_activate");
+
+    let now = 0;
+    let active = true;
+    const apply = [];
+    const scheduler = new DaemonUpdateScheduler({
+      stateDir: backgroundDir,
+      readConfigFn: () => autoConfig,
+      installContextFn: () => managedCtx,
+      inspectUpdateActivityFn: async () => ({ active }),
+      isServiceInstalledFn: () => true,
+      isServiceStoppedByUserFn: () => false,
+      spawnDetachedApplyFn: (action) => apply.push(action),
+      now: () => now,
+      env: {},
+    });
+    await scheduler.checkIdle();
+    active = false;
+    await scheduler.checkIdle();
+    now = 120_000;
+    await scheduler.checkIdle();
+    assert.deepEqual(apply, []);
+    active = true;
+    await scheduler.checkIdle();
+    active = false;
+    await scheduler.checkIdle();
+    now += 180_000;
+    await scheduler.checkIdle();
+    assert.deepEqual(apply, ["__apply-staged"]);
+    writeUpdateState(backgroundDir, { failed_versions: ["9.8.0"] });
+    now += 180_000;
+    await scheduler.checkIdle();
+    assert.deepEqual(apply, ["__apply-staged"]);
+
+    // The staged slot can pass its version smoke test and still fail as a daemon.
+    const failingEntry = layout.slotEntryPath("9.8.0");
+    const originalEntry = readFileSync(failingEntry, "utf8");
+    writeFileSync(failingEntry, `if (process.argv[2] === "daemon") process.exit(2);
+${originalEntry}`);
+    switchManagedSlot(managedRoot, "9.8.0", { pendingVerification: true });
+    const daemonEnv = { ...process.env, ORIGINROUTER_HOME: backgroundDir };
+    execFileSync(process.execPath, [launcherBin, "--version"], { env: daemonEnv });
+    assert.equal(readActiveManagedState(managedRoot).pending_verification.attempts, 0);
+    for (const attempts of [1, 2]) {
+      assert.throws(() => execFileSync(process.execPath, [launcherBin, "daemon"], { env: daemonEnv }),
+        (error) => error.status === 2);
+      assert.equal(readActiveManagedState(managedRoot).pending_verification.attempts, attempts);
+    }
+    const recovered = execFileSync(process.execPath, [launcherBin, "daemon"], { env: daemonEnv, encoding: "utf8" });
+    assert.match(recovered, /run:1\.0\.0:daemon/);
+    assert.equal(readActiveManagedVersion(managedRoot), "1.0.0");
+    assert.equal(readUpdateState(backgroundDir).last_result, "auto_rolled_back");
+    assert.deepEqual(readUpdateState(backgroundDir).failed_versions, ["9.8.0"]);
+    if (process.platform !== "win32") {
+      assert.equal(readlinkSync(layout.currentLinkPath), join("versions", "1.0.0"));
+    }
+    writeFileSync(failingEntry, originalEntry);
+    switchManagedSlot(managedRoot, "9.8.0", { pendingVerification: true });
+    assert.equal(confirmActiveManagedVersionVerified(managedRoot, "1.0.0"), false);
+    assert.equal(confirmActiveManagedVersionVerified(managedRoot, "9.8.0"), true);
+    assert.equal(readActiveManagedState(managedRoot).pending_verification, null);
+    switchManagedSlot(managedRoot, "1.0.0");
+    rmSync(layout.slotDir("9.8.0"), { recursive: true });
 
     // 5. Successful atomic managed update on Windows does NOT stop daemon before staging,
     //    syncs originrouter-windows-service.js + .cmd shims, and switches atomically!

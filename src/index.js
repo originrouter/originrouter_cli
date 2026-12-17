@@ -1841,7 +1841,6 @@ export async function main(argv) {
   }
   const agentCommand = resolveAgentCommand(command, args);
   if (agentCommand) {
-    // The one moment update logic can still speak: once the runtime spawns, the
     // Keep update output out of headless sessions and wrappers.
     const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
     handleStartupUpdate({ interactivePrompt: interactive });

@@ -1,3 +1,7 @@
+import { cachedUpdateStatus } from "../update/checker.js";
+import { DaemonUpdateScheduler } from "../update/daemonUpdater.js";
+import { detectInstallContext } from "../update/installContext.js";
+import { confirmActiveManagedVersionVerified } from "../update/managedSlots.js";
 import { join } from "node:path";
 import { initializeDefaultCloudRoutes } from "../commands/agentRouteSetup.js";
 import { rotateLogFileIfNeeded } from "../utils/logRotation.js";
@@ -894,6 +898,19 @@ export async function startDaemon(args) {
       : "no local API port available";
     throw new Error(`${detail} (${lastError?.message ?? "no candidates"})`);
   }
+  const cliInstallContext = detectInstallContext();
+  const verifyCliHealthTimer = setTimeout(() => {
+    const root = cliInstallContext.managed_root;
+    if (!root) return;
+    try {
+      if (confirmActiveManagedVersionVerified(root, VERSION)) {
+        void Promise.resolve(sessionManager.onLocalControlChanged?.()).catch(() => {});
+      }
+    } catch (error) {
+      console.warn(`[update] startup health confirmation failed: ${error.message}`);
+    }
+  }, 20_000);
+  verifyCliHealthTimer.unref?.();
   // Patch the bound port onto the live ctx so /local/status reports it.
   localApiCtx.localApiPort = localApi.port;
   // Persist the actual bound endpoint so App pairing finds the daemon.
@@ -945,6 +962,11 @@ export async function startDaemon(args) {
   let remoteCodingSweepTimer = null;
   let authContextTimer = null;
   let compatibilityUpdateTimer = null;
+  const daemonUpdateScheduler = new DaemonUpdateScheduler({
+    stateDir,
+    installContextFn: () => cliInstallContext,
+    onStatusChanged: () => sessionManager.onLocalControlChanged?.(),
+  });
   let deviceNameTimer = null;
   const sessionLifecycleSweeper = new SessionLifecycleSweeper({
     registry: externalAgentRegistry,
@@ -993,6 +1015,8 @@ export async function startDaemon(args) {
     if (remoteCodingSweepTimer) clearInterval(remoteCodingSweepTimer);
     if (authContextTimer) clearInterval(authContextTimer);
     if (compatibilityUpdateTimer) clearInterval(compatibilityUpdateTimer);
+    daemonUpdateScheduler.stop();
+    clearTimeout(verifyCliHealthTimer);
     if (deviceNameTimer) clearInterval(deviceNameTimer);
     try {
       await sessionManager.shutdown(signal);
@@ -1144,6 +1168,7 @@ export async function startDaemon(args) {
         agentDefaults: agentDefaultsSnapshotFromConfig(config),
         sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
         compatibility: sessionManager.compatibilityStatus(),
+        updates: cachedUpdateStatus({ stateDir, config, installContext: cliInstallContext }),
       },
       { stateDir },
     ).catch(() => ({ ok: false, error: "request_failed" }));
@@ -1330,6 +1355,7 @@ export async function startDaemon(args) {
     void updateCompatibilityPatches();
   }, 6 * 60 * 60_000);
   compatibilityUpdateTimer.unref?.();
+  daemonUpdateScheduler.start();
 
   const ALIVE_STATE_WRITE_MIN_INTERVAL_MS = 10_000;
   let lastAliveStateWriteAt = 0;

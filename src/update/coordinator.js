@@ -19,11 +19,15 @@ import {
   createStagingDir,
   defaultSmokeTestSlot,
   managedLayout,
+  isValidSlotDir,
+  pruneManagedSlots,
   readActiveManagedState,
   readActiveManagedVersion,
   removeDirBestEffort,
   switchManagedSlot,
+  verifyStagedSlot,
 } from "./managedSlots.js";
+import { updateChannelFromConfig } from "./settings.js";
 import { compareSemver, parseSemver } from "./semver.js";
 import {
   acquireUpdateLock,
@@ -871,7 +875,7 @@ export function runInstaller(command, args, {
     let stderrTail = "";
     child.stderr?.on?.("data", (chunk) => {
       const text = String(chunk);
-      safeWrite(process.stderr, text);
+      safeWrite(progressStream, text);
       stderrTail = `${stderrTail}${text}`.slice(-8_192);
     });
     let exited = false;
@@ -1260,6 +1264,134 @@ export async function healMissingPlatformPackages({
   return { healed: Boolean(verified?.ok), integrity: verified };
 }
 
+async function prepareManagedSlot({
+  stateDir, config, installContext, targetVersion, lock,
+  spawnFn, currentPlatform, smokeTestFn, integrityCheckFn,
+  installerTimeoutMs, installerKillGraceMs, installerForceKillWaitMs,
+  progressStream, signalTarget, repair = false,
+}) {
+  const root = installContext.managed_root;
+  const slotPath = managedLayout(root).slotDir(targetVersion);
+  const channel = updateChannelFromConfig(config);
+  const verification = { expectedVersion: targetVersion, platformName: currentPlatform, smokeTestFn, integrityCheckFn };
+  const recordStaged = () => writeUpdateState(stateDir, {
+    staged_version: targetVersion,
+    staged_channel: channel,
+    staged_at: new Date().toISOString(),
+    last_error: null,
+    last_failure_kind: null,
+  });
+  if (!repair && isValidSlotDir(slotPath)) {
+    let verified;
+    try { verified = verifyStagedSlot(slotPath, verification); } catch {}
+    if (verified && compareSemver(verified.version, targetVersion) === 0) {
+      recordStaged();
+      return { staged: true, reused: true, version: targetVersion, integrity_repaired: false };
+    }
+  }
+
+  lock.setPhase("staging");
+  cleanupStaleStagingDirs(root);
+  const stagingDir = createStagingDir(root, targetVersion);
+  try {
+    const stagingArgs = [
+      "install",
+      "--prefix",
+      stagingDir,
+      "--no-audit",
+      "--no-fund",
+      "--no-save",
+      "--include=optional",
+      `@originrouter/cli@${targetVersion}`,
+    ];
+    const stagingEnv = buildUpdateInstallerEnv(process.env, {
+      clearNpmPrefix: true,
+      currentPlatform,
+    });
+    await runInstallerWithRetry(installContext.command, stagingArgs, {
+      spawnFn,
+      env: stagingEnv,
+      timeoutMs: installerTimeoutMs,
+      killGraceMs: installerKillGraceMs,
+      forceKillWaitMs: installerForceKillWaitMs,
+      onSpawn: (child) => lock.setInstallerPid(child?.pid),
+      ...(progressStream ? {} : { stdio: ["ignore", "ignore", "pipe"] }),
+      progressLabel: `Staging @originrouter/cli@${targetVersion} into isolated slot`,
+      progressStream,
+      signalTarget,
+      interruptMode: "immediate",
+    });
+    const stagedPkgRoot = join(stagingDir, "node_modules", "@originrouter", "cli");
+    const healResult = await healMissingPlatformPackages({
+      packageRoot: stagedPkgRoot,
+      prefixDir: stagingDir,
+      command: installContext.command,
+      currentPlatform,
+      env: stagingEnv,
+      spawnFn,
+      integrityCheckFn,
+      timeoutMs: installerTimeoutMs,
+      killGraceMs: installerKillGraceMs,
+      forceKillWaitMs: installerForceKillWaitMs,
+      onSpawn: (child) => lock.setInstallerPid(child?.pid),
+      progressStream,
+      signalTarget,
+    });
+    const staged = commitStagedSlot(root, stagingDir, { ...verification, activate: false });
+    recordStaged();
+    return { staged: true, reused: false, version: targetVersion, integrity_repaired: healResult.healed };
+  } finally {
+    removeDirBestEffort(stagingDir);
+  }
+}
+
+export async function stageManagedUpdate({
+  stateDir = getStateDir(),
+  config = {},
+  installContext = detectInstallContext(),
+  targetVersion,
+  spawnFn = spawnCommand,
+  currentPlatform = process.platform,
+  smokeTestFn = defaultSmokeTestSlot,
+  integrityCheckFn = verifyPackageIntegrity,
+  progressStream = null,
+  signalTarget = null,
+  ...installerOptions
+} = {}) {
+  if (installContext?.method !== "managed" || !installContext.managed_root || !installContext.writable) {
+    return { staged: false, reason: "managed_install_unavailable" };
+  }
+  if (!parseSemver(targetVersion)) throw new Error("A valid version is required for staging.");
+  let lock;
+  try {
+    lock = acquireUpdateLock(stateDir, { targetVersion, phase: "staging" });
+  } catch (error) {
+    if (error?.code === "UPDATE_LOCKED") return { staged: false, reason: "update_in_progress" };
+    throw error;
+  }
+  try {
+    return await prepareManagedSlot({
+      stateDir, config, installContext, targetVersion, lock, spawnFn, currentPlatform,
+      smokeTestFn, integrityCheckFn, progressStream, signalTarget, ...installerOptions,
+    });
+  } catch (error) {
+    writeUpdateState(stateDir, {
+      last_attempt_at: new Date().toISOString(),
+      last_result: "failed",
+      last_error: String(error?.message || error),
+      last_failure_kind: classifyUpdateFailure(error),
+      target_version: targetVersion,
+    });
+    throw error;
+  } finally {
+    lock.release();
+  }
+}
+
+export async function activateStagedManagedUpdate(options = {}) {
+  return installLatestVersion({ ...options, stagedOnly: true, forceCheck: false, waitForLock: false });
+}
+
 export async function installLatestVersion({
   stateDir = getStateDir(),
   config = {},
@@ -1285,6 +1417,7 @@ export async function installLatestVersion({
   forceCheck = true,
   automatic = false,
   repair = false,
+  stagedOnly = false,
   force = false,
   forceStopActivityFn = forceStopUpdateActivity,
   reopenActivityFn = reopenStoppedUpdateActivity,
@@ -1292,9 +1425,15 @@ export async function installLatestVersion({
   const checked = forceCheck
     ? await checkForUpdate({ stateDir, config, fetchFn, force: true, installContext })
     : cachedUpdateStatus({ stateDir, config, installContext });
-  const targetVersion = checked.latest_version || VERSION;
+  const targetVersion = stagedOnly ? checked.staged_version : checked.latest_version || VERSION;
+  if (stagedOnly && (!targetVersion || checked.state !== "ready_to_activate")) {
+    return { updated: false, reason: checked.update_in_progress ? "update_in_progress" : "staged_update_unavailable", status: checked };
+  }
+  if (automatic && checked.failed_versions.includes(targetVersion)) {
+    return { updated: false, reason: "automatic_update_disabled", status: checked };
+  }
   let effectiveRepair = repair;
-  if (!checked.update_available && !effectiveRepair) {
+  if (!stagedOnly && !checked.update_available && !effectiveRepair) {
     const rawState = readUpdateState(stateDir);
     if (rawState.last_result === "installing" && !isUpdateLockActive(stateDir)) {
       return reconcileCompletedInstall({
@@ -1379,7 +1518,7 @@ export async function installLatestVersion({
     try {
       lock = acquireUpdateLock(stateDir, {
         targetVersion,
-        phase: "preflight",
+        phase: stagedOnly ? "activating" : "preflight",
       });
       break;
     } catch (error) {
@@ -1432,10 +1571,16 @@ export async function installLatestVersion({
   const isManaged = installContext.method === "managed" && Boolean(installContext.managed_root);
   let releaseLock = true;
   let serviceStoppedBeforeInstall = false;
-  let stagingDir = null;
   let activity = { daemon_running: false, active: false, reason: null };
   let forcedStop = null;
   try {
+    if (automatic && isServiceStoppedByUser(stateDir)) {
+      return { updated: false, reason: "service_stopped_by_user", status: checked };
+    }
+    if (stagedOnly && (readUpdateState(stateDir).staged_version !== targetVersion
+      || !isManaged || !isValidSlotDir(managedLayout(installContext.managed_root).slotDir(targetVersion)))) {
+      return { updated: false, reason: "staged_update_unavailable", status: checked };
+    }
     activity = await inspectUpdateActivity({ stateDir, fetchFn, includeDetails: true });
     if (activity.active) {
       if (!force) {
@@ -1475,67 +1620,21 @@ export async function installLatestVersion({
     let previousSlotVersion = null;
     let integrityRepaired = false;
     if (isManaged) {
-      // Managed immutable versioned slots: install into an isolated staging
-      // directory without touching the live version or stopping the daemon.
-      // Ctrl+C cancels cleanly and removes the staging directory with zero
-      // impact on the active CLI binary or running background service.
-      cleanupStaleStagingDirs(installContext.managed_root);
-      stagingDir = createStagingDir(installContext.managed_root, targetVersion);
-      lock.setPhase("staging");
-      const stagingArgs = [
-        "install",
-        "--prefix",
-        stagingDir,
-        "--no-audit",
-        "--no-fund",
-        "--no-save",
-        "--include=optional",
-        `@originrouter/cli@${targetVersion}`,
-      ];
-      const stagingEnv = buildUpdateInstallerEnv(process.env, {
-        clearNpmPrefix: true,
-        currentPlatform,
-      });
-      await runInstallerWithRetry(installContext.command, stagingArgs, {
-        spawnFn,
-        env: stagingEnv,
-        timeoutMs: installerTimeoutMs,
-        killGraceMs: installerKillGraceMs,
-        forceKillWaitMs: installerForceKillWaitMs,
-        onSpawn: (child) => lock.setInstallerPid(child?.pid),
-        progressLabel: `Staging @originrouter/cli@${targetVersion} into isolated slot`,
-        progressStream,
-        signalTarget,
-        interruptMode: "immediate",
-      });
-      lock.setPhase("verifying");
-      const stagedPkgRoot = join(stagingDir, "node_modules", "@originrouter", "cli");
-      const healResult = await healMissingPlatformPackages({
-        packageRoot: stagedPkgRoot,
-        prefixDir: stagingDir,
-        command: installContext.command,
-        currentPlatform,
-        env: stagingEnv,
-        spawnFn,
-        integrityCheckFn,
-        timeoutMs: installerTimeoutMs,
-        killGraceMs: installerKillGraceMs,
-        forceKillWaitMs: installerForceKillWaitMs,
-        onSpawn: (child) => lock.setInstallerPid(child?.pid),
-        progressStream,
-        signalTarget,
-      });
-      integrityRepaired = healResult.healed;
-      const committed = commitStagedSlot(installContext.managed_root, stagingDir, {
-        expectedVersion: targetVersion,
+      const staged = stagedOnly ? { version: targetVersion, integrity_repaired: false }
+        : await prepareManagedSlot({
+            stateDir, config, installContext, targetVersion, lock, spawnFn, currentPlatform,
+            smokeTestFn, integrityCheckFn, installerTimeoutMs, installerKillGraceMs,
+            installerForceKillWaitMs, progressStream, signalTarget, repair: effectiveRepair,
+          });
+      lock.setPhase("activating");
+      const switched = switchManagedSlot(installContext.managed_root, staged.version, {
         platformName: currentPlatform,
-        currentRunningVersion: VERSION,
-        smokeTestFn,
-        integrityCheckFn,
+        pendingVerification: true,
       });
-      stagingDir = null;
-      installedVersion = committed.version;
-      previousSlotVersion = committed.previous_version;
+      integrityRepaired = staged.integrity_repaired;
+      installedVersion = switched.version;
+      previousSlotVersion = switched.previous_version;
+      pruneManagedSlots(installContext.managed_root, { keepVersions: [VERSION] });
     } else {
       const installArgs = installContext.args.map((arg) =>
         arg === "@originrouter/cli@latest" ? `@originrouter/cli@${targetVersion}` : arg);
@@ -1655,8 +1754,17 @@ export async function installLatestVersion({
           .map((item) => ({ ...item, error: reasonText })),
       };
     }
+    const currentState = readUpdateState(stateDir);
+    const rolledBack = isManaged && readActiveManagedState(installContext.managed_root)?.rolled_back_from === installedVersion;
+    if (rolledBack) {
+      return { updated: false, reason: "auto_rolled_back", status: cachedUpdateStatus({ stateDir, config, installContext }) };
+    }
     const state = writeUpdateState(stateDir, {
-      latest_version: checked.latest_version,
+      ...(isManaged ? { staged_version: null, staged_at: null, staged_channel: null } : {}),
+      ...(automatic ? {} : {
+        failed_versions: (Array.isArray(currentState.failed_versions) ? currentState.failed_versions : [])
+          .filter((version) => version !== installedVersion),
+      }),
       target_version: null,
       last_result: service_restart_error ? "service_refresh_failed" : "updated",
       last_error: service_restart_error,
@@ -1700,10 +1808,6 @@ export async function installLatestVersion({
     };
   } catch (error) {
     if (error?.keep_update_lock) releaseLock = false;
-    if (stagingDir) {
-      removeDirBestEffort(stagingDir);
-      stagingDir = null;
-    }
     if (serviceStoppedBeforeInstall && activity.daemon_running) {
       // Best-effort restore of the previously running Windows service so an
       // interrupted or failed install does not leave the daemon permanently off.
@@ -1724,7 +1828,6 @@ export async function installLatestVersion({
     });
     throw error;
   } finally {
-    if (stagingDir) removeDirBestEffort(stagingDir);
     if (releaseLock) lock.release();
   }
 }

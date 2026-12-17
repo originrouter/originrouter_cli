@@ -103,6 +103,8 @@ export function readActiveManagedState(managedRoot) {
       ? data.previous_version.trim()
       : null,
     updated_at: typeof data.updated_at === "string" ? data.updated_at : null,
+    pending_verification: data.pending_verification ?? null,
+    ...(data.rolled_back_from ? { rolled_back_from: data.rolled_back_from } : {}),
   };
 }
 
@@ -112,9 +114,18 @@ export function writeActiveManagedState(managedRoot, state) {
     version: state.version || null,
     previous_version: state.previous_version || null,
     updated_at: state.updated_at || new Date().toISOString(),
+    pending_verification: state.pending_verification ?? null,
+    ...(state.rolled_back_from ? { rolled_back_from: state.rolled_back_from } : {}),
   };
   atomicWriteFile(layout.activeFilePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o644 });
   return payload;
+}
+
+export function confirmActiveManagedVersionVerified(managedRoot, runningVersion) {
+  const active = readActiveManagedState(managedRoot);
+  if (active?.version !== runningVersion || active.pending_verification?.version !== runningVersion) return false;
+  writeActiveManagedState(managedRoot, { ...active, pending_verification: null });
+  return true;
 }
 
 export function listInstalledManagedVersions(managedRoot) {
@@ -166,10 +177,15 @@ export function readActiveManagedVersion(managedRoot) {
 }
 
 export function renderLauncherSource() {
-  return `#!/usr/bin/env node
+  return String.raw`#!/usr/bin/env node
 "use strict";
 
-const { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } = require("node:fs");
+const {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
+  renameSync, symlinkSync, unlinkSync, writeFileSync,
+} = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { homedir } = require("node:os");
 const { dirname, isAbsolute, join, resolve } = require("node:path");
 const { pathToFileURL } = require("node:url");
 
@@ -186,6 +202,73 @@ function readJson(path) {
   } catch {
     return null;
   }
+}
+
+function writeJson(path, data, mode) {
+  const temp = path + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp";
+  try {
+    writeFileSync(temp, JSON.stringify(data, null, 2) + "\n", { mode, flag: "wx" });
+    renameSync(temp, path);
+  } finally {
+    try { unlinkSync(temp); } catch {}
+  }
+}
+
+function restoreCurrentLink(version) {
+  if (process.platform === "win32") return;
+  const current = join(MANAGED_ROOT, "current");
+  const temp = current + "." + process.pid + "." + randomBytes(4).toString("hex");
+  try {
+    symlinkSync(join("versions", version), temp);
+    renameSync(temp, current);
+  } finally {
+    try { unlinkSync(temp); } catch {}
+  }
+}
+
+function guardDaemonStart() {
+  if (process.argv[2] !== "daemon" || (process.argv[3] && !process.argv[3].startsWith("-"))) return;
+  try {
+    const pointerPath = join(MANAGED_ROOT, "active-version.json");
+    const active = readJson(pointerPath);
+    const pending = active?.pending_verification;
+    if (!pending || pending.version !== active.version) return;
+    const attempts = Number(pending.attempts || 0);
+    const maxAttempts = Number(pending.max_attempts || 2);
+    const previous = pending.previous_version;
+    const validVersion = /^v?[0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/;
+    if (attempts < maxAttempts || !validVersion.test(previous ?? "")
+      || !existsSync(entryForSlot(join(VERSIONS_DIR, previous)))) {
+      writeJson(pointerPath, { ...active, pending_verification: { ...pending, attempts: attempts + 1 } }, 0o644);
+      return;
+    }
+
+    const bad = active.version;
+    writeJson(pointerPath, {
+      version: previous, previous_version: null, updated_at: new Date().toISOString(),
+      pending_verification: null, rolled_back_from: bad,
+    }, 0o644);
+    try { restoreCurrentLink(previous); } catch {}
+
+    try {
+      const homeArg = process.argv.indexOf("--originrouter-service-home");
+      const stateDir = (homeArg >= 0 && process.argv[homeArg + 1])
+        || process.env.ORIGINROUTER_HOME || join(homedir(), ".originrouter");
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const statePath = join(stateDir, "update-state.json");
+      const state = readJson(statePath) || {};
+      const failed = Array.isArray(state.failed_versions) ? state.failed_versions : [];
+      writeJson(statePath, {
+        ...state,
+        failed_versions: [...failed.filter((version) => version !== bad), bad].slice(-10),
+        last_result: "auto_rolled_back",
+        last_error: "Version " + bad + " failed startup health verification and was rolled back to " + previous + ".",
+        installed_version: previous, previous_version: null, rolled_back_from: bad,
+        staged_version: null, staged_at: null, target_version: null,
+      }, 0o600);
+    } catch {}
+    console.error("[launcher] auto-rolled back " + bad + " -> " + previous);
+  } catch {}
 }
 
 function resolveCandidateEntries() {
@@ -228,6 +311,7 @@ function resolveCandidateEntries() {
 }
 
 (async () => {
+  guardDaemonStart();
   const candidates = resolveCandidateEntries();
   if (candidates.length === 0) {
     console.error("OriginRouter installation is incomplete: no installed version found in " + VERSIONS_DIR);
@@ -403,6 +487,8 @@ export function verifyStagedSlot(stagingDir, {
 
 export function switchManagedSlot(managedRoot, targetVersion, {
   platformName = process.platform,
+  pendingVerification = false,
+  maxAttempts = 2,
 } = {}) {
   const layout = managedLayout(managedRoot);
   const targetSlotDir = layout.slotDir(targetVersion);
@@ -434,6 +520,12 @@ export function switchManagedSlot(managedRoot, targetVersion, {
   const nextState = writeActiveManagedState(managedRoot, {
     version: targetVersion,
     previous_version: previousVersion,
+    pending_verification: pendingVerification && previousVersion && isValidSlotDir(layout.slotDir(previousVersion))
+      ? {
+          version: targetVersion, previous_version: previousVersion,
+          attempts: 0, max_attempts: maxAttempts, activated_at: new Date().toISOString(),
+        }
+      : null,
   });
 
   return {
@@ -474,6 +566,7 @@ export function commitStagedSlot(managedRoot, stagingDir, {
   platformName = process.platform,
   archName = process.arch,
   currentRunningVersion = null,
+  activate = true,
   execPath = process.execPath,
   timeoutMs = 15_000,
   smokeTestFn = defaultSmokeTestSlot,
@@ -496,6 +589,11 @@ export function commitStagedSlot(managedRoot, stagingDir, {
     allowFallbackClaude,
     integrityCheckFn,
   });
+  if (!activate && expectedVersion && compareSemver(verified.version, expectedVersion) !== 0) {
+    const error = new Error(`Staged OriginRouter CLI ${verified.version} did not match ${expectedVersion}.`);
+    error.code = "UPDATE_POST_INSTALL_VERSION_MISMATCH";
+    throw error;
+  }
   const targetSlotDir = layout.slotDir(verified.version);
   let replacedBackup = null;
   if (existsSync(targetSlotDir)) {
@@ -512,6 +610,11 @@ export function commitStagedSlot(managedRoot, stagingDir, {
       try { renameSync(replacedBackup, targetSlotDir); } catch {}
     }
     throw error;
+  }
+
+  if (!activate) {
+    if (replacedBackup) removeDirBestEffort(replacedBackup);
+    return { version: verified.version, slot_dir: targetSlotDir, package_root: layout.slotPackageRoot(verified.version) };
   }
 
   let switched;
