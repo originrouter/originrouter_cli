@@ -1,0 +1,260 @@
+import { homedir } from "node:os";
+import { dirname } from "node:path";
+import { z } from "zod";
+import { authorizedWorkspace, contextError } from "../context/staticScanner.js";
+import { redactText, secretValues } from "../context/tokenEstimator.js";
+import { claudeAdapter } from "./claudeAdapter.js";
+import { codexAdapter } from "./codexAdapter.js";
+import { agyAdapter } from "./agyAdapter.js";
+import { DisabledExtensionStore } from "./disabledStore.js";
+import { digest } from "./nativeConfig.js";
+import { probeMcp } from "./mcpProber.js";
+
+const adapters = [claudeAdapter, codexAdapter, agyAdapter];
+const harnesses = adapters.map((adapter) => adapter.name);
+const managedMcp = new Set(["originrouter", "originrouter_device", "originrouter_native_device", "originrouter_collab"]);
+const validName = /^[\w][\w.-]{0,95}$/;
+const str = z.string().max(4096);
+const keyValues = z.record(z.string().min(1).max(191), str);
+const inputSchema = z.object({
+  command: str.optional(),
+  args: z.array(str).max(128).optional(),
+  cwd: str.optional(),
+  url: z.url({ protocol: /^https?$/ }).max(4096).optional(),
+  env: keyValues.optional(),
+  headers: keyValues.optional(),
+  type: z.enum(["stdio", "http", "sse"]).optional(),
+}).strict().refine((data) => Boolean(data.command?.trim()) !== Boolean(data.url) &&
+  (data.type == null || (data.type === "stdio") === !data.url));
+
+function nameOf(name) {
+  if (typeof name !== "string" || !validName.test(name) ||
+      ["__proto__", "constructor", "prototype"].includes(name)) throw contextError(400, "invalid_mcp_name");
+  if (managedMcp.has(name)) throw contextError(403, "managed_mcp");
+  return name;
+}
+
+function scopeOf(scope) {
+  if (scope !== undefined && scope !== "user" && scope !== "project") throw contextError(400, "invalid_extension_scope");
+  return scope || "user";
+}
+
+function targetNames(targets) {
+  if (!Array.isArray(targets) || !targets.length || targets.some((name) => !harnesses.includes(name))) {
+    throw contextError(400, "invalid_mcp_targets");
+  }
+  return [...new Set(targets)];
+}
+
+function canonical(config) {
+  return { command: config.command || null, args: config.args || [], cwd: config.cwd || null,
+    url: config.url || config.httpUrl || null, headers: config.headers || config.http_headers || {},
+    type: config.type === "sse" ? "sse" : config.url || config.httpUrl ? "http" : "stdio", env: config.env || {} };
+}
+
+function adapted(config, harness) {
+  const value = canonical(config);
+  if (harness === "codex") {
+    if (value.type === "sse") throw contextError(400, "codex_sse_unsupported");
+    return value.url ? { url: value.url, http_headers: value.headers, enabled: true }
+      : { command: value.command, args: value.args, env: value.env, ...(value.cwd ? { cwd: value.cwd } : {}), enabled: true };
+  }
+  if (value.type === "http" && harness === "agy") return { httpUrl: value.url, headers: value.headers };
+  return value.url ? { type: value.type, url: value.url, headers: value.headers }
+    : { command: value.command, args: value.args, env: value.env, ...(value.cwd ? { cwd: value.cwd } : {}) };
+}
+
+function publicEntry(config) {
+  const value = canonical(config);
+  const credentials = new Set([
+    ...secretValues(process.env), ...secretValues(config),
+    ...Object.values(value.env).filter((value) => typeof value === "string" && value.length >= 4),
+    ...Object.values(value.headers).filter((value) => typeof value === "string" && value.length >= 4),
+  ]);
+  const redact = (value) => redactText(value, credentials);
+  let url = null;
+  if (value.url) {
+    try {
+      const parsed = new URL(value.url);
+      // Query strings, fragments and userinfo can contain bearer material.
+      url = redact(parsed.origin + parsed.pathname);
+    } catch {
+      url = null;
+    }
+  }
+  return { transport: value.type, command: value.command ? redact(value.command) : null,
+    args: value.args.map(redact), url,
+    envKeys: Object.keys(value.env), maskedEnv: Object.fromEntries(Object.keys(value.env).map((key) => [key, "••••"])),
+  };
+}
+
+export class ExtensionService {
+  constructor({ stateDir, catalog, deviceId, home = homedir(), probe = probeMcp } = {}) {
+    this.home = home;
+    this.catalog = catalog;
+    this.deviceId = deviceId;
+    this.store = new DisabledExtensionStore(stateDir);
+    this.probe = probe;
+    this.tail = Promise.resolve();
+    this.probes = new Map();
+  }
+
+  paths(workspacePath) {
+    return authorizedWorkspace(this.catalog, this.deviceId, workspacePath)
+      .then((workspace) => ({ home: this.home, workspace }));
+  }
+
+  mcpState(paths) {
+    const groups = new Map();
+    const add = (scope, name, harness, config, disabled, archived) => {
+      const key = JSON.stringify([scope, name]);
+      if (!groups.has(key)) groups.set(key, { name, scope, rows: new Map() });
+      const group = groups.get(key);
+      if (!group.rows.has(harness) || !archived) group.rows.set(harness, { config, disabled, archived });
+    };
+    for (const scope of paths.workspace ? ["user", "project"] : ["user"]) {
+      for (const adapter of adapters) {
+        for (const { name, config } of adapter.list(scope, paths)) {
+          add(scope, name, adapter.name, config, config.enabled === false, false);
+        }
+      }
+      for (const row of this.store.get("mcp")) {
+        if (row.scope === scope && (row.workspace || "") === (scope === "project" ? paths.workspace : "")) {
+          add(scope, row.name, row.harness, row.config, true, true);
+        }
+      }
+    }
+    return [...groups.values()];
+  }
+
+  mcpPublic(group, paths) {
+    const { rows, name, scope } = group;
+    const first = [...rows.values()].find(({ disabled }) => !disabled) || rows.values().next().value;
+    return {
+      ...publicEntry(first.config), name, scope,
+      originrouterManaged: managedMcp.has(name),
+      conflict: new Set([...rows.values()].map(({ config }) => {
+        const { command, url } = canonical(config);
+        return JSON.stringify([command, url]);
+      })).size > 1,
+      targets: Object.fromEntries(harnesses.map((harness) => [harness, !rows.has(harness) ? "absent"
+        : rows.get(harness).disabled ? "disabled" : "enabled"])),
+      targetDefinitions: Object.fromEntries([...rows].map(([harness, row]) => [harness, publicEntry(row.config)])),
+      revision: digest([...rows].map(([harness, { config, disabled }]) => [harness, config, disabled])),
+      ...(this.probes.get(JSON.stringify([paths.workspace, scope, name])) || {}),
+    };
+  }
+
+  inventory(paths) {
+    return { schemaVersion: 1, mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)) };
+  }
+
+  mutation(operation) {
+    const result = this.tail.then(operation);
+    this.tail = result.catch(() => {});
+    return result;
+  }
+
+  async handle(action, input = {}, { remote = false } = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw contextError(400, "invalid_extension_request");
+    const paths = await this.paths(input.workspacePath);
+    if (action === "inventory") return this.inventory(paths);
+    if (!action.startsWith("mcp.")) throw contextError(404, "unsupported");
+    const name = nameOf(input.name);
+    const scope = scopeOf(input.scope);
+    if (scope === "project" && !paths.workspace) throw contextError(403, "context_path_forbidden");
+    if (action === "mcp.test") {
+      const group = this.mcpState(paths).find((row) => row.name === name && row.scope === scope);
+      const harness = input.harness ?? [...group?.rows || []].find(([, row]) => !row.disabled)?.[0];
+      const row = group?.rows.get(harness);
+      if (!row) throw contextError(404, "mcp_not_found");
+      const adapter = adapters.find((value) => value.name === harness);
+      const config = row.config;
+      const result = await this.probe(config, { cwd: scope === "project" ? paths.workspace : dirname(adapter.configPath(scope, paths)) });
+      const key = JSON.stringify([paths.workspace, scope, name]);
+      this.probes.delete(key);
+      this.probes.set(key, { toolCount: result.toolCount, estimatedTokens: result.estimatedTokens });
+      if (this.probes.size > 128) this.probes.delete(this.probes.keys().next().value);
+      return result;
+    }
+    return this.mutation(() => {
+      const group = this.mcpState(paths).find((row) => row.name === name && row.scope === scope);
+      if (input.revision && (!group || this.mcpPublic(group, paths).revision !== input.revision)) {
+        throw contextError(409, "extensions_conflict");
+      }
+      const archiveKey = (harness) => JSON.stringify([scope, scope === "project" ? paths.workspace : "", name, harness]);
+      if (action === "mcp.upsert") {
+        if (remote) throw contextError(403, "direct_required");
+        const definition = inputSchema.safeParse(input.definition);
+        if (!definition.success) throw contextError(400, "invalid_mcp_definition");
+        const targets = targetNames(input.targets);
+        if (group && !input.revision && targets.some((harness) => group.rows.has(harness))) {
+          throw contextError(409, "extensions_conflict");
+        }
+        const updates = targets.map((harness) => {
+          const previous = group?.rows.get(harness)?.config;
+          const keep = previous ? canonical(previous) : {};
+          const merged = { ...keep, ...definition.data };
+          if (definition.data.command) merged.url = null;
+          if (definition.data.url) merged.command = null;
+          return [harness, adapted(merged, harness)];
+        });
+        for (const [harness, config] of updates) {
+          adapters.find((adapter) => adapter.name === harness).write(scope, paths, name, config);
+          this.store.update("mcp", archiveKey(harness), null);
+        }
+      } else if (action === "mcp.target") {
+        const [harness] = targetNames([input.harness]);
+        const adapter = adapters.find((row) => row.name === harness);
+        const row = group?.rows.get(harness);
+        if (!group) throw contextError(404, "mcp_not_found");
+        if (typeof input.enabled !== "boolean") throw contextError(400, "invalid_mcp_target");
+        if (!input.enabled) {
+          if (row && !row.disabled) {
+            if (harness === "codex") {
+              adapter.write(scope, paths, name, { ...row.config, enabled: false });
+            } else {
+              this.store.update("mcp", archiveKey(harness), { name, harness, scope,
+                workspace: scope === "project" ? paths.workspace : "", config: row.config });
+              adapter.write(scope, paths, name, null);
+            }
+          }
+        } else if (!row || row.disabled || input.sourceHarness && input.sourceHarness !== harness) {
+          if (this.mcpPublic(group, paths).conflict && !input.sourceHarness) throw contextError(409, "mcp_source_required");
+          const source = input.sourceHarness ? group.rows.get(input.sourceHarness) :
+            row || [...group.rows.values()].find((item) => !item.disabled) || group.rows.values().next().value;
+          if (!source) throw contextError(400, "invalid_mcp_source");
+          const config = source === row ? (harness === "codex" ? { ...row.config, enabled: true } : row.config)
+            : adapted(source.config, harness);
+          adapter.write(scope, paths, name, config);
+          this.store.update("mcp", archiveKey(harness), null);
+        }
+      } else if (action === "mcp.delete") {
+        if (remote) throw contextError(403, "direct_required");
+        for (const harness of targetNames(input.targets)) {
+          if (!group?.rows.has(harness)) continue;
+          adapters.find((row) => row.name === harness).write(scope, paths, name, null);
+          this.store.update("mcp", archiveKey(harness), null);
+        }
+      } else {
+        throw contextError(404, "unsupported");
+      }
+      this.probes.delete(JSON.stringify([paths.workspace, scope, name]));
+      return this.inventory(paths);
+    });
+  }
+}
+
+export function extensionHttpAction(method, pathname) {
+  const base = "/agent/local/extensions/";
+  if (!pathname.startsWith(base)) return null;
+  const path = pathname.slice(base.length);
+  if (method === "GET" && path === "inventory") return { action: "inventory" };
+  if (method === "POST" && path === "mcp") return { action: "mcp.upsert" };
+  const match = /^mcp\/([^/]+)(?:\/(target|test))?$/.exec(path);
+  if (!match) return null;
+  const actions = { "PUT:": "mcp.upsert", "DELETE:": "mcp.delete",
+    "PATCH:target": "mcp.target", "POST:test": "mcp.test" };
+  const action = actions[method + ":" + (match[2] || "")];
+  return action ? { action, name: decodeURIComponent(match[1]) } : null;
+}

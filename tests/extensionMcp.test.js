@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { test } from "node:test";
+import { ExtensionService } from "../src/extensions/extensionService.js";
+import { patchCodexMcp } from "../src/extensions/codexAdapter.js";
+import { probeMcp } from "../src/extensions/mcpProber.js";
+import { parse } from "smol-toml";
+
+test("Codex target edits preserve the remainder of config.toml and comments", () => {
+  const before = "# Device setup\n[model_providers.custom]\nbase_url = \"https://example.org\"\n# Local note\n";
+  const original = before + '[mcp_servers.example]\ncommand = "node" # Keep me\nargs = ["tool"]\n[mcp_servers.example.env]\nTOKEN = "hidden"\n';
+  const disabled = patchCodexMcp(original, "example", { ...parse(original).mcp_servers.example, enabled: false });
+  assert.ok(disabled.startsWith(before));
+  assert.ok(disabled.includes('# Keep me'));
+  assert.equal(parse(disabled).mcp_servers.example.enabled, false);
+  const restored = patchCodexMcp(disabled, "example", { ...parse(disabled).mcp_servers.example, enabled: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(parse(restored).mcp_servers.example)), { command: "node", args: ["tool"], enabled: true, env: { TOKEN: "hidden" } });
+});
+
+test("native soft disable preserves secrets, supports cross-Harness sync, and masks preview values", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "extension-mcp-")));
+  try {
+    const home = join(root, "home");
+    const claude = join(home, ".claude.json");
+    const original = { command: "node", args: ["server.mjs"], env: {
+      DATABASE_URL: "postgres://test:secret@localhost/db", OPENAI_API_KEY: "never-return-this",
+    } };
+    await mkdir(dirname(claude), { recursive: true });
+    await writeFile(claude, JSON.stringify({ sibling: true, mcpServers: { sample: original } }));
+    const service = new ExtensionService({ home, stateDir: join(root, "state") });
+    const execute = (action, values, opts) => service.handle(action, { name: "sample", ...values }, opts);
+    let { mcp } = await execute("inventory");
+    assert.equal(mcp[0].targets.claude, "enabled");
+    assert.ok(!JSON.stringify(mcp).includes("never-return-this"));
+    ({ mcp } = await execute("mcp.target", { harness: "claude", enabled: false, revision: mcp[0].revision }));
+    assert.equal(mcp[0].targets.claude, "disabled");
+    assert.deepEqual(JSON.parse(await readFile(claude, "utf8")), { sibling: true, mcpServers: {} });
+    ({ mcp } = await execute("mcp.target", { harness: "codex", enabled: true, revision: mcp[0].revision }, { remote: true }));
+    assert.equal(mcp[0].targets.codex, "enabled");
+    assert.deepEqual({ ...parse(await readFile(join(home, ".codex", "config.toml"), "utf8")).mcp_servers.sample.env }, original.env);
+    await execute("mcp.target", { harness: "claude", enabled: true, revision: mcp[0].revision });
+    assert.deepEqual(JSON.parse(await readFile(claude, "utf8")).mcpServers.sample, original);
+    await assert.rejects(execute("mcp.upsert", { targets: ["claude"], definition: original }, { remote: true }),
+      { code: "direct_required" });
+    await assert.rejects(service.handle("mcp.delete", { name: "originrouter_device", targets: ["claude"] }), { statusCode: 403 });
+    await assert.rejects(execute("mcp.target", { harness: "codex", enabled: false, revision: "stale" }), { statusCode: 409 });
+    assert.ok(await readFile(`${claude}.bak`, "utf8"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("probe times out and closes stdio without exposing a child error", async () => {
+  const result = await probeMcp({ command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, { timeoutMs: 100 });
+  assert.equal(result.error, "probe_timeout");
+  assert.ok(result.latencyMs < 500);
+});

@@ -1,3 +1,4 @@
+import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
 import { readContextFile } from "../context/staticScanner.js";
 import { agyPromptContent } from "../adapters/agy/acpContent.js";
@@ -68,6 +69,22 @@ export class ExternalAgentRelayRouter {
         targetDeviceId: payload.__originrouterSourceDeviceId,
       }, { replySessionId });
     };
+
+    if (extensionBridgeTypes.includes(payload.type) && !payload.type.endsWith(".result")) {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (!this.extensionService) throw Object.assign(new Error(), { code: "unsupported", statusCode: 404 });
+        const { type, ...input } = payload;
+        result.data = await this.extensionService.handle(type.slice("local_control.extensions.".length), input, { remote: true });
+        result.ok = true;
+      } catch (error) {
+        result.error = error.statusCode ? error.code : "extension_operation_failed";
+      }
+      await reply("local_control.extensions.result", result);
+      return true;
+    }
 
     if (payload.type === "local_control.injections.get" || payload.type === "local_control.injections.set") {
       if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||

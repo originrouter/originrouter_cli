@@ -1,3 +1,4 @@
+import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
 import {
   DeviceE2eeGroupSession,
   DeviceE2eeSession,
@@ -44,6 +45,7 @@ const WORKSPACE_REPLIES = new Map([
 ]);
 
 export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
+  ...extensionBridgeTypes,
   "agent.control.subscribe",
   "agent.interactions.snapshot.request",
   "agent.interactions.snapshot",

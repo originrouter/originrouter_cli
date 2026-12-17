@@ -76,6 +76,7 @@ import { buildAuditEvidenceBundle } from "../inquiry/auditEvidenceAdapter.js";
 import { AiAuditQueryPlanner } from "../runtime/aiAuditQueryPlanner.js";
 import { AgentBudgetStore } from "../agent/agentBudgetStore.js";
 import { CollaborationStore } from "../collaboration/collaborationStore.js";
+import { extensionHttpAction } from "../extensions/extensionService.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
 import { readContextFile } from "../context/staticScanner.js";
 import { saveProxySnapshot } from "../context/proxyPayloadTap.js";
@@ -355,6 +356,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     agentBudgetStore,
     usageIndexer: ctx.usageIndexer || null,
     injectionService: ctx.injectionService || null,
+    extensionService: ctx.extensionService || null,
     runtimeTaskStore: ctx.runtimeTaskStore || null,
     runtimeSupervisor: ctx.runtimeSupervisor || null,
     scheduledTaskScheduler: ctx.scheduledTaskScheduler || null,
@@ -1742,6 +1744,23 @@ async function dispatch(ctx, req, res) {
       }
     }
 
+    if (pathname.startsWith("/agent/local/extensions/") && ctx.extensionService) {
+      try {
+        const target = extensionHttpAction(req.method, pathname);
+        if (!target) return sendError(res, 404, "Extension operation unavailable");
+        const query = Object.fromEntries(url.searchParams);
+        const body = req.method === "GET" ? {} : await readJsonBody(req).catch(() => null);
+        if (!body) return sendError(res, 400, "Invalid extension request");
+        const result = await ctx.extensionService.handle(target.action, {
+          ...query, ...body, ...(target.name == null ? {} : { name: target.name }),
+        });
+        return sendOk(res, result);
+      } catch (error) {
+        return sendError(res, error.statusCode || 500, "Extension operation failed", {
+          reason: error.statusCode ? error.code : "extension_operation_failed",
+        });
+      }
+    }
     if (pathname === "/agent/local/injections" && ctx.injectionService) {
       try {
         if (req.method === "GET") return sendOk(res, await ctx.injectionService.get());
