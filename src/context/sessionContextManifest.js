@@ -77,7 +77,6 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
   } catch (error) {
     throw contextError(error.code === "agent_conversation_deleted" ? 410 : 404, "context_unavailable");
   }
-  if (session.sessionKind === "collaboration") throw contextError(409, "collaboration_session_only");
   const runtime = normalizeRuntime(session.agent);
   const workspacePath = session.cwd || "";
   const inventory = await scanner(runtime, workspacePath, { home });

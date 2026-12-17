@@ -22,8 +22,19 @@ test("Direct API serves the sanitized snapshot and applies the same authorizatio
     await Promise.all([mkdir(workspace), mkdir(home)]);
     await writeFile(join(workspace, "AGENTS.md"), "# Instructions");
     const session = { agent: "codex", cwd: workspace, deviceId: "device", sessionId: "session" };
-    const registry = { require: () => session, has: (id) => id === session.sessionId,
-      isCollaborationSession: () => false };
+    const worker = { ...session, sessionId: "worker", sessionKind: "collaboration" };
+    const sessions = new Map([session, worker].map((row) => [row.sessionId, row]));
+    const registry = {
+      require: (id) => {
+        const row = sessions.get(id);
+        if (!row) throw new Error("unknown session");
+        return row;
+      },
+      has: (id) => sessions.has(id),
+      isCollaborationSession: (id) => sessions.get(id)?.sessionKind === "collaboration",
+    };
+    const collaborationInjection = (manifest) => manifest.originrouterInjections
+      .find(({ id }) => id === "mcp.originrouter_collab").active;
     const agentCatalog = { getRegisteredWorkspaceWithoutFilesystem: (path) =>
       path === workspace ? { canonical_path: workspace } : null };
     const extensionService = new ExtensionService({ stateDir, home, catalog: agentCatalog, deviceId: "device" });
@@ -51,6 +62,15 @@ test("Direct API serves the sanitized snapshot and applies the same authorizatio
     assert.equal(context.wirePayloadPreview.messageCount, 1);
     assert.ok(!JSON.stringify(context).includes("example-unstructured-secret"));
     assert.ok(!JSON.stringify(context).includes("user payload"));
+    assert.equal(collaborationInjection(context), false);
+    const workerPath = "/agent/local/sessions/worker";
+    assert.equal((await fetch(base + workerPath + "/context")).status, 401);
+    const workerContextResponse = await request(workerPath + "/context");
+    assert.equal(workerContextResponse.status, 200);
+    assert.equal(collaborationInjection(await workerContextResponse.json()), true);
+    const workerCommand = await request(workerPath + "/command", { method: "POST" });
+    assert.equal(workerCommand.status, 409);
+    assert.equal((await workerCommand.json()).reason, "collaboration_session_only");
     for (const path of ["../../etc/passwd", "~/.ssh/id_rsa"]) {
       const encoded = encodeURIComponent(path);
       assert.equal((await request(`/agent/local/context/file?path=${encoded}`)).status, 403);
@@ -74,6 +94,11 @@ test("Direct API serves the sanitized snapshot and applies the same authorizatio
     assert.equal(replies[0][2].replySessionId, "pairwise");
     await router.handle({ ...e2ee, type: "local_control.extensions.rules.set", path: join(workspace, "AGENTS.md"), workspacePath: workspace });
     assert.equal(replies[1][1].reason, "direct_required");
+    await router.handle({ ...e2ee, type: "agent.context.session.request", sessionId: "worker" });
+    assert.equal(replies[2][0], "agent.context.session.result");
+    assert.equal(replies[2][1].ok, true);
+    assert.equal(replies[2][1].sessionId, "worker");
+    assert.equal(collaborationInjection(replies[2][1].data), true);
   } finally {
     await api?.close();
     await rm(stateDir, { recursive: true, force: true });

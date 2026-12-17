@@ -19,6 +19,39 @@ test("Codex target edits preserve the remainder of config.toml and comments", ()
   assert.deepEqual(JSON.parse(JSON.stringify(parse(restored).mcp_servers.example)), { command: "node", args: ["tool"], enabled: true, env: { TOKEN: "hidden" } });
 });
 
+test("Codex rewrites preserve comments and ignore markers inside TOML strings", () => {
+  const original = [
+    '[mcp_servers.example] # header comment',
+    'command = "before # private-value" # command comment',
+    'args = ["argument # argument-value", \'literal # literal-value\']',
+    'description = """',
+    'enabled = false # multiline-value',
+    '[model_providers.fake]',
+    '""" # multiline end comment',
+    'enabled = true # toggle comment',
+    '[model_providers.real] # unrelated comment',
+    'name = "Keep this unchanged"',
+    '',
+  ].join("\r\n");
+  const current = parse(original).mcp_servers.example;
+  const disabled = patchCodexMcp(original, "example", { ...current, enabled: false });
+  assert.equal(parse(disabled).mcp_servers.example.enabled, false);
+  assert.equal(parse(disabled).mcp_servers.example.description, current.description);
+  assert.ok(disabled.includes("enabled = false # toggle comment"));
+
+  for (const replacement of [null, { command: "after" }]) {
+    const rewritten = patchCodexMcp(original, "example", replacement);
+    assert.equal(parse(rewritten).mcp_servers?.example?.command, replacement?.command);
+    for (const comment of ["header comment", "command comment", "multiline end comment", "toggle comment"]) {
+      assert.ok(rewritten.includes(`# ${comment}\r\n`));
+    }
+    for (const value of ["private-value", "argument-value", "literal-value", "multiline-value", "model_providers.fake"]) {
+      assert.ok(!rewritten.includes(value));
+    }
+    assert.ok(rewritten.endsWith('[model_providers.real] # unrelated comment\r\nname = "Keep this unchanged"\r\n'));
+  }
+});
+
 test("native soft disable preserves secrets, supports cross-Harness sync, and masks preview values", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "extension-mcp-")));
   try {

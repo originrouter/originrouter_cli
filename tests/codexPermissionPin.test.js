@@ -143,6 +143,19 @@ for (const method of ["startThread(", "resumeThread("]) {
   }
 }
 
+// The fork and every side turn must carry the same instructions. A turn's
+// collaboration settings replace the previous settings as a unit.
+const sideTurn = sessionSource.slice(
+  sessionSource.indexOf("const startSideTurn ="),
+  sessionSource.indexOf("const openSide ="),
+);
+assert.match(
+  sideTurn,
+  /collaborationMode: buildCodexCollaborationMode\(\s*currentMode, model, sessionEffort, CODEX_SIDE_DEVELOPER_INSTRUCTIONS,?\s*\)/,
+);
+assert.match(sessionSource, /developerInstructions: CODEX_SIDE_DEVELOPER_INSTRUCTIONS/);
+assert.match(sessionSource, /collaborationMode: collaborationModeWithInstructions\(currentMode, model, sessionEffort\)/);
+
 // ---------- the launch-line guard ----------
 
 // Every documented one-flag bypass, in the spelling Codex prints.

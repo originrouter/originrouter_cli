@@ -1317,7 +1317,10 @@ export async function runCodexAppServerSession(rawArgs) {
     const result = await client.startTurn(withCodexTurnPermission({
       threadId: sideThreadId,
       input: textInput(text),
-      collaborationMode: collaborationModeWithInstructions(currentMode, model, sessionEffort),
+      // Codex replaces the collaboration settings on each turn.
+      collaborationMode: buildCodexCollaborationMode(
+        currentMode, model, sessionEffort, CODEX_SIDE_DEVELOPER_INSTRUCTIONS,
+      ),
     }));
     sideTurnId = result?.turn?.id || sideTurnId;
     emitSideEvent({ type: "user.text", provider: "codex", text });

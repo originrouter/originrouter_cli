@@ -17,7 +17,7 @@ function list(scope, paths) {
 }
 
 function tableHeader(line) {
-  const match = /^\s*(\[\[.*\]\]|\[.*\])\s*(?:#.*)?$/.exec(line.trimEnd());
+  const match = /^\s*(\[\[.*\]\]|\[.*\])\s*$/.exec(line.trimEnd());
   if (!match) return null;
   try {
     let next = parse(match[1]);
@@ -34,35 +34,69 @@ function tableHeader(line) {
   }
 }
 
+function* scanTomlLines(document) {
+  let quote = null;
+  let depth = 0;
+  let offset = 0;
+  for (const line of document.match(/[^\n]*\n|[^\n]+$/g) || []) {
+    const topLevel = quote == null && depth === 0;
+    let commentAt = -1;
+    for (let index = 0; index < line.length; index++) {
+      const char = line[index];
+      if (quote) {
+        if (quote[0] === '"' && char === "\\") {
+          index++;
+        } else if (line.startsWith(quote, index)) {
+          index += quote.length - 1;
+          // A closing multiline delimiter can have up to two literal quotes.
+          if (quote.length === 3) {
+            while (line[index + 1] === char) index++;
+          }
+          quote = null;
+        }
+      } else if (char === "#") {
+        commentAt = index;
+        break;
+      } else if (char === '"' || char === "'") {
+        const triple = char.repeat(3);
+        quote = line.startsWith(triple, index) ? triple : char;
+        index += quote.length - 1;
+      } else if (char === "[" || char === "{") {
+        depth++;
+      } else if (char === "]" || char === "}") {
+        depth--;
+      }
+    }
+
+    const code = commentAt < 0 ? line : line.slice(0, commentAt);
+    const header = topLevel ? tableHeader(code) : null;
+    const comment = commentAt < 0 ? null : code.trim() ? line.slice(commentAt) : line;
+    yield { line, offset, topLevel, header, comment };
+    offset += line.length;
+  }
+}
+
 function spans(original, name) {
   const matches = [];
   let block = null;
-  let offset = 0;
-  let quote = null;
-  for (const line of original.match(/[^\n]*\n|[^\n]+$/g) || []) {
-    const header = quote == null ? tableHeader(line) : null;
+  for (const entry of scanTomlLines(original)) {
+    const { line, offset, topLevel, header, comment } = entry;
     if (header) {
       if (block) matches.push({ ...block, end: offset });
-      block = header[0] === "mcp_servers" && header[1] === name ? { start: offset, header } : null;
+      block = header[0] === "mcp_servers" && header[1] === name
+        ? { start: offset, header, comments: [], enabled: null }
+        : null;
     }
-    for (let index = 0; index < line.length; index++) {
-      if (quote) {
-        if (quote.startsWith('"') && line[index] === "\\") { index++; continue; }
-        if (line.startsWith(quote, index)) {
-          index += quote.length - 1;
-          quote = null;
-        }
-      } else {
-        if (line[index] === "#") break;
-        if (line[index] === '"' || line[index] === "'") {
-          quote = line[index].repeat(line.startsWith(line[index].repeat(3), index) ? 3 : 1);
-          index += quote.length - 1;
-        }
-      }
+    if (!block) continue;
+    if (comment != null || (topLevel && !line.trim())) {
+      block.comments.push(comment ?? line);
     }
-    offset += line.length;
+    if (topLevel && block.header.length === 2 &&
+        /^[ \t]*(?:enabled|"enabled"|'enabled')[ \t]*=/.test(line)) {
+      block.enabled = entry;
+    }
   }
-  if (block) matches.push({ ...block, end: offset });
+  if (block) matches.push({ ...block, end: original.length });
   return matches;
 }
 
@@ -81,15 +115,20 @@ export function patchCodexMcp(original, name, config) {
   const blocks = spans(original, name);
   requiresExactTables(previous, name, blocks);
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
-  if (config && previous.mcp_servers?.[name] &&
+  if (typeof config?.enabled === "boolean" && previous.mcp_servers?.[name] &&
       JSON.stringify({ ...previous.mcp_servers[name], enabled: config.enabled }) === JSON.stringify(config)) {
-    const { start, end } = blocks.find(({ header }) => header.length === 2);
-    const table = original.slice(start, end);
-    const enabled = /^([ \t]*enabled[ \t]*=[ \t]*)(?:true|false)([ \t]*(?:#[^\r\n]*)?)(?=\r?$)/m;
+    const { start, enabled } = blocks.find(({ header }) => header.length === 2);
     const value = String(config.enabled);
-    const modified = enabled.test(table) ? table.replace(enabled, (_, prefix, suffix) => prefix + value + suffix)
-      : table.replace(/(\r?\n|$)/, (ending) => `${ending || newline}enabled = ${value}${newline}`);
-    const output = original.slice(0, start) + modified + original.slice(end);
+    let output;
+    if (enabled) {
+      const updated = enabled.line.replace(/^(.*?=[ \t]*)(?:true|false)/, (_match, prefix) => prefix + value);
+      output = original.slice(0, enabled.offset) + updated + original.slice(enabled.offset + enabled.line.length);
+    } else {
+      const headerEnd = original.indexOf("\n", start);
+      const offset = headerEnd < 0 ? original.length : headerEnd + 1;
+      const gap = headerEnd < 0 ? newline : "";
+      output = original.slice(0, offset) + gap + `enabled = ${value}${newline}` + original.slice(offset);
+    }
     parse(output);
     return output;
   }
@@ -104,13 +143,8 @@ export function patchCodexMcp(original, name, config) {
   let offset = 0;
   let output = "";
   for (const block of blocks) {
-    const intactLines = (original.slice(block.start, block.end).match(/[^\n]*\n|[^\n]+$/g) || [])
-      .flatMap((line) => {
-        if (/^[ \t]*(?:#|\r?$)/.test(line.trimEnd())) return [line];
-        const comment = /(?:^|[ \t])(#[^\r\n]*)/.exec(line);
-        return comment ? [comment[1] + newline] : [];
-      });
-    output += original.slice(offset, block.start) + insertion + intactLines.join("");
+    const comments = block.comments.map((line) => line.endsWith("\n") ? line : line + newline);
+    output += original.slice(offset, block.start) + insertion + comments.join("");
     insertion = "";
     offset = block.end;
   }

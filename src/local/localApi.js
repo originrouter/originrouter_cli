@@ -1807,11 +1807,12 @@ async function dispatch(ctx, req, res) {
       if (ctx.agentCatalog?.isDeletedIdentity?.({ sessionId })) {
         return sendError(res, 410, "Agent conversation was deleted", { reason: "agent_conversation_deleted" });
       }
-      // Keep runtime registration, heartbeats, event publication and command
-      // polling intact. Only the collaboration coordinator may enqueue worker
-      // commands; ordinary App routes must not become a second controller.
+      // Workers expose their context through the authenticated read-only API.
+      // The collaboration coordinator remains the sole controller.
+      const contextRead = req.method === "GET" && action === "context";
       if (
-        !["update", "unregister", "events", "commands"].includes(action)
+        !contextRead
+        && !["update", "unregister", "events", "commands"].includes(action)
         && ctx.externalAgentRegistry.isCollaborationSession(sessionId)
       ) {
         return sendError(res, 409, "Use the collaboration session to access this Agent.", {
@@ -1819,7 +1820,7 @@ async function dispatch(ctx, req, res) {
         });
       }
       try {
-        if (req.method === "GET" && action === "context") {
+        if (contextRead) {
           try {
             const data = await buildSessionContextManifest(ctx.externalAgentRegistry, sessionId, { deviceId: ctx.deviceId });
             return sendOk(res, data);
