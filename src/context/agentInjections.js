@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { readConfig, writeConfig } from "../persistence/state.js";
+import { join } from "node:path";
+import { getStateDir } from "../persistence/state.js";
+import { accountSelectionRoot } from "../persistence/accounts.js";
+import { readNativeJson, writeNativeFile } from "../extensions/nativeConfig.js";
 import { configureAgyDeviceMcp } from "../adapters/agy/mcpSettings.js";
 
 const schema = z.object({
@@ -13,7 +16,27 @@ const schema = z.object({
   }).strict()).max(32),
 }).strict().refine((value) => new Set(value.customInstructions.map(({ id }) => id)).size === value.customInstructions.length);
 
-export function agentInjections(config = readConfig()) {
+function deviceConfigPath(stateDir) {
+  return join(accountSelectionRoot(stateDir || getStateDir()), "config.json");
+}
+
+function readDeviceConfig(stateDir) {
+  return readNativeJson(deviceConfigPath(stateDir)).json;
+}
+
+function writeDeviceConfig(stateDir, config) {
+  const path = deviceConfigPath(stateDir);
+  const { raw, json } = readNativeJson(path);
+  const next = { ...json, agent: { ...json.agent, injections: config.agent.injections } };
+  writeNativeFile(path, raw, JSON.stringify(next, null, 2) + "\n");
+}
+
+export function agentInjections(config) {
+  // A malformed file cannot prevent an already configured Agent from starting.
+  // The management API reads it strictly so saving cannot overwrite it.
+  if (config == null) {
+    try { config = readDeviceConfig(); } catch { config = {}; }
+  }
   const { deviceTools, customInstructions } = config.agent?.injections || {};
   return {
     deviceTools: { remoteEnv: deviceTools?.remoteEnv !== false, scheduled: deviceTools?.scheduled !== false },
@@ -37,7 +60,8 @@ export function appendedInstructions(runtime, config) {
 }
 
 export class AgentInjectionService {
-  constructor({ remote, scheduled, read = readConfig, write = writeConfig, syncAgy = configureAgyDeviceMcp } = {}) {
+  constructor({ stateDir, remote, scheduled, read = () => readDeviceConfig(stateDir),
+    write = (value) => writeDeviceConfig(stateDir, value), syncAgy = configureAgyDeviceMcp } = {}) {
     this.remote = remote;
     this.scheduled = scheduled;
     this.read = read;

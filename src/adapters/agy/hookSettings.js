@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, existsSync,
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from '../../utils/atomicFile.js';
 
 export const AGY_HOOK_KEY = 'originrouter-cli-v1';
 export function agyHookBlock(script = fileURLToPath(new URL('../../../scripts/agy-session-hook-forwarder.cjs', import.meta.url))) {
@@ -40,7 +41,6 @@ export async function configureAgyHooks({ home = homedir(), remove = false } = {
     }
   }
   if (!acquired) throw new Error('Antigravity Hook configuration is busy; retry this command');
-  const temporary = `${target}.originrouter-${process.pid}.tmp`;
   try {
     const original = existsSync(target) ? readFileSync(target, 'utf8') : '';
     const config = original ? JSON.parse(original) : {};
@@ -64,10 +64,10 @@ export async function configureAgyHooks({ home = homedir(), remove = false } = {
     }
     const content = JSON.stringify(config, null, 2) + '\n';
     if (content === original || (remove && !existing)) return { path: target, changed: false };
-    writeFileSync(temporary, content, { mode: 0o600 });
     if ((existsSync(target) ? readFileSync(target, 'utf8') : '') !== original) throw new Error('Antigravity Hook configuration changed during setup; retry');
-    renameSync(temporary, target);
+    if (original) atomicWriteFileSync(`${target}.bak`, original, { mode: 0o600 });
+    atomicWriteFileSync(target, content, { mode: 0o600 });
     if (remove) rmSync(forwarder, { force: true });
     return { path: target, changed: true };
-  } finally { rmSync(temporary, { force: true }); rmSync(lock, { recursive: true, force: true }); }
+  } finally { rmSync(lock, { recursive: true, force: true }); }
 }

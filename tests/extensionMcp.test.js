@@ -52,6 +52,28 @@ test("native soft disable preserves secrets, supports cross-Harness sync, and ma
   }
 });
 
+test("an unsupported Codex table edit rolls back a partially applied multi-target change", async () => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "extension-mcp-rollback-")));
+  try {
+    const claude = join(home, ".claude.json");
+    const codex = join(home, ".codex", "config.toml");
+    const original = JSON.stringify({ mcpServers: { example: { command: "previous" } } });
+    await mkdir(dirname(codex), { recursive: true });
+    await writeFile(claude, original);
+    await writeFile(codex, '[mcp_servers]\nexample = { command = "codex-existing" }\n');
+    const service = new ExtensionService({ home, stateDir: join(home, ".originrouter") });
+    const inventory = await service.handle("inventory");
+    await assert.rejects(service.handle("mcp.upsert", {
+      name: "example", targets: ["claude", "codex"], revision: inventory.mcp[0].revision,
+      definition: { command: "replacement" },
+    }), { code: "codex_mcp_complex_toml" });
+    assert.equal(await readFile(claude, "utf8"), original);
+    assert.equal(await readFile(`${claude}.bak`, "utf8"), original);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("probe times out and closes stdio without exposing a child error", async () => {
   const result = await probeMcp({ command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, { timeoutMs: 100 });
   assert.equal(result.error, "probe_timeout");

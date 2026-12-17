@@ -1,5 +1,5 @@
 const sensitiveKey = /key|token|secret|password|auth|cookie|private|database_url/i;
-const assignment = /((?:"|')?[\w-]*(?:key|token|secret|password|auth|cookie|private|database_url)[\w-]*(?:"|')?\s*(?:=|:)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi;
+const assignment = /(?<![\w-])((?:"|')?[\w-]*(?:key|token|secret|password|auth|cookie|private|database_url)[\w-]*(?:"|')?\s*(?:=|:)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi;
 const credential = /\b(?:sk-[\w-]{8,}|gh[pousr]_[\w-]{8,}|github_pat_[\w-]{8,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g;
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const mask = "[redacted]";
@@ -14,6 +14,8 @@ export function estimateTokens(value) {
 
 export function secretValues(object, output = new Set()) {
   if (output.size >= 256 || !object || typeof object !== "object") return output;
+  if (typeof object.name === "string" && sensitiveKey.test(object.name) &&
+      typeof object.value === "string" && object.value.length >= 4) output.add(object.value);
   for (const [key, value] of Object.entries(object)) {
     if (output.size >= 256) break;
     if (sensitiveKey.test(key) && typeof value === "string" && value.length >= 4) {

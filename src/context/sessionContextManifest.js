@@ -83,22 +83,30 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
   const inventory = await scanner(runtime, workspacePath, { home });
   const wire = getProxySnapshot(sessionId);
   const metadata = session.contextMetadata || {};
-  const toolNames = texts(metadata.tools).filter((name) => !name.startsWith("mcp__"));
+  const runtimeTools = texts(metadata.tools);
+  const toolNames = runtimeTools.filter((name) => !name.startsWith("mcp__"));
   const slashCommands = texts(metadata.slash_commands).map((name) => name.startsWith("/") ? name : `/${name}`);
   const mcpServers = mergeServers(inventory.mcpServers, [
     ...(Array.isArray(metadata.mcp_servers) ? metadata.mcp_servers : []),
     ...(Array.isArray(session.contextMcpStatus) ? session.contextMcpStatus : []),
-  ], wire?.wirePayloadPreview.toolNames || []);
+  ], [...new Set([...runtimeTools, ...(wire?.wirePayloadPreview.toolNames || [])])]);
+  const skills = [...inventory.skills];
+  const knownSkills = new Set(skills.map(({ name }) => name));
+  for (const name of texts(metadata.skills)) {
+    if (!knownSkills.has(name)) skills.push({ name, description: "", path: "", provenance: "runtime" });
+  }
   return {
     schemaVersion: 1, generatedAt: new Date().toISOString(), sessionId,
     deviceId: session.deviceId || deviceId || "",
-    runtime, runtimeVersion: redactText(metadata.claude_code_version),
+    runtime, runtimeVersion: redactText(metadata.claude_code_version || session.contextRuntimeVersion),
     configMode: wire ? "managed_proxy" : (session.managed ? "managed" : "native"),
     workspacePath, wireSummary: wire?.wireSummary || { available: false },
     originrouterInjections: injectionManifest(session, mcpServers),
     mcpServers,
     builtinTools: { provenance: "runtime", known: Array.isArray(metadata.tools), count: toolNames.length, names: toolNames },
-    rules: inventory.rules, skills: inventory.skills, hooks: inventory.hooks, slashCommands,
+    rules: inventory.rules.map(({ root, ...row }) => row),
+    skills: skills.map(({ root, sharedSkillRoot, ...row }) => row),
+    hooks: inventory.hooks, slashCommands,
     wirePayloadPreview: wire?.wirePayloadPreview || { available: false },
   };
 }

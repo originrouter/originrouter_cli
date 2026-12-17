@@ -561,6 +561,7 @@ export class ExternalAgentRegistry {
       customInstructionsTokens: Number(payload?.customInstructionsTokens) || 0,
       contextMetadata: conversationChanged ? null : existing?.contextMetadata,
       contextMcpStatus: conversationChanged ? null : existing?.contextMcpStatus,
+      contextRuntimeVersion: conversationChanged ? null : existing?.contextRuntimeVersion,
       pid: Number(payload?.pid) || null,
       startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || "app-remote",
       managed: true,
@@ -1136,6 +1137,7 @@ export class ExternalAgentRegistry {
     }
     if (event?.type === "agent.activity" && event.activity === "mcp_status") {
       session.contextMcpStatus = event.metadata?.servers;
+      session.contextRuntimeVersion = safeText(event.metadata?.runtimeVersion, 80);
     }
     if (event?.type === 'agent.usage') {
       const tokenUsage = usageEventTokens(event);

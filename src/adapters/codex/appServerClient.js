@@ -254,7 +254,7 @@ export class CodexAppServerClient {
     });
 
     try {
-      await this.request("initialize", {
+      const initialized = await this.request("initialize", {
         clientInfo: { name: "originrouter", title: "OriginRouter", version: "0.1.0" },
         capabilities: { experimentalApi: true },
       });
@@ -264,6 +264,7 @@ export class CodexAppServerClient {
       // skip _emitReady. _handleChildExit has already done the
       // cleanup and emitted codex.app_server.exit.
       if (this._isCurrentEpoch(epoch) && !this.disconnecting && !this.childExited) {
+        this.runtimeVersion = String(initialized?.userAgent || "").match(/\/(\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?)/)?.[1] || "";
         this._emitReady();
       }
     } catch (error) {

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { cp, lstat, mkdir, mkdtemp, readdir, readlink, realpath, rename, rm, symlink, unlink } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, symlink, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { claudeHome, codexHome, contextError, isWithin, readBoundedFile } from "../context/staticScanner.js";
@@ -58,6 +59,33 @@ async function metadata(path, allowedRoot) {
   return { description: redactText(YAML.match(/^description:[ \t]*(.*)$/mi)?.[1]).slice(0, 320) };
 }
 
+async function skillCopyDigest(directory) {
+  const hash = createHash("sha256");
+  let remaining = 64 * 1024 * 1024;
+  let entriesRemaining = 4096;
+  async function visit(parent) {
+    const entries = (await readdir(parent, { withFileTypes: true }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (--entriesRemaining < 0) throw contextError(400, "skill_copy_too_large");
+      const path = join(parent, entry.name);
+      hash.update(JSON.stringify([relative(directory, path), entry.isDirectory()]));
+      if (entry.isDirectory()) {
+        await visit(path);
+      } else if (entry.isFile()) {
+        const file = await lstat(path);
+        remaining -= file.size;
+        if (remaining < 0) throw contextError(400, "skill_copy_too_large");
+        hash.update(await readFile(path));
+      } else {
+        throw contextError(403, "context_path_forbidden");
+      }
+    }
+  }
+  await visit(directory);
+  return hash.digest("base64url");
+}
+
 export class SkillManager {
   constructor(store, stateDir) {
     this.store = store;
@@ -71,6 +99,7 @@ export class SkillManager {
       throw error;
     });
     const active = new Map();
+    const copies = new Map(this.store.get("skillCopies").map((record) => [record.path, record]));
     for (const root of roots) {
       try {
         const canonicalRoot = await verifySkillRoot(root, paths);
@@ -89,6 +118,14 @@ export class SkillManager {
               continue;
             }
             if (dirname(actual) !== canonicalRoot) continue;
+            const copy = copies.get(path);
+            if (copy && root.scope === "user" && root.harness === copy.target && shared) {
+              const master = active.get(join(shared, entry.name));
+              if (master?.directory === copy.source) {
+                master.targets.push(root.harness);
+                continue;
+              }
+            }
             const { description } = await metadata(path, path);
             active.set(actual, { id: digest(path), name: entry.name, scope: root.scope,
               harness: root.harness, path: join(path, "SKILL.md"), description,
@@ -153,10 +190,10 @@ export class SkillManager {
       });
       const links = [];
       try {
-        for (const target of targets) links.push(await this.link(paths, slug, destination, target));
+        for (const target of targets) links.push(await this.link(paths, slug, destination, target, copy));
         await rename(copy, destination);
       } catch (error) {
-        await Promise.all(links.map((path) => unlink(path).catch(() => {})));
+        await Promise.all(links.map((path) => this.removeLink(path).catch(() => {})));
         throw error;
       }
     } finally {
@@ -172,24 +209,59 @@ export class SkillManager {
     return [...new Set(value)];
   }
 
-  async link(paths, slug, source, target) {
+  async link(paths, slug, source, target, copyFrom = source) {
     const root = skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
     if (!root) throw contextError(400, "invalid_skill_targets");
     await verifySkillRoot(root, paths);
     await mkdir(root.root, { recursive: true, mode: 0o700 });
     const path = join(root.root, slug);
     if (await lstat(path).catch(notFound)) throw contextError(409, "extensions_conflict");
-    await symlink(source, path, process.platform === "win32" ? "junction" : "dir");
+    try {
+      await symlink(source, path, process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+      const checksum = await skillCopyDigest(copyFrom);
+      const staging = await mkdtemp(join(root.root, ".originrouter-skill-copy-"));
+      try {
+        const output = join(staging, "skill");
+        await cp(copyFrom, output, { recursive: true, force: false, errorOnExist: true });
+        await rename(output, path);
+        try {
+          this.store.update("skillCopies", path, { path, source, target, checksum });
+        } catch (error) {
+          await rm(path, { recursive: true, force: true });
+          throw error;
+        }
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    }
     return path;
+  }
+
+  async removeLink(path, expectedSource) {
+    const copy = this.store.get("skillCopies").find((record) => record.path === path);
+    if (copy) {
+      if ((expectedSource && copy.source !== expectedSource) || !(await lstat(path)).isDirectory() ||
+          await skillCopyDigest(path) !== copy.checksum) {
+        throw contextError(409, "extensions_conflict");
+      }
+      await rm(path, { recursive: true, force: false });
+      this.store.update("skillCopies", path, null);
+      return;
+    }
+    const source = await readlink(path);
+    if (expectedSource && resolve(dirname(path), source) !== expectedSource) {
+      throw contextError(403, "context_path_forbidden");
+    }
+    await unlink(path);
   }
 
   async unlinkTarget(paths, row, target) {
     const root = skillRoots(paths).find((entry) => entry.scope === "user" && entry.harness === target);
     await verifySkillRoot(root, paths);
     const link = join(root.root, row.name);
-    const source = await readlink(link);
-    if (resolve(root.root, source) !== row.directory) throw contextError(403, "context_path_forbidden");
-    await unlink(link);
+    await this.removeLink(link, row.directory);
   }
 
   async change(action, paths, input, { remote }) {
@@ -257,11 +329,11 @@ export class SkillManager {
       const links = [];
       try {
         for (const target of row.targets.filter((target) => target !== row.harness)) {
-          links.push(await this.link(paths, row.name, row.directory, target));
+          links.push(await this.link(paths, row.name, row.directory, target, archive));
         }
         await rename(archive, row.directory);
       } catch (error) {
-        await Promise.all(links.map((path) => unlink(path).catch(() => {})));
+        await Promise.all(links.map((path) => this.removeLink(path).catch(() => {})));
         throw error;
       }
       this.store.update("skills", row.id, null);

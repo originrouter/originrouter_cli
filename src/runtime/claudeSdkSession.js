@@ -457,8 +457,8 @@ export async function runClaudeSdkSession(rawArgs) {
   const cwd = process.cwd();
   const workspaceApprovalPolicy = readWorkspaceApprovalPolicySafe(cwd);
   const storedConfig = readConfig();
-  const toolGroups = deviceToolGroups(storedConfig);
-  const instructions = appendedInstructions("claude", storedConfig);
+  const toolGroups = deviceToolGroups();
+  const instructions = appendedInstructions("claude");
   const proxySnapshot = readLocalProxySnapshot();
   const launchProvider = options.launchProvider
     ? prepareManagedLaunchProvider(storedConfig, "claude", options.launchProvider, options.model, proxySnapshot)

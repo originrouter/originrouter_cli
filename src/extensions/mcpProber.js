@@ -13,7 +13,13 @@ export async function probeMcp(config, { cwd, timeoutMs = 8000 } = {}) {
   try {
     const url = config.url || config.httpUrl;
     if (url) {
-      const override = { requestInit: { headers: config.headers || config.http_headers || {}, redirect: "error" } };
+      const headers = new Headers(config.headers || config.http_headers || {});
+      for (const [header, variable] of Object.entries(config.env_http_headers || {})) {
+        if (process.env[variable]) headers.set(header, process.env[variable]);
+      }
+      const bearer = process.env[config.bearer_token_env_var];
+      if (bearer) headers.set("authorization", `Bearer ${bearer}`);
+      const override = { requestInit: { headers, redirect: "error" } };
       transport = config.type === "sse" ? new SSEClientTransport(new URL(url), override)
         : new StreamableHTTPClientTransport(new URL(url), override);
     } else {
@@ -35,6 +41,11 @@ export async function probeMcp(config, { cwd, timeoutMs = 8000 } = {}) {
     ]);
     const tools = response.tools.slice(0, 256);
     const secrets = secretValues(config, secretValues(process.env));
+    for (const record of [config.env, config.headers, config.http_headers]) {
+      for (const value of Object.values(record || {})) {
+        if (typeof value === "string" && value.length >= 4) secrets.add(value);
+      }
+    }
     return {
       ok: true, latencyMs: Math.round(performance.now() - clock), toolCount: response.tools.length,
       tools: tools.map((tool) => ({ name: redactText(tool.name, secrets).slice(0, 191),

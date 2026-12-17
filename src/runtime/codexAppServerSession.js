@@ -226,8 +226,8 @@ export async function runCodexAppServerSession(rawArgs) {
   const startedAt = Date.now();
   const effectiveDeviceId = device.deviceId;
   const storedConfig = readConfig();
-  const toolGroups = deviceToolGroups(storedConfig);
-  const instructions = appendedInstructions("codex", storedConfig);
+  const toolGroups = deviceToolGroups();
+  const instructions = appendedInstructions("codex");
   const collaborationModeWithInstructions = (mode, currentModel, effort) =>
     buildCodexCollaborationMode(mode, currentModel, effort, instructions);
   const proxySnapshot = readLocalProxySnapshot();
@@ -292,7 +292,7 @@ export async function runCodexAppServerSession(rawArgs) {
       ])),
     }));
     await localAgentBridge?.sendEvent({ type: "agent.activity", activity: "mcp_status",
-      provider: "codex", visibility: "diagnostic", metadata: { servers } });
+      provider: "codex", visibility: "diagnostic", metadata: { servers, runtimeVersion: client.runtimeVersion } });
   }
 
   let relayViaDaemon = false;

@@ -1,3 +1,5 @@
+import { accessSync, constants, unlinkSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { z } from "zod";
@@ -7,13 +9,28 @@ import { claudeAdapter } from "./claudeAdapter.js";
 import { codexAdapter } from "./codexAdapter.js";
 import { agyAdapter } from "./agyAdapter.js";
 import { DisabledExtensionStore } from "./disabledStore.js";
-import { digest } from "./nativeConfig.js";
+import { checkNativeParent, digest, readNativeFile } from "./nativeConfig.js";
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
+import { HookManager } from "./hooks.js";
 import { accessRule, inventoryRules } from "./rules.js";
 import { SkillManager } from "./skills.js";
 import { probeMcp } from "./mcpProber.js";
 
 const adapters = [claudeAdapter, codexAdapter, agyAdapter];
 const harnesses = adapters.map((adapter) => adapter.name);
+
+function installedHarnesses() {
+  const directories = (process.env.PATH || "").split(delimiter).filter(Boolean);
+  const suffixes = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  return harnesses.filter((name) => directories.some((directory) => suffixes.some((suffix) => {
+    try {
+      accessSync(join(directory, name + suffix), constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  })));
+}
 const managedMcp = new Set(["originrouter", "originrouter_device", "originrouter_native_device", "originrouter_collab"]);
 const validName = /^[\w][\w.-]{0,95}$/;
 const str = z.string().max(4096);
@@ -98,6 +115,7 @@ export class ExtensionService {
     this.store = new DisabledExtensionStore(stateDir);
     this.probe = probe;
     this.skills = new SkillManager(this.store, stateDir);
+    this.hooks = new HookManager(this.store);
     this.tail = Promise.resolve();
     this.probes = new Map();
   }
@@ -152,8 +170,10 @@ export class ExtensionService {
     const [rules, skills] = await Promise.all([inventoryRules(paths), this.skills.list(paths)]);
     return {
       schemaVersion: 1,
+      installedHarnesses: installedHarnesses(),
       mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)),
       ...rules,
+      hooks: this.hooks.list(paths),
       skills: skills.map(({ directory, workspace, key, ...row }) => row),
       workspaces: (this.catalog?.listWorkspaces?.({ deviceId: this.deviceId, limit: 200 }) || []).map(
         ({ canonical_path, display_name }) => ({ path: canonical_path, label: display_name }),
@@ -167,6 +187,50 @@ export class ExtensionService {
     return result;
   }
 
+  updateMcpTargets(targets, scope, paths, write) {
+    const archive = this.store.path;
+    const originals = new Map([[archive, readNativeFile(archive)]]);
+    const observed = new Map();
+    const adaptersByTarget = new Map(targets.map((target) => [target, adapters.find(({ name }) => name === target)]));
+    for (const adapter of adaptersByTarget.values()) {
+      const file = adapter.configPath(scope, paths);
+      if (!file) throw contextError(400, "extension_scope_unsupported");
+      checkNativeParent(file, scope === "project" ? paths.workspace : "");
+      originals.set(file, readNativeFile(file));
+    }
+    try {
+      for (const [target, adapter] of adaptersByTarget) {
+        const file = adapter.configPath(scope, paths);
+        if (readNativeFile(file) !== originals.get(file)) throw contextError(409, "extensions_conflict");
+        try {
+          write(target, adapter);
+        } finally {
+          observed.set(file, readNativeFile(file));
+          observed.set(archive, readNativeFile(archive));
+        }
+      }
+    } catch (error) {
+      let recoveryFailed = false;
+      for (const [file, written] of observed) {
+        const original = originals.get(file);
+        if (original === written) continue;
+        try {
+          if (readNativeFile(file) !== written) {
+            recoveryFailed = true;
+          } else if (original == null) {
+            unlinkSync(file);
+          } else {
+            atomicWriteFileSync(file, original, { mode: 0o600 });
+          }
+        } catch {
+          recoveryFailed = true;
+        }
+      }
+      if (recoveryFailed) throw contextError(500, "extension_recovery_failed");
+      throw error;
+    }
+  }
+
   async handle(action, input = {}, { remote = false } = {}) {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw contextError(400, "invalid_extension_request");
     const paths = await this.paths(input.workspacePath);
@@ -178,6 +242,12 @@ export class ExtensionService {
     if (["skills.install", "skills.target", "skills.delete"].includes(action)) {
       return this.mutation(async () => {
         await this.skills.change(action, paths, input, { remote });
+        return this.inventory(paths);
+      });
+    }
+    if (action === "hooks.target" || action === "hooks.delete") {
+      return this.mutation(() => {
+        this.hooks.change(action, paths, input, { remote });
         return this.inventory(paths);
       });
     }
@@ -219,12 +289,16 @@ export class ExtensionService {
           const merged = { ...keep, ...definition.data };
           if (definition.data.command) merged.url = null;
           if (definition.data.url) merged.command = null;
+          if (input.keepUrl === true && previous && keep.url) merged.url = keep.url;
+          if (input.keepArgs === true && previous) merged.args = keep.args;
+
           return [harness, adapted(merged, harness)];
         });
-        for (const [harness, config] of updates) {
-          adapters.find((adapter) => adapter.name === harness).write(scope, paths, name, config);
+        const byHarness = new Map(updates);
+        this.updateMcpTargets(targets, scope, paths, (harness, adapter) => {
+          adapter.write(scope, paths, name, byHarness.get(harness));
           this.store.update("mcp", archiveKey(harness), null);
-        }
+        });
       } else if (action === "mcp.target") {
         const [harness] = targetNames([input.harness]);
         const adapter = adapters.find((row) => row.name === harness);
@@ -253,11 +327,11 @@ export class ExtensionService {
         }
       } else if (action === "mcp.delete") {
         if (remote) throw contextError(403, "direct_required");
-        for (const harness of targetNames(input.targets)) {
-          if (!group?.rows.has(harness)) continue;
-          adapters.find((row) => row.name === harness).write(scope, paths, name, null);
+        const targets = targetNames(input.targets).filter((harness) => group?.rows.has(harness));
+        this.updateMcpTargets(targets, scope, paths, (harness, adapter) => {
+          adapter.write(scope, paths, name, null);
           this.store.update("mcp", archiveKey(harness), null);
-        }
+        });
       } else {
         throw contextError(404, "unsupported");
       }
@@ -278,6 +352,10 @@ export function extensionHttpAction(method, pathname) {
   }
   if (path === "rules/link" && method === "POST") return { action: "rules.link" };
   if (path === "skills/install" && method === "POST") return { action: "skills.install" };
+  const hook = /^hooks\/([^/]+)$/.exec(path);
+  if (hook && ["PATCH", "DELETE"].includes(method)) {
+    return { action: method === "PATCH" ? "hooks.target" : "hooks.delete", id: hook[1] };
+  }
   const skill = /^skills\/([^/]+)$/.exec(path);
   if (skill && ["PATCH", "DELETE"].includes(method)) {
     return { action: method === "PATCH" ? "skills.target" : "skills.delete", id: skill[1] };

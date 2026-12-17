@@ -1775,7 +1775,8 @@ async function dispatch(ctx, req, res) {
         return sendError(res, error.statusCode || 500, "Injection configuration unavailable", { reason: error.code });
       }
     }
-    if (req.method === "GET" && pathname === "/agent/local/context/file") {
+    if (pathname === "/agent/local/context/file") {
+      if (req.method !== "GET") return sendError(res, 403, "Context files are read-only");
       try {
         return sendOk(res, await readContextFile({
           path: url.searchParams.get("path"), workspacePath: url.searchParams.get("workspacePath"),

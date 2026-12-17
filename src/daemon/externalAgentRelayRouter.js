@@ -81,6 +81,7 @@ export class ExternalAgentRelayRouter {
         result.ok = true;
       } catch (error) {
         result.error = error.statusCode ? error.code : "extension_operation_failed";
+        result.reason = result.error;
       }
       await reply("local_control.extensions.result", result);
       return true;
@@ -97,6 +98,7 @@ export class ExternalAgentRelayRouter {
         result.ok = true;
       } catch (error) {
         result.error = error.statusCode === 400 ? "invalid_injections" : error.code === "unsupported" ? "unsupported" : "injections_unavailable";
+        result.reason = result.error;
       }
       await reply("local_control.injections.result", result);
       return true;

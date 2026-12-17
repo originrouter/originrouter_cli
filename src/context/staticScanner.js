@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open, readdir, realpath } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -34,7 +34,10 @@ export async function readBoundedFile(path, roots, limit = markdownLimit) {
   const file = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const [info, verified] = await Promise.all([file.stat(), candidateRealpath(path, roots)]);
-    if (!info.isFile() || actual !== verified) throw contextError(403, "context_path_forbidden");
+    const current = await stat(verified);
+    if (!info.isFile() || actual !== verified || info.dev !== current.dev || info.ino !== current.ino) {
+      throw contextError(403, "context_path_forbidden");
+    }
     const buffer = Buffer.alloc(Math.min(info.size, limit));
     let offset = 0;
     while (offset < buffer.length) {
@@ -93,6 +96,7 @@ function nativeLocations(runtime, home, workspacePath) {
   }
   if (runtime === "agy") {
     configs.push([agy, "mcp_config.json", "user", "mcp"], [agy, "hooks.json", "user", "hooks"]);
+    if (project) configs.push([project, ".agents/hooks.json", "project", "hooks"]);
     skillDirs.push([join(home, ".gemini", "antigravity-cli"), "skills", "user"]);
   }
   skillDirs.push([dirname(sharedSkills), "skills", "user"]);
@@ -100,9 +104,21 @@ function nativeLocations(runtime, home, workspacePath) {
   return { files, ruleDirs, skillDirs, configs, sharedSkills };
 }
 
-async function markdown(path, root, provenance, additionalRoots = []) {
+async function approvedMarkdown(path, root, sharedSkillRoot = null) {
+  const actual = await realpath(path);
+  const canonicalRoot = await realpath(root);
+  if (actual === resolve(canonicalRoot, relative(root, path))) return [root];
+  if (sharedSkillRoot) {
+    const shared = await realpath(sharedSkillRoot).catch(() => null);
+    if (shared && dirname(dirname(actual)) === shared && basename(actual) === "SKILL.md") return [sharedSkillRoot];
+  }
+  throw contextError(403, "context_path_forbidden");
+}
+
+async function markdown(path, root, provenance, sharedSkillRoot = null) {
   try {
-    const file = await readBoundedFile(path, [root, ...additionalRoots]);
+    const roots = await approvedMarkdown(path, root, sharedSkillRoot);
+    const file = await readBoundedFile(path, roots);
     return { ...file, id: path, name: basename(path), path, provenance,
       estimatedTokens: estimateTokens(file.content), readable: true };
   } catch {
@@ -132,7 +148,7 @@ export async function scanStaticContext(runtime, workspacePath = "", { home = ho
         const file = await markdown(join(root, name), root, provenance);
         if (file) {
           const { content, ...metadata } = file;
-          rules.push(metadata);
+          rules.push({ ...metadata, root });
         }
       }
     })(),
@@ -140,9 +156,9 @@ export async function scanStaticContext(runtime, workspacePath = "", { home = ho
       for (const [root, directory, provenance] of skillDirs) {
         for (const entry of await listDirectory(join(root, directory), [root])) {
           if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-          const permitted = provenance === "user" ? [sharedSkills] : [];
+          const permitted = provenance === "user" ? sharedSkills : null;
           const file = await markdown(join(root, directory, entry.name, "SKILL.md"), root, provenance, permitted);
-          if (file) skills.push({ name: entry.name, description: skillDescription(file.content), path: file.path, provenance });
+          if (file) skills.push({ name: entry.name, description: skillDescription(file.content), path: file.path, provenance, root, sharedSkillRoot: permitted });
         }
       }
     })(),
@@ -164,14 +180,19 @@ export async function scanStaticContext(runtime, workspacePath = "", { home = ho
               toolCount: 0, estimatedTokens: 0, tools: [], error: null });
           }
         } else {
-          for (const [event, entries] of Object.entries(data?.hooks || (name === "hooks.json" ? data : {}) || {})) {
-            if (!Array.isArray(entries)) continue;
-            for (const entry of entries) {
-              const commands = (Array.isArray(entry?.hooks) ? entry.hooks : [entry]).map((hook) => hook?.command).filter(Boolean);
-              const managed = commands.some((command) => /(?:claude|agy)-session-hook-forwarder(?:-impl)?\.cjs/.test(command));
-              hooks.push({ event: redactText(event), matcher: redactText(entry?.matcher || "*"),
-                provenance: managed ? "originrouter" : provenance, managed,
-                summary: managed ? "OriginRouter" : redactText(commands.join(" · ")).slice(0, 250) });
+          const sets = normalizeRuntime(runtime) === "agy"
+            ? [data, ...Object.values(data || {}).filter((value) => value && !Array.isArray(value) && typeof value === "object")]
+            : [data?.hooks || {}];
+          for (const set of sets) {
+            for (const [event, entries] of Object.entries(set || {})) {
+              if (!Array.isArray(entries) || !/^[A-Z][A-Za-z0-9_]+$/.test(event)) continue;
+              for (const entry of entries) {
+                const commands = (Array.isArray(entry?.hooks) ? entry.hooks : [entry]).map((hook) => hook?.command).filter(Boolean);
+                const managed = commands.some((command) => /(?:claude|agy)-session-hook-forwarder(?:-impl)?\.cjs/.test(command));
+                hooks.push({ event: redactText(event), matcher: redactText(entry?.matcher || "*"),
+                  provenance: managed ? "originrouter" : provenance, managed,
+                  summary: managed ? "OriginRouter" : redactText(commands.join(" · ")).slice(0, 250) });
+              }
             }
           }
         }
@@ -202,8 +223,7 @@ export async function readContextFile({ path, workspacePath, catalog, deviceId, 
   const inventories = await Promise.all(["claude", "codex", "agy"].map((runtime) => scanStaticContext(runtime, workspace, { home })));
   const row = inventories.flatMap(({ rules, skills }) => [...rules, ...skills]).find((item) => item.path === path);
   if (!row) throw contextError(403, "context_path_forbidden");
-  const roots = row.provenance === "project" ? [workspace] :
-    [claudeHome(home), codexHome(home), join(home, ".agents", "skills"), join(home, ".gemini", "antigravity-cli", "skills")];
+  const roots = await approvedMarkdown(path, row.root, row.sharedSkillRoot);
   const file = await readBoundedFile(path, roots);
   return { ...file, path, content: redactText(file.content) };
 }
