@@ -1189,7 +1189,7 @@ export class SessionManager {
           throw Object.assign(new Error("runtime tasks are unavailable"), { code: "RUNTIME_TASKS_UNAVAILABLE" });
         }
         return this.runtimeTaskStore.handle(String(payload.action || ""), payload.body || {}, {
-          onChanged: () => this.runtimeSupervisor?.cardsChanged(),
+          onChanged: (snapshot) => this.runtimeSupervisor?.onConfigUpdated(snapshot),
         });
       }).then((result) => this.relayClient.send("runtime_tasks.result", {
         requestId,

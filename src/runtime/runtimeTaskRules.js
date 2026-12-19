@@ -151,6 +151,12 @@ export function normalizeRuntimeTaskCard(input, { aiJudgeAvailable = false } = {
   };
 }
 
+export function normalizeRuntimeTasksEnabled(enabled, current) {
+  if (enabled === undefined) return current;
+  if (typeof enabled !== "boolean") throw invalid("enabled must be a boolean");
+  return enabled;
+}
+
 export function normalizeRuntimeTaskCards(input, options = {}) {
   if (!Array.isArray(input)) throw invalid("cards must be a list");
   if (input.length > MAX_RUNTIME_TASK_CARDS) throw invalid(`at most ${MAX_RUNTIME_TASK_CARDS} cards`);

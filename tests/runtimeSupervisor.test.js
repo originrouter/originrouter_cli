@@ -25,18 +25,18 @@ const SESSION = "claude-runtime-1";
 test("existing AI rules do not prevent managing other rules when the judge is unavailable", () => {
   const store = new RuntimeTaskStore({stateDir:mkdtempSync(join(tmpdir(), "or-rt-capability-")), aiJudgeAvailable:true});
   const ai = card({id:"rt_ai", checkpoints:["turn_ended"], judge:{kind:"ai", instruction:"检查"}});
-  store.setCards({cards:[ai, card()]});
+  store.setSnapshot({baseRevision: store.snapshot().revision, cards:[ai, card()]});
   store.aiJudgeAvailable = false;
   let snapshot = store.snapshot();
   const ordinary = snapshot.cards.find((item) => item.id === "rt_continue");
-  snapshot = store.setCards({baseRevision:snapshot.revision, cards:[snapshot.cards[0], {...ordinary, enabled:false}]});
+  snapshot = store.setSnapshot({baseRevision:snapshot.revision, cards:[snapshot.cards[0], {...ordinary, enabled:false}]});
   assert.equal(snapshot.cards.find((item) => item.id === "rt_continue").enabled, false);
   const existing = snapshot.cards.find((item) => item.id === "rt_ai");
-  assert.throws(() => store.setCards({baseRevision:snapshot.revision, cards:[...snapshot.cards, {...existing, id:"rt_new"}]}), {code:"AI_JUDGE_UNAVAILABLE"});
-  assert.throws(() => store.setCards({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, name:"changed"} : item)}), {code:"AI_JUDGE_UNAVAILABLE"});
-  snapshot = store.setCards({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, enabled:false} : item)});
-  assert.throws(() => store.setCards({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, enabled:true} : item)}), {code:"AI_JUDGE_UNAVAILABLE"});
-  snapshot = store.setCards({baseRevision:snapshot.revision, cards:snapshot.cards.filter((item) => item.id !== "rt_ai")});
+  assert.throws(() => store.setSnapshot({baseRevision:snapshot.revision, cards:[...snapshot.cards, {...existing, id:"rt_new"}]}), {code:"AI_JUDGE_UNAVAILABLE"});
+  assert.throws(() => store.setSnapshot({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, name:"changed"} : item)}), {code:"AI_JUDGE_UNAVAILABLE"});
+  snapshot = store.setSnapshot({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, enabled:false} : item)});
+  assert.throws(() => store.setSnapshot({baseRevision:snapshot.revision, cards:snapshot.cards.map((item) => item.id === "rt_ai" ? {...item, enabled:true} : item)}), {code:"AI_JUDGE_UNAVAILABLE"});
+  snapshot = store.setSnapshot({baseRevision:snapshot.revision, cards:snapshot.cards.filter((item) => item.id !== "rt_ai")});
   assert.equal(snapshot.cards.length, 1);
 });
 
@@ -60,7 +60,7 @@ function fixture(t, cards = [card()], { agent = "claude", cwd = "/srv/app", auto
   const registry = new ExternalAgentRegistry();
   registry.register({ sessionId: SESSION, agent, cwd, runtime:agent === "agy" ? "agy-acp" : agent === "codex" ? "codex-app-server" : "claude-sdk", supportsRuntimeRecovery:true });
   const store = new RuntimeTaskStore({ stateDir: mkdtempSync(join(tmpdir(), "originrouter-rt-")) });
-  store.setCards({ cards });
+  store.setSnapshot({ baseRevision: store.snapshot().revision, cards });
   const supervisor = new RuntimeSupervisor({ registry, store, settleMs: 1000, log: { error() {} } }).start();
   t.after(() => supervisor.stop());
   if (autoAck) registry.subscribe(({type,sessionId,payload}) => {
@@ -190,8 +190,8 @@ test("a changed card cannot execute an earlier retry decision", async (t) => {
   f.event({ type: "agent.task.started" });
   f.event(overloaded);
   await f.advance(1000);
-  f.store.setCards({ cards: [card({ action: { kind: "stop" } })] });
-  f.supervisor.cardsChanged();
+  f.store.setSnapshot({ baseRevision: f.store.snapshot().revision, cards: [card({ action: { kind: "stop" } })] });
+  f.supervisor.onConfigUpdated();
   await f.advance(30_000);
   assert.equal(f.sent().length, 0);
   assert.equal(f.commands().filter((item) => item.type === "session.stop").length, 0);
@@ -491,7 +491,7 @@ test("collaboration workers are left to their run", async (t) => {
   const registry = new ExternalAgentRegistry();
   registry.register({ sessionId: "acr_worker", agent: "claude", sessionKind: "collaboration" });
   const store = new RuntimeTaskStore({ stateDir: mkdtempSync(join(tmpdir(), "originrouter-rt-")) });
-  store.setCards({ cards: [card()] });
+  store.setSnapshot({ baseRevision: store.snapshot().revision, cards: [card()] });
   const supervisor = new RuntimeSupervisor({ registry, store, settleMs: 0 }).start();
   t.after(() => supervisor.stop());
   registry.appendEvent("acr_worker", { type: "agent.task.started" });
@@ -568,7 +568,7 @@ test("the store refuses a write made from an old read, and survives a bad file",
   assert.equal(first.revision, 1);
   assert.throws(() => store.handle("set", { baseRevision: 0, cards: [] }),
     (error) => error.code === "RUNTIME_TASKS_CONFLICT" && error.revision === 1);
-  assert.throws(() => store.handle("set", { cards: [card(), card()] }), /duplicate card id/);
+  assert.throws(() => store.handle("set", { baseRevision: 1, cards: [card(), card()] }), /duplicate card id/);
   assert.equal(store.cards().length, 1, "a refused write changes nothing");
 
   // A card this CLI cannot read is dropped; the rest load.
@@ -579,7 +579,12 @@ test("the store refuses a write made from an old read, and survives a bad file",
   }));
   const reread = new RuntimeTaskStore({ stateDir });
   assert.equal(reread.snapshot().revision, 7);
+  assert.equal(reread.snapshot().enabled, true);
   assert.deepEqual(reread.cards().map((item) => item.id), ["rt_continue"]);
+  writeFileSync(join(dir, "runtime-tasks.json"), JSON.stringify({
+    revision: 7, enabled: "false", cards: [card()],
+  }));
+  assert.equal(new RuntimeTaskStore({ stateDir }).snapshot().enabled, true);
   writeFileSync(join(dir, "runtime-tasks.json"), "{not json");
   assert.deepEqual(new RuntimeTaskStore({ stateDir }).cards(), []);
 
@@ -634,7 +639,7 @@ function aiFixture(t, judge, cardOverrides = {}, options = {}) {
   const registry = new ExternalAgentRegistry();
   registry.register({ sessionId: SESSION, agent: "claude", cwd: "/srv/app", runtime:"claude-sdk", supportsRuntimeRecovery:true, ...options });
   const store = new RuntimeTaskStore({ stateDir: mkdtempSync(join(tmpdir(), "originrouter-rt-ai-")), aiJudgeAvailable: true });
-  store.setCards({ cards: [card({
+  store.setSnapshot({ baseRevision: store.snapshot().revision, cards: [card({
     id: "rt_ask",
     name: "别停下来问我",
     checkpoints: ["turn_ended"],
@@ -919,7 +924,7 @@ test("an unidentifiable or wrong-turn abort cannot authorize a recovery message"
     const registry=new ExternalAgentRegistry();
     registry.register({sessionId:SESSION,agent:"claude",runtime:"claude-sdk",supportsRuntimeRecovery:true});
     const store=new RuntimeTaskStore({stateDir:mkdtempSync(join(tmpdir(),"or-unbound-abort-")),aiJudgeAvailable:true});
-    store.setCards({cards:[card({id:"rt_loop",checkpoints:["loop"],judge:{kind:"ai",instruction:"check"},
+    store.setSnapshot({baseRevision: store.snapshot().revision, cards:[card({id:"rt_loop",checkpoints:["loop"],judge:{kind:"ai",instruction:"check"},
       action:{kind:"interrupt_and_continue",message:"continue"}})]});
     const supervisor=new RuntimeSupervisor({registry,store,judge:async () => ({verdict:"act",confidence:0.99})}).start();
     try {
@@ -1056,7 +1061,7 @@ test("a skip does nothing, and a judge failure is a diagnostic, not an action", 
 
 test("an unavailable AI decision cannot fall through to a later automatic action", async (t) => {
   const f = aiFixture(t, async () => { throw Object.assign(new Error("timeout"), {code:"SUPERVISOR_JUDGE_TIMEOUT"}); });
-  f.store.setCards({cards:[f.store.cards()[0], card({id:"rt_fallback", name:"fallback", checkpoints:["turn_ended"],
+  f.store.setSnapshot({baseRevision: f.store.snapshot().revision, cards:[f.store.cards()[0], card({id:"rt_fallback", name:"fallback", checkpoints:["turn_ended"],
     judge:{kind:"builtin",rule:"always"}, action:{kind:"send",message:"must not send"}})]});
   f.event({type:"agent.task.started"});
   f.event({type:"agent.task.complete"});
@@ -1098,7 +1103,7 @@ test("an AI verdict for an edited card cannot execute or notify", async (t) => {
   f.event({ type: "agent.task.complete" });
   await f.advance(2000);
   const existing = f.store.cards()[0];
-  f.store.setCards({ cards: [{ ...existing, action: { kind: "stop" } }] });
+  f.store.setSnapshot({ baseRevision: f.store.snapshot().revision, cards: [{ ...existing, action: { kind: "stop" } }] });
   release({ verdict: "needs_user", confidence: 0.99, reason: "old rule" });
   await f.advance(2000);
   assert.equal(f.escalations.length, 0);
@@ -1207,4 +1212,113 @@ test("a late needs_user does not ring the phone for a session that moved on", as
   release({ verdict: "needs_user", confidence: 0.99, reason: "late" });
   await f.advance(2000);
   assert.equal(f.escalations.length, 0);
+});
+
+
+test("disabling supervision cancels backoff and idle work and preserves card settings", async (t) => {
+  const f = fixture(t, [
+    card(),
+    card({ id: "rt_off", enabled: false }),
+    card({
+      id: "rt_idle", checkpoints: ["idle"], idleMinutes: 5,
+      judge: { kind: "builtin", rule: "always" },
+      action: { kind: "notify" },
+    }),
+  ]);
+  const toggle = (enabled) => {
+    const { revision: baseRevision, cards } = f.store.snapshot();
+    f.store.handle("set", { baseRevision, cards, enabled }, {
+      onChanged: (snapshot) => f.supervisor.onConfigUpdated(snapshot),
+    });
+  };
+  f.event({ type: "agent.task.started" });
+  f.event(overloaded);
+  await f.advance(1000);
+  const state = f.supervisor.sessions.get(SESSION);
+  assert.ok(state.pendingTimer);
+  assert.ok(state.idleTimer);
+  toggle(false);
+  assert.equal(state.pendingTimer, null);
+  assert.equal(state.idleTimer, null);
+  const events = f.supervisorEvents().length;
+  f.event({ type: "agent.task.started" });
+  await f.advance(301_000);
+  f.event({ type: "agent.task.complete" });
+  f.event({ type: "agent.task.started" });
+  f.event(overloaded);
+  await f.advance(301_000);
+  assert.equal(f.supervisorEvents().length, events);
+  assert.equal(f.sent().length, 0);
+  toggle(true);
+  assert.deepEqual(f.store.cards().map((rule) => rule.enabled), [true, false, true]);
+  f.event({ type: "agent.task.started" });
+  f.event(overloaded);
+  await f.advance(31_000);
+  assert.equal(f.sent().length, 1);
+});
+
+test("an in-flight judge cannot act after a disable and re-enable", async (t) => {
+  let resolve;
+  let calls = 0;
+  const f = aiFixture(t, () => {
+    calls += 1;
+    return new Promise((finish) => { resolve = finish; });
+  });
+  const toggle = (enabled) => {
+    const { revision: baseRevision, cards } = f.store.snapshot();
+    const saved = f.store.setSnapshot({ baseRevision, cards, enabled });
+    f.supervisor.onConfigUpdated(saved);
+  };
+  toggle(false);
+  f.event({ type: "agent.task.started" });
+  f.event({ type: "agent.task.complete" });
+  await f.advance(2000);
+  assert.equal(calls, 0);
+  toggle(true);
+  f.event({ type: "agent.task.started" });
+  f.event({ type: "agent.task.complete" });
+  await f.advance(2000);
+  assert.equal(calls, 1);
+  toggle(false);
+  toggle(true);
+  resolve({ verdict: "needs_user", reason: "test" });
+  await f.advance(2000);
+  assert.deepEqual(f.events(), []);
+  assert.deepEqual(f.escalations, []);
+  assert.deepEqual(f.sent(), []);
+});
+
+test("disabled supervision skips loop judgement and cancels a pending loop retry", async (t) => {
+  let calls = 0;
+  let resolve;
+  const f = aiFixture(t, () => {
+    calls += 1;
+    return new Promise((finish) => { resolve = finish; });
+  }, { checkpoints: ["loop"], action: { kind: "notify" } });
+  const toggle = (enabled) => {
+    const { revision: baseRevision, cards } = f.store.snapshot();
+    const snapshot = f.store.setSnapshot({ baseRevision, cards, enabled });
+    f.supervisor.onConfigUpdated(snapshot);
+  };
+  const observe = (sequence, text) =>
+    f.registry.notify("observation", SESSION, { turnId: "turn-1", sequence, text });
+  const repeated = "Let me check this again. ".repeat(5);
+  toggle(false);
+  f.event({ type: "agent.task.started", id: "turn-1" });
+  observe(1, repeated);
+  await f.advance(1000);
+  assert.equal(calls, 0);
+  toggle(true);
+  observe(2, repeated);
+  assert.equal(calls, 1);
+  observe(3, "Running the verified checks. ".repeat(6));
+  resolve({ verdict: "act", confidence: 0.99 });
+  await f.advance(500);
+  const state = f.supervisor.sessions.get(SESSION);
+  assert.ok(state.loopRetryTimer);
+  toggle(false);
+  assert.equal(state.loopRetryTimer, null);
+  await f.advance(6000);
+  assert.equal(calls, 1);
+  assert.deepEqual(f.events(), []);
 });

@@ -939,7 +939,7 @@ async function dispatch(ctx, req, res) {
       try {
         const action = isLog ? "log" : req.method === "PUT" ? "set" : "get";
         return sendOk(res, ctx.runtimeTaskStore.handle(action, body, {
-          onChanged: () => ctx.runtimeSupervisor?.cardsChanged(),
+          onChanged: (snapshot) => ctx.runtimeSupervisor?.onConfigUpdated(snapshot),
         }));
       } catch (error) {
         const status = error.code === "RUNTIME_TASKS_CONFLICT" ? 409 : 400;

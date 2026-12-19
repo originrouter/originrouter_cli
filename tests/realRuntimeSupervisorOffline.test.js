@@ -30,7 +30,7 @@ for (const agent of ['claude','codex']) test(`real ${agent} wrapper is interrupt
   const previous=process.env.ORIGINROUTER_HOME;process.env.ORIGINROUTER_HOME=dir;
   const registry=new ExternalAgentRegistry(),store=new RuntimeTaskStore({stateDir:dir,aiJudgeAvailable:true});
   registry.runtimeTaskStore=store;
-  store.setCards({cards:[{id:'rt_loop',name:'loop recovery',checkpoints:['loop'],judge:{kind:'ai',instruction:'Detect repetition'},action:{kind:'interrupt_and_continue',message:'Continue the task.'},limits:{maxFires:1,cooldownSeconds:0}}]});
+  store.setSnapshot({baseRevision: store.snapshot().revision, cards:[{id:'rt_loop',name:'loop recovery',checkpoints:['loop'],judge:{kind:'ai',instruction:'Detect repetition'},action:{kind:'interrupt_and_continue',message:'Continue the task.'},limits:{maxFires:1,cooldownSeconds:0}}]});
   let judgments=0,requests=0,api,child,supervisor,server;let childOutput='';
   try{
     supervisor=new RuntimeSupervisor({registry,store,settleMs:20,judge:async()=>{judgments++;return {verdict:'act',confidence:0.99};}}).start();
@@ -78,7 +78,7 @@ for (const agent of ['claude','codex']) test(`real ${agent} wrapper is interrupt
     try {
       await until(()=>events.some((e)=>e.type==='event'&&canonicalTurnEventType(e.payload?.type)==='agent.task.complete'));
       registry.enqueueCommand('real-supervisor-test',{type:'terminal.interrupt',sessionId:'real-supervisor-test'});
-      store.setCards({cards:[{id:'rt_continue',name:'confirmed continuation',checkpoints:['turn_ended'],
+      store.setSnapshot({baseRevision: store.snapshot().revision, cards:[{id:'rt_continue',name:'confirmed continuation',checkpoints:['turn_ended'],
         judge:{kind:'builtin',rule:'always'},action:{kind:'send',message:'Continue automatically.'},
         limits:{maxFires:1,cooldownSeconds:0}}]});
       const resumed=registry.enqueueCommand('real-supervisor-test',{type:'agent.message',sessionId:'real-supervisor-test',message:'Continue after my stop.'});

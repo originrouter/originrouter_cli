@@ -316,7 +316,7 @@ test("a runtime-task request is answered through the chain", async () => {
     stateDir: mkdtempSync(join(tmpdir(), "originrouter-relay-rt-")),
   });
   let changed = 0;
-  sessionManager.runtimeSupervisor = { cardsChanged: () => { changed += 1; } };
+  sessionManager.runtimeSupervisor = { onConfigUpdated: () => { changed += 1; } };
   await dispatch({ type: "runtime_tasks.request", requestId: "rt-get", action: "get" });
   await dispatch({
     type: "runtime_tasks.request",
@@ -334,12 +334,39 @@ test("a runtime-task request is answered through the chain", async () => {
     .filter((item) => item.type === "runtime_tasks.result")
     .map((item) => [item.payload.requestId, item.payload]));
   assert.equal(answers["rt-get"].revision, 0);
+  assert.equal(answers["rt-get"].enabled, true);
   assert.equal(answers["rt-get"].capabilities.aiJudge, false);
   assert.equal(answers["rt-set"].revision, 1);
   assert.equal(answers["rt-set"].cards[0].id, "rt_a");
   assert.equal(answers["rt-stale"].reason, "runtime_tasks_conflict");
   assert.equal(answers["rt-stale"].revision, 1);
   assert.equal(changed, 1, "only the write that landed re-arms the supervisor");
+  const cards = answers["rt-set"].cards;
+  await dispatch({
+    type: "runtime_tasks.request", requestId: "rt-pause", action: "set",
+    body: { baseRevision: 1, enabled: false, cards },
+  });
+  await settle({ until: () => sent.some((item) => item.payload.requestId === "rt-pause") });
+  const paused = sent.find((item) => item.payload.requestId === "rt-pause").payload;
+  assert.equal(paused.revision, 2);
+  assert.equal(paused.enabled, false);
+  assert.deepEqual(paused.cards, cards);
+  await dispatch({
+    type: "runtime_tasks.request", requestId: "rt-invalid", action: "set",
+    body: { baseRevision: 2, enabled: null, cards },
+  });
+  await settle({ until: () => sent.some((item) => item.payload.requestId === "rt-invalid") });
+  assert.equal(sent.find((item) => item.payload.requestId === "rt-invalid").payload.reason, "invalid_runtime_task");
+  await dispatch({
+    type: "runtime_tasks.request", requestId: "rt-legacy", action: "set",
+    body: { baseRevision: 2, cards: cards.map((card) => ({ ...card, enabled: false })) },
+  });
+  await settle({ until: () => sent.some((item) => item.payload.requestId === "rt-legacy") });
+  const legacy = sent.find((item) => item.payload.requestId === "rt-legacy").payload;
+  assert.equal(legacy.revision, 3);
+  assert.equal(legacy.enabled, false);
+  assert.equal(legacy.cards[0].enabled, false);
+  assert.equal(changed, 3);
   runtime.close();
 });
 

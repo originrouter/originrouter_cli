@@ -283,7 +283,7 @@ try {
   }});
   liveCtx.remoteEnvironmentService = sshService;
   let runtimeTaskCardsChanged = 0;
-  liveCtx.runtimeSupervisor = { cardsChanged: () => { runtimeTaskCardsChanged += 1; } };
+  liveCtx.runtimeSupervisor = { onConfigUpdated: () => { runtimeTaskCardsChanged += 1; } };
   serverHandle = await startLocalApi(liveCtx, { port: 0 });
   // The server's liveCtx reads `ctx.localApiPort` lazily; we patch the bound
   // port onto the SAME ctx object we passed in.
@@ -330,6 +330,7 @@ try {
     assert.equal(initial.status, 200);
     assert.equal(initial.body.revision, 0);
     assert.deepEqual(initial.body.cards, []);
+    assert.equal(initial.body.enabled, true);
     const card = {
       id: "rt_local", name: "异常自动继续", checkpoints: ["abnormal_stop"],
       judge: { kind: "builtin", rule: "retryable_error" },
@@ -342,9 +343,35 @@ try {
     const stale = await putJson("/runtime-tasks", { baseRevision: 0, cards: [] });
     assert.equal(stale.status, 409);
     assert.equal(stale.body.reason, "runtime_tasks_conflict");
-    const invalid = await putJson("/runtime-tasks", { cards: [{ ...card, checkpoints: ["idle"] }] });
+    const invalid = await putJson("/runtime-tasks", { baseRevision: 1, cards: [{ ...card, checkpoints: ["idle"] }] });
     assert.equal(invalid.status, 400);
     assert.equal(runtimeTaskCardsChanged, 1, "refused writes do not re-arm the supervisor");
+    const paused = await putJson("/runtime-tasks", {
+      baseRevision: saved.body.revision, enabled: false, cards: saved.body.cards,
+    });
+    assert.equal(paused.status, 200);
+    assert.equal(paused.body.revision, 2);
+    assert.equal(paused.body.enabled, false);
+    assert.deepEqual(paused.body.cards, saved.body.cards);
+    for (const enabled of ["false", 0, null]) {
+      const rejected = await putJson("/runtime-tasks", {
+        baseRevision: 2, enabled, cards: paused.body.cards,
+      });
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.body.reason, "invalid_runtime_task");
+    }
+    const legacyWrite = await putJson("/runtime-tasks", {
+      baseRevision: 2, cards: paused.body.cards.map((card) => ({ ...card, enabled: false })),
+    });
+    assert.equal(legacyWrite.body.revision, 3);
+    assert.equal(legacyWrite.body.enabled, false);
+    assert.equal(legacyWrite.body.cards[0].enabled, false);
+    assert.equal((await getJson("/runtime-tasks")).body.enabled, false);
+    const persisted = new RuntimeTaskStore({ stateDir: home }).snapshot();
+    assert.equal(persisted.enabled, false);
+    assert.equal(persisted.revision, legacyWrite.body.revision);
+    assert.deepEqual(persisted.cards, legacyWrite.body.cards);
+    assert.equal(runtimeTaskCardsChanged, 3);
     const log = await getJson("/runtime-tasks/log?limit=5");
     assert.equal(log.status, 200);
     assert.deepEqual(log.body.entries, []);

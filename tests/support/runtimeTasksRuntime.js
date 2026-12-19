@@ -273,6 +273,7 @@ const control = http.createServer(async (req, res) => {
       return send({
         commands: registry.commandsAfter(sessionId, 0).commands,
         events: registry.eventsAfter(0).events.filter((item) => item.type.startsWith("agent.supervisor.")),
+        enabled: runtimeTaskStore.snapshot().enabled,
         cards: runtimeTaskStore.cards(),
         log: runtimeTaskStore.log({ limit: 50 }),
         recovery: runtimeTaskStore.recoveryFor(sessionId),

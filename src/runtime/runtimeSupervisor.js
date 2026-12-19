@@ -79,6 +79,8 @@ export class RuntimeSupervisor {
     this.settleMs = settleMs;
     this.log = log;
     this.sessions = new Map();
+    this.configGeneration = 0;
+    this.configEnabled = this.isEnabled();
     this.unsubscribe = null;
   }
 
@@ -104,9 +106,41 @@ export class RuntimeSupervisor {
     return this.accountDir == null || this.store.dir?.() === this.accountDir;
   }
 
-  // The cards changed: idle timers were sized from the old list.
-  cardsChanged() {
-    for (const sessionId of this.sessions.keys()) this.scheduleIdle(sessionId);
+  isEnabled() {
+    return this.store.read().enabled !== false;
+  }
+
+  onConfigUpdated(snapshot = this.store.read()) {
+    if (!this.accountCurrent()) { this.stop(); return; }
+    const wasEnabled = this.configEnabled;
+    this.configEnabled = snapshot.enabled;
+    if (snapshot.enabled) {
+      // Reopening starts at the next event, without replaying old idle work.
+      if (wasEnabled) {
+        for (const sessionId of this.sessions.keys()) this.scheduleIdle(sessionId);
+      }
+      return;
+    }
+    this.configGeneration += 1;
+    for (const [sessionId, state] of this.sessions) {
+      this.cancelPending(state);
+      clearTimeout(state.idleTimer);
+      state.idleTimer = null;
+      clearTimeout(state.loopRetryTimer);
+      state.loopRetryTimer = null;
+      state.loopDetector.reset();
+      state.loopEvidenceVersion += 1;
+      state.loopEvidenceUnit = null;
+      state.loopLastCheck = 0;
+      state.loopChecking = false;
+      if (state.recovery?.phase === "interrupt") {
+        // An interrupt already sent to the runtime may still complete. Keep
+        // its durable guard, and require a user turn before intervening again.
+        this.cancelRecovery(sessionId, state, "supervision_disabled", false);
+        state.suspended = true;
+        state.userStopGuard = true;
+      }
+    }
   }
 
   state(sessionId) {
@@ -358,6 +392,7 @@ export class RuntimeSupervisor {
     state.ownMessageId = null;
     state.epoch += 1;
     this.cancelPending(state);
+    if (!this.isEnabled()) return;
     if (checkpoint === "turn_ended") {
       // A clean end means the last failure was recovered from; the next one
       // gets the full retry budget again.
@@ -418,6 +453,7 @@ export class RuntimeSupervisor {
 
   evaluate(sessionId, epoch, ended) {
     if (!this.accountCurrent()) { this.stop(); return; }
+    if (!this.isEnabled()) return;
     const state = this.sessions.get(sessionId);
     if (!state || state.epoch !== epoch || state.suspended) return;
     const facts = this.registry.sessionFacts(sessionId);
@@ -446,6 +482,8 @@ export class RuntimeSupervisor {
   // earlier one's judge was slow.
   async runCards(sessionId, cards, snapshot, { epoch, current }) {
     if (!this.accountCurrent()) { this.stop(); return; }
+    if (!this.isEnabled()) return;
+    const generation = this.configGeneration;
     const state = this.sessions.get(sessionId);
     if (!state) return;
     const accountDir = this.store.dir?.();
@@ -454,7 +492,8 @@ export class RuntimeSupervisor {
       // evaluated. Applying it to an edited card could perform a different
       // action from the one the judge approved.
       const originalCard = JSON.stringify(card);
-      const actionCurrent = () => this.accountCurrent() && current()
+      const actionCurrent = () => this.accountCurrent() && this.isEnabled()
+        && generation === this.configGeneration && current()
         && this.store.dir?.() === accountDir
         && JSON.stringify(this.store.cards().find((item) => item.id === card.id)) === originalCard;
       if (!actionCurrent()) return;
@@ -547,6 +586,7 @@ export class RuntimeSupervisor {
   // Rule 3: everything is checked again, because a wait may have passed and
   // the user, the runtime or another card may have moved the session on.
   execute(sessionId, epoch, cardId, snapshot, via = { judge: "builtin" }) {
+    if (!this.accountCurrent() || !this.isEnabled()) return;
     const state = this.sessions.get(sessionId);
     if (!state || state.epoch !== epoch || state.suspended) return;
     const facts = this.registry.sessionFacts(sessionId);
@@ -716,7 +756,7 @@ export class RuntimeSupervisor {
     if (!recovery.acknowledged || !recovery.aborted || state.recovery !== recovery) return;
     const facts = this.registry.sessionFacts(sessionId);
     const currentCard = this.store.cards().find((card) => card.id === recovery.card.id);
-    if (state.suspended || state.epoch !== recovery.epoch || state.turnToken !== recovery.turnId
+    if (!this.isEnabled() || state.suspended || state.epoch !== recovery.epoch || state.turnToken !== recovery.turnId
       || this.store.dir?.() !== recovery.accountDir || JSON.stringify(currentCard) !== recovery.cardJson
       || !facts?.attached || facts.status !== "running" || facts.turnState !== "idle"
       || facts.pendingInteractions > 0) {
@@ -796,6 +836,7 @@ export class RuntimeSupervisor {
   }
 
   observeOutput(sessionId, state, text) {
+    if (!this.isEnabled()) return;
     const facts = this.registry.sessionFacts(sessionId);
     if (!this.judge || !this.factsAllow(facts, "loop")
       || !this.matchingCards(facts, "loop").some((card) => card.judge.kind === "ai")) return;
@@ -813,6 +854,8 @@ export class RuntimeSupervisor {
   // Repeated text is only a candidate. AI-backed cards must still judge it;
   // the detector itself never authorizes a session action.
   onLoopCandidate(sessionId, state, candidate) {
+    if (!this.isEnabled()) return;
+    const generation = this.configGeneration;
     const now = this.now();
     if (state.suspended || state.loopChecking || (state.loopLastCheck && now - state.loopLastCheck < 60_000)) return;
     const facts = this.registry.sessionFacts(sessionId);
@@ -835,7 +878,8 @@ export class RuntimeSupervisor {
     this.runCards(sessionId, cards, snapshot, { epoch, current })
       .catch((error) => this.log.error?.(`[runtime-supervisor] ${error.message}`))
       .finally(() => {
-        if (this.sessions.get(sessionId) !== state || state.epoch !== epoch) return;
+        if (this.sessions.get(sessionId) !== state || state.epoch !== epoch
+          || generation !== this.configGeneration || !this.isEnabled()) return;
         state.loopChecking = false;
         if (state.loopEvidenceVersion === evidenceVersion || state.suspended) return;
         // A different pattern arrived during the old judgment. Recheck the
@@ -862,7 +906,7 @@ export class RuntimeSupervisor {
     if (!state) return;
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
-    if (state.suspended) return;
+    if (!this.isEnabled() || state.suspended) return;
     const facts = this.registry.sessionFacts(sessionId);
     if (!facts || facts.sessionKind === "collaboration") return;
     const thresholds = this.matchingCards(facts, "idle")
@@ -879,6 +923,7 @@ export class RuntimeSupervisor {
 
   onIdle(sessionId) {
     if (!this.accountCurrent()) { this.stop(); return; }
+    if (!this.isEnabled()) return;
     const state = this.sessions.get(sessionId);
     if (!state || state.suspended) return;
     const facts = this.registry.sessionFacts(sessionId);
@@ -911,6 +956,7 @@ export class RuntimeSupervisor {
   // notification, and the registry's listeners should not see a second event
   // before every one of them has seen the first.
   emit(sessionId, type, card, snapshot, fields) {
+    const generation = this.configGeneration;
     const event = {
       type,
       provider: "originrouter",
@@ -922,7 +968,7 @@ export class RuntimeSupervisor {
       ...fields,
     };
     queueMicrotask(() => {
-      if (!this.accountCurrent()) return;
+      if (!this.accountCurrent() || !this.isEnabled() || generation !== this.configGeneration) return;
       try {
         this.registry.appendEvent(sessionId, event);
       } catch {

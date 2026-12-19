@@ -13,6 +13,7 @@ import {
   MAX_RUNTIME_TASK_CARDS,
   normalizeRuntimeTaskCard,
   normalizeRuntimeTaskCards,
+  normalizeRuntimeTasksEnabled,
 } from "./runtimeTaskRules.js";
 
 const CARDS_FILE = "runtime-tasks.json";
@@ -80,6 +81,7 @@ export class RuntimeTaskStore {
     }
     const state = {
       revision: Number.isSafeInteger(raw?.revision) && raw.revision >= 0 ? raw.revision : 0,
+      enabled: typeof raw?.enabled === "boolean" ? raw.enabled : true,
       cards,
       updatedAt: typeof raw?.updatedAt === "string" ? raw.updatedAt : null,
     };
@@ -95,6 +97,7 @@ export class RuntimeTaskStore {
     const state = this.read();
     return {
       revision: state.revision,
+      enabled: state.enabled,
       cards: state.cards,
       updatedAt: state.updatedAt,
       capabilities: {
@@ -111,15 +114,16 @@ export class RuntimeTaskStore {
   // Replaces the whole list. `baseRevision` is the revision the editor read;
   // a write made from an older read is refused instead of erasing a change
   // someone else saved in between.
-  setCards(input = {}) {
+  setSnapshot({ baseRevision, cards: inputCards, enabled } = {}) {
     const current = this.read();
-    if (input.baseRevision != null && Number(input.baseRevision) !== current.revision) {
+    const nextEnabled = normalizeRuntimeTasksEnabled(enabled, current.enabled);
+    if (baseRevision !== current.revision) {
       throw Object.assign(new Error("the runtime tasks changed since they were read"), {
         code: "RUNTIME_TASKS_CONFLICT",
         revision: current.revision,
       });
     }
-    const cards = normalizeRuntimeTaskCards(input.cards, { aiJudgeAvailable: true });
+    const cards = normalizeRuntimeTaskCards(inputCards, { aiJudgeAvailable: true });
     if (!this.aiJudgeAvailable) {
       for (const card of cards) {
         if (card.judge.kind !== "ai") continue;
@@ -137,6 +141,7 @@ export class RuntimeTaskStore {
     const dir = this.dir();
     const state = {
       revision: current.revision + 1,
+      enabled: nextEnabled,
       cards,
       updatedAt: new Date(this.now()).toISOString(),
     };
@@ -191,8 +196,8 @@ export class RuntimeTaskStore {
     if (action === "get") return this.snapshot();
     if (action === "log") return { entries: this.log({ limit: body.limit }) };
     if (action === "set") {
-      const snapshot = this.setCards(body);
-      onChanged?.();
+      const snapshot = this.setSnapshot(body);
+      onChanged?.(snapshot);
       return snapshot;
     }
     throw Object.assign(new Error(`unknown runtime task action ${String(action).slice(0, 32)}`), {
