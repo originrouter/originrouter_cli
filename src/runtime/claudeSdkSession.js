@@ -100,11 +100,10 @@ import {
   getSessionModel,
   directProvidersForTransport,
   modelControlForTransport,
-  resolveLaunchModelTarget,
   resolvePricingTarget,
   seedSessionModelFromDeviceRoute,
   setSessionModel,
-  validateSessionModelTarget,
+  resolveSessionModelTarget,
 } from "../proxy/sessionModels.js";
 import {
   claudeTranscriptPathForSession,
@@ -547,7 +546,9 @@ export async function runClaudeSdkSession(rawArgs) {
       model: options.model,
       provider: options.provider,
       launchProvider: options.launchProvider,
+      launchAlias: launchProvider?.proxyAlias ?? null,
       allowedProviders: directProvidersForTransport(providerResult),
+      directOnly: providerResult.source !== "routes",
     });
     if (launchModel.applied) {
       effectiveOptions = { ...options, model: undefined };
@@ -1251,21 +1252,13 @@ export async function runClaudeSdkSession(rawArgs) {
         });
         return false;
       }
-      const target = requestedProvider
-        ? validateSessionModelTarget(config, {
-          provider: requestedProvider,
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        })
-        : resolveLaunchModelTarget(config, {
-          agent: "claude",
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        });
-      if (!target.ok || (launchProvider && providerResult.source !== "routes" && target.provider !== options.launchProvider)) {
+      const target = resolveSessionModelTarget(config, providerResult, {
+        agent: "claude", provider: requestedProvider, model: requested,
+      });
+      if (!target.ok) {
         await reportSessionModel(payload?.requestId || null, {
           accepted: false,
-          reason: target.reason || "provider_unsupported_for_session",
+          reason: target.reason,
         });
         return false;
       }

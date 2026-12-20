@@ -25,6 +25,7 @@ import { join } from "node:path";
 
 import {
   agentAliasSlots,
+  clampReasoningEffortInBody,
   createAgentModelResolver,
   rewriteModelInBody,
   slotForAlias,
@@ -36,6 +37,7 @@ import {
   validateSessionModelTarget,
 } from "../src/proxy/sessionModels.js";
 import { activeAccountStateDir } from "../src/persistence/accounts.js";
+import { knownEffortLevels } from "../src/runtime/modelEffortCatalog.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "originrouter-model-rewrite-"));
 
@@ -140,6 +142,30 @@ assert.equal(
 );
 // Another session does not see it.
 assert.equal(resolver()("originrouter-claude-model"), "deepseek-chat");
+
+const slotConfig = {
+  ...baseConfig,
+  routes: {
+    ...baseConfig.routes,
+    claude: {
+      ...baseConfig.routes.claude,
+      haiku: { provider: "deepseek", model: "haiku-fixture" },
+      fable: { provider: "deepseek", model: "deepseek-chat", _fallback: true },
+    },
+  },
+};
+writeConfig(slotConfig);
+const sameProvider = resolver({ sessionId: "sess-1" });
+assert.equal(sameProvider("originrouter-claude-model"), "deepseek-reasoner");
+assert.equal(sameProvider("originrouter-claude-haiku"), "haiku-fixture");
+assert.equal(sameProvider("originrouter-claude-opus"), "deepseek-reasoner");
+assert.equal(sameProvider("originrouter-claude-fable"), "deepseek-reasoner");
+setSessionModel(stateDir, "session-cross", { agent: "claude", provider: "cloud", model: "claude-opus-4-7" });
+const crossProvider = resolver({ sessionId: "session-cross" });
+for (const alias of Object.values(agentAliasSlots("claude"))) {
+  assert.equal(crossProvider(alias), "claude-opus-4-7");
+}
+writeConfig(baseConfig);
 
 // An override written for the other runtime is not this session's.
 setSessionModel(stateDir, "sess-2", {
@@ -249,6 +275,17 @@ assert.equal(
 // A resolver that is not a function changes nothing.
 const aliasBody = body("originrouter-claude-model");
 assert.ok(rewriteModelInBody(aliasBody, null) === aliasBody);
+
+const effortBody = { reasoning: { effort: "max" }, reasoning_effort: "ultra" };
+clampReasoningEffortInBody(effortBody, "gpt-5.4", knownEffortLevels);
+assert.deepEqual(effortBody, { reasoning: { effort: "xhigh" }, reasoning_effort: "xhigh" });
+const off = { reasoning: { effort: "none" }, reasoning_effort: "disabled" };
+clampReasoningEffortInBody(off, "gpt-5.4", knownEffortLevels);
+assert.deepEqual(off, { reasoning: { effort: "none" }, reasoning_effort: "disabled" });
+const codexBody = Buffer.from(JSON.stringify({ model: "originrouter-codex-model", reasoning_effort: "ultra" }));
+assert.deepEqual(JSON.parse(rewriteModelInBody(codexBody, () => "gpt-5.4", {
+  effortLevelsForModel: knownEffortLevels,
+})), { model: "gpt-5.4", reasoning_effort: "xhigh" });
 
 // --- the transports -----------------------------------------------------
 

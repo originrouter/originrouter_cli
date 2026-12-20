@@ -176,11 +176,10 @@ export function handleRemoteEvent(payload, ctx) {
   ) {
     return ctx.applyAutonomy(payload);
   }
-  if (
-    payload.type === "agent.mode.set" &&
-    typeof ctx.adapter?.setMode === "function"
-  ) {
-    return ctx.adapter.setMode(payload, ctx.executor);
+  if (payload.type === "agent.mode.set") {
+    if (typeof ctx.adapter?.setMode === "function") return ctx.adapter.setMode(payload, ctx.executor);
+    if (typeof ctx.rejectUnsupportedMode === "function") return ctx.rejectUnsupportedMode(payload);
+    return false;
   }
   if (
     payload.type === "agent.model.set" &&

@@ -31,7 +31,7 @@ export class AiApprovalReviewer {
     this.onTelemetry = onTelemetry;
   }
 
-  async review({ request, classification, runtime, workspaceRoot, aiReviewPolicy }) {
+  async review({ request, classification, runtime, workspaceRoot, aiReviewPolicy, signal }) {
     const startedAt = Date.now();
     if (request?.containsSecret) return { decision: "escalate", reason: "secret_input", risk: "high", confidence: 1 };
     const credential = await ensureFreshAccessToken({
@@ -40,6 +40,7 @@ export class AiApprovalReviewer {
       fetchFn: this.fetchFn,
     });
     const token = accessTokenFor(credential, OAUTH_RESOURCES.AI)?.token;
+    signal?.throwIfAborted();
     if (!token) throw Object.assign(new Error("OriginRouter AI access token is unavailable"), { code: "AI_APPROVAL_AUTH_REQUIRED" });
     const response = await this.fetchFn(this.endpoint, {
       method: "POST",
@@ -70,7 +71,7 @@ export class AiApprovalReviewer {
         },
         ai_review_policy: aiReviewPolicy || null,
       }),
-      signal: AbortSignal.timeout(90_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90_000)]) : AbortSignal.timeout(90_000),
     });
     if (!response.ok) {
       const { aiClientError } = await import("./aiClientErrors.js");

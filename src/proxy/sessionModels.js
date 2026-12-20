@@ -28,7 +28,7 @@ import { dirname, join } from "node:path";
 import { activeAccountStateDir } from "../persistence/accounts.js";
 import { defaultModelForSlot } from "../config/deviceDefaults.js";
 import { enabledProviderModelEntries } from "../config/providerModels.js";
-import { fallbackModelsFor, routeProviderForRead } from "../config/routes.js";
+import { ROUTE_AGENTS, ROUTE_DEFS, aliasesForRoute, fallbackModelsFor, routeProviderForRead } from "../config/routes.js";
 
 export const SESSION_MODELS_SCHEMA = "originrouter-session-models-v1";
 
@@ -103,16 +103,18 @@ export function modelControlForTransport(source) {
  * that cannot start, which is a different sentence.
  */
 export function routeModelControl(config, agent) {
+  return modelControlForTransport(modelTransportForRoute(config, agent));
+}
+
+export function modelTransportForRoute(config, agent) {
   const name = String(agent || "").trim();
-  if (!name) return "unsupported";
   const entry = config?.routes?.[name]?.main;
   const record = entry?.provider ? config?.providers?.[entry.provider] : null;
   const provider = record ? (routeProviderForRead(record) || record) : null;
-  if (!provider) return modelControlForTransport("inherited");
-  if (provider.type === "remote") return modelControlForTransport("remote-coding");
-  if (provider.type === "originrouter") return modelControlForTransport("originrouter-coding");
-  if (provider.type === "proxy") return modelControlForTransport("routes");
-  return modelControlForTransport("inherited");
+  if (provider?.type === "remote") return "remote-coding";
+  if (provider?.type === "originrouter") return "originrouter-coding";
+  if (provider?.type === "proxy") return "routes";
+  return "inherited";
 }
 
 /**
@@ -191,6 +193,9 @@ export function readSessionModels(stateDir) {
         model,
         ...(typeof entry.launchProvider === "string" && entry.launchProvider.trim()
           ? { launchProvider: entry.launchProvider.trim() }
+          : {}),
+        ...(entry.launchAlias === null || typeof entry.launchAlias === "string"
+          ? { launchAlias: entry.launchAlias }
           : {}),
         updated_at: typeof entry.updated_at === "string" ? entry.updated_at : null,
       };
@@ -275,9 +280,10 @@ function litellmProviderRecord(config, providerName) {
  * directly. Those serve their own catalogue, which the device cannot
  * enumerate, so the upstream is the authority: an id the device has never
  * heard of is accepted, and only a provider the device *does* know about but
- * that has no such model enabled is refused.
+ * that has no such model enabled is refused. With `directOnly`, providers
+ * outside the transport's list are rejected before the LiteLLM lookup.
  */
-export function validateSessionModelTarget(config, { provider, model, allowedProviders = [] } = {}) {
+export function validateSessionModelTarget(config, { provider, model, allowedProviders = [], directOnly = false } = {}) {
   const providerName = String(provider || "").trim();
   const modelId = String(model || "").trim();
   if (!providerName) return { ok: false, reason: "provider_required" };
@@ -285,6 +291,9 @@ export function validateSessionModelTarget(config, { provider, model, allowedPro
   const direct = (Array.isArray(allowedProviders) ? allowedProviders : [])
     .map((name) => String(name || "").trim())
     .filter(Boolean);
+  if (directOnly && !direct.includes(providerName)) {
+    return { ok: false, reason: "provider_unsupported_for_session" };
+  }
   if (direct.includes(providerName)) {
     const record = config?.providers?.[providerName];
     if (!record) return { ok: false, reason: "provider_not_found" };
@@ -308,19 +317,22 @@ export function validateSessionModelTarget(config, { provider, model, allowedPro
   return { ok: true, provider: providerName, model: modelId };
 }
 
-export function setSessionModel(stateDir, sessionId, { agent, provider, model, launchProvider } = {}) {
+export function setSessionModel(stateDir, sessionId, { agent, provider, model, launchProvider, launchAlias } = {}) {
   const id = String(sessionId || "").trim();
   if (!id) throw new Error("session id is required");
   const providerName = String(provider || "").trim();
   const modelId = String(model || "").trim();
   if (!providerName || !modelId) throw new Error("provider and model are required");
   const document = readSessionModels(stateDir);
-  const pinnedProvider = launchProvider || document.sessions[id]?.launchProvider;
+  const previous = document.sessions[id];
+  const pinnedProvider = launchProvider || previous?.launchProvider;
+  const pinnedAlias = launchAlias === undefined ? previous?.launchAlias : launchAlias;
   document.sessions[id] = {
     agent: String(agent || "").trim(),
     provider: providerName,
     model: modelId,
     ...(pinnedProvider ? { launchProvider: pinnedProvider } : {}),
+    ...(pinnedProvider && pinnedAlias !== undefined ? { launchAlias: pinnedAlias } : {}),
     updated_at: new Date().toISOString(),
   };
   return writeSessionModels(stateDir, document);
@@ -425,7 +437,7 @@ export function resolvePricingTarget(config, sessionModel, fallback = {}) {
  * `allowedProviders` are the transport's direct upstreams; see
  * `validateSessionModelTarget`.
  */
-export function resolveLaunchModelTarget(config, { agent, model, provider, allowedProviders = [] } = {}) {
+export function resolveLaunchModelTarget(config, { agent, model, provider, allowedProviders = [], directOnly = false } = {}) {
   const raw = String(model || "").trim();
   if (!raw) return { ok: false, reason: "model_required" };
   const providers = config?.providers || {};
@@ -437,6 +449,7 @@ export function resolveLaunchModelTarget(config, { agent, model, provider, allow
         provider: name,
         model: raw.slice(name.length + 1),
         allowedProviders,
+        directOnly,
       });
     }
   }
@@ -447,7 +460,16 @@ export function resolveLaunchModelTarget(config, { agent, model, provider, allow
     provider: fallbackProvider,
     model: raw,
     allowedProviders,
+    directOnly,
   });
+}
+
+export function resolveSessionModelTarget(config, providerResult, { agent, provider, model }) {
+  const allowedProviders = directProvidersForTransport(providerResult);
+  const directOnly = providerResult?.source !== "routes";
+  return provider
+    ? validateSessionModelTarget(config, { provider, model, allowedProviders, directOnly })
+    : resolveLaunchModelTarget(config, { agent, model, allowedProviders, directOnly });
 }
 
 function deviceRouteProviderFor(config, agent) {
@@ -464,15 +486,18 @@ function deviceRouteProviderFor(config, agent) {
  * a concrete id handed straight through would name a model the proxy cannot
  * resolve.
  */
-export function applyLaunchSessionModel(config, stateDir, sessionId, { agent, model, provider, launchProvider, allowedProviders = [] } = {}) {
+export function applyLaunchSessionModel(config, stateDir, sessionId, {
+  agent, model, provider, launchProvider, launchAlias, allowedProviders = [], directOnly = false,
+} = {}) {
   if (!String(model || "").trim()) return { applied: false, reason: "model_absent" };
-  const target = resolveLaunchModelTarget(config, { agent, model, provider, allowedProviders });
+  const target = resolveLaunchModelTarget(config, { agent, model, provider, allowedProviders, directOnly });
   if (!target.ok) return { applied: false, reason: target.reason };
   setSessionModel(stateDir, sessionId, {
     agent,
     provider: target.provider,
     model: target.model,
     launchProvider,
+    launchAlias,
   });
   return { applied: true, provider: target.provider, model: target.model };
 }
@@ -504,21 +529,62 @@ export function createSessionModelReader(stateDir) {
   };
 }
 
+export function findPriorConversationSessionModel(stateDir, catalog, { agent, nativeSessionId, conversationId } = {}) {
+  const id = conversationId || catalog?.conversationIdForNativeSession?.(agent, nativeSessionId);
+  const conversation = id ? catalog?.getConversation?.(id) : null;
+  if (!conversation || (agent && conversation.agent_type !== agent)) return null;
+  const sessions = readSessionModels(stateDir).sessions;
+  for (const run of conversation.runs || []) {
+    const entry = run.originrouter_session_id ? sessions[run.originrouter_session_id] : null;
+    if (!entry?.model || !entry.provider || (agent && entry.agent && entry.agent !== agent)) continue;
+    const { provider, model, launchProvider } = entry;
+    return { provider, model, ...(launchProvider ? { launchProvider } : {}) };
+  }
+  return null;
+}
+
+export function validatePriorSessionModel(config, entry, providerResult) {
+  if (!entry || modelControlForTransport(providerResult?.source) !== "supported") return null;
+  const target = resolveSessionModelTarget(config, providerResult, entry);
+  return target.ok ? entry : null;
+}
+
+function isLaunchAlias(entry, aliases, slug) {
+  if (!entry?.launchProvider || !slug || !Object.hasOwn(aliases, slug)) return false;
+  const route = aliases[slug];
+  return route?.provider === entry.launchProvider
+    && slug === `${route.provider}/${route.upstream_model}`
+    // Older wrappers recorded only the launch provider. Their matches are
+    // scoped to that provider's rendered model aliases.
+    && (entry.launchAlias === undefined || slug === entry.launchAlias);
+}
+
+export function launchModelAliases(entry, aliases) {
+  if (!entry?.launchProvider || entry.launchAlias === null) return [];
+  if (entry.launchAlias) return isLaunchAlias(entry, aliases, entry.launchAlias) ? [entry.launchAlias] : [];
+  return Object.keys(aliases).filter((slug) => isLaunchAlias(entry, aliases, slug));
+}
+
 /**
  * Build the gateway-side resolver.
  *
- * It resolves a request to `{ provider, model, alias }` when the session has an
- * override, and to null otherwise. `knownAliases` is the route map's alias table:
- * the proxy publishes every enabled `<provider>/<model.id>` there, so checking
- * against it needs no config read and automatically rejects a model that was
- * disabled after the override was written.
+ * The route map lists every model the running LiteLLM proxy can serve. When
+ * live config is available, also check that the current override is still
+ * enabled there. Each request must name a route or the session's launch alias.
  */
 export function createSessionModelResolver({
   stateDir,
   knownAliases = () => ({}),
+  readConfig = null,
   logger = null,
+  readSessionModels = createSessionModelReader(stateDir),
 } = {}) {
-  const current = createSessionModelReader(stateDir);
+  const routeAliases = new Map();
+  for (const runtime of ROUTE_AGENTS) {
+    for (const slot of ROUTE_DEFS[runtime].slots) {
+      for (const alias of aliasesForRoute(runtime, slot)) routeAliases.set(alias, { runtime, slot });
+    }
+  }
   let warned = "";
 
   return function resolve(headers, document) {
@@ -529,10 +595,26 @@ export function createSessionModelResolver({
       return null;
     }
     if (!sessionId) return null;
-    const entry = current()[sessionId];
-    if (!entry) return null;
+    const entry = readSessionModels()[sessionId];
+    if (!entry?.model) return null;
+    const route = routeAliases.get(document?.model);
+    const aliases = knownAliases();
+    if (route ? entry.agent && entry.agent !== route.runtime : !isLaunchAlias(entry, aliases, document?.model)) {
+      return null;
+    }
+    const config = readConfig?.();
+    if (route?.runtime === "claude" && route.slot !== "main") {
+      const liveRoutes = config?.routes?.claude;
+      const liveSlot = liveRoutes?.[route.slot];
+      const renderedSlot = aliases[document.model];
+      const explicit = liveRoutes
+        ? liveSlot?.model && !liveSlot._fallback
+        : renderedSlot?.explicit;
+      const provider = liveSlot?.provider || renderedSlot?.provider;
+      if (explicit && (!entry.provider || entry.provider === provider)) return null;
+    }
     const alias = `${entry.provider}/${entry.model}`;
-    if (!knownAliases()[alias]) {
+    if (!Object.hasOwn(aliases, alias) || (config && !validateSessionModelTarget(config, entry).ok)) {
       // The provider was deleted or the model disabled while the session ran.
       // Falling back to the device route is the documented behaviour; say it
       // once per session so the log does not fill up per turn.
@@ -544,6 +626,6 @@ export function createSessionModelResolver({
       }
       return null;
     }
-    return { sessionId, provider: entry.provider, model: entry.model, alias };
+    return { sessionId, agent: entry.agent || route?.runtime, provider: entry.provider, model: entry.model, alias };
   };
 }

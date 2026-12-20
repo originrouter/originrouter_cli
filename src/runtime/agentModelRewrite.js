@@ -89,7 +89,7 @@ function configPath(stateDir) {
 // The device config is read on the request path, so it is cached behind the
 // same mtime+size guard the session-model file uses. Writers replace the file
 // atomically, so a torn read is not possible.
-function createConfigReader(stateDir) {
+export function createAgentModelConfigReader(stateDir) {
   let cached = null;
   let stamp = "";
 
@@ -135,16 +135,21 @@ function createConfigReader(stateDir) {
  * @param {function(): object} [options.sessionModels] the session override table
  * @returns {(alias: string) => string|null}
  */
-export function createAgentModelResolver({
+export function createAgentModelResolver(options = {}) {
+  const resolve = createAgentModelTargetResolver(options);
+  return (alias) => resolve(alias)?.model || null;
+}
+
+export function createAgentModelTargetResolver({
   agent,
   agents = null,
   stateDir,
   sessionId = "",
   fallbackModels = {},
   sessionModels = null,
+  readConfig = createAgentModelConfigReader(stateDir),
 } = {}) {
   const overrides = sessionModels || createSessionModelReader(stateDir);
-  const config = createConfigReader(stateDir);
   const agentList = (Array.isArray(agents) && agents.length ? agents : [agent])
     .filter(Boolean);
 
@@ -162,6 +167,8 @@ export function createAgentModelResolver({
     }
     if (!slot) return null;
 
+    const config = readConfig();
+    const rawRoutes = getAgentRoutes(config, owner);
     // 1. The session's own override — what the reader picked in the App.
     //    A provider that has since been deleted falls through to the route.
     //    An override written for the other runtime is not this session's.
@@ -170,31 +177,37 @@ export function createAgentModelResolver({
       const entryAgent = String(entry.agent || "").trim();
       if (!entryAgent || entryAgent === owner) {
         const providerName = String(entry.provider || "").trim();
-        const provider = providerName ? config().providers?.[providerName] : null;
-        if (!providerName || provider) return String(entry.model);
+        if (!providerName || config.providers?.[providerName]) {
+          const auxiliary = slot === ROUTE_DEFS[owner].primarySlot ? null : rawRoutes[slot];
+          if (auxiliary?.model && !auxiliary._fallback
+              && (!providerName || !auxiliary.provider || providerName === auxiliary.provider)) {
+            return { provider: auxiliary.provider || null, model: String(auxiliary.model) };
+          }
+          return { provider: providerName || null, model: String(entry.model) };
+        }
       }
     }
 
     // 2. The device route for this slot — what the frontend set.
     let routes = null;
     try {
-      routes = effectiveAgentRoutes(owner, getAgentRoutes(config(), owner));
+      routes = effectiveAgentRoutes(owner, rawRoutes);
     } catch {
       // An inconsistent route table is not this request's problem: the
       // launch-time model still answers it.
     }
+    const providerName = routes?.[slot]?.provider || routes?.main?.provider || null;
     const routed = routes?.[slot]?.model;
-    if (routed) return String(routed);
+    if (routed) return { provider: providerName, model: String(routed) };
 
     // 3. The provider's own model — the route's provider still exists, but
     //    the route no longer names a model for this slot.
-    const providerName = routes?.main?.provider;
-    const provider = providerName ? config().providers?.[providerName] : null;
-    if (provider?.model) return String(provider.model);
+    const provider = providerName ? config.providers?.[providerName] : null;
+    if (provider?.model) return { provider: providerName, model: String(provider.model) };
 
     // 4. The model the session started on.
     const fallback = fallbackModels[slot] || fallbackModels.main || null;
-    if (fallback) return String(fallback);
+    if (fallback) return { provider: providerName, model: String(fallback) };
 
     // 5. The device's default model — the profile a device falls back to when
     //    it has no route of its own. It is the initial value of this map: a
@@ -207,10 +220,34 @@ export function createAgentModelResolver({
     const providerType = provider?.type || null;
     if (!providerType || providerType === "originrouter") {
       const deviceDefault = defaultModelForSlot(owner, slot);
-      if (deviceDefault) return deviceDefault;
+      if (deviceDefault) return { provider: providerName, model: deviceDefault };
     }
     return null;
   };
+}
+
+const REASONING_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+
+function isPlainObject(value) {
+  return value != null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+}
+
+export function clampReasoningEffortInBody(document, targetModel, effortLevelsFn) {
+  if (!isPlainObject(document) || !targetModel || typeof effortLevelsFn !== "function") return;
+  if (typeof document.reasoning?.effort !== "string" && typeof document.reasoning_effort !== "string") return;
+  const levels = effortLevelsFn(targetModel);
+  if (!Array.isArray(levels)) return;
+  const supported = levels.filter((level) => REASONING_EFFORT_ORDER.includes(level));
+  if (!supported.length) return;
+
+  const clamp = (params, key) => {
+    const level = params[key];
+    if (typeof level !== "string" || supported.includes(level) || level === "disabled" || level === "none") return;
+    const lower = REASONING_EFFORT_ORDER.slice(0, Math.max(0, REASONING_EFFORT_ORDER.indexOf(level)));
+    params[key] = lower.findLast((candidate) => supported.includes(candidate)) ?? supported.at(-1);
+  };
+  if (isPlainObject(document.reasoning)) clamp(document.reasoning, "effort");
+  clamp(document, "reasoning_effort");
 }
 
 /**
@@ -226,7 +263,7 @@ export function createAgentModelResolver({
  * @param {(alias: string) => string|null} resolve
  * @returns {Buffer}
  */
-export function rewriteModelInBody(body, resolve) {
+export function rewriteModelInBody(body, resolve, { effortLevelsForModel = null } = {}) {
   if (!body || body.length === 0) return body;
   if (typeof resolve !== "function") return body;
   let document;
@@ -240,5 +277,6 @@ export function rewriteModelInBody(body, resolve) {
   const concrete = resolve(document.model);
   if (!concrete || concrete === document.model) return body;
   document.model = concrete;
+  clampReasoningEffortInBody(document, concrete, effortLevelsForModel);
   return Buffer.from(JSON.stringify(document), "utf8");
 }

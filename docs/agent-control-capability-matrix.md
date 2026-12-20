@@ -9,7 +9,7 @@ apply to the active process.
 | --- | --- | --- | --- | --- | --- |
 | `originrouter claude` | Yes | Yes | PermissionRequest, AskUserQuestion, ExitPlanMode, MCP form/URL | Native confirmed control when observed | Claude transcript JSONL |
 | `originrouter claude-terminal` | Yes | Yes | Tool permissions, questions, plan approval, MCP form/URL | Yes | Claude transcript JSONL |
-| `originrouter codex` | Yes | Yes | Official TUI and App share command/file/permission approvals and questions on compatible launches | Display only | Codex rollout JSONL |
+| `originrouter codex` | Yes | Yes | Shared command/file/permission approvals and questions through the native bridge | Default and Plan through the bridge | Codex rollout JSONL |
 | `originrouter codex-terminal` | Yes | Yes | Command/file/permission approval, user input, MCP form/URL | Yes | Live app-server events |
 
 
@@ -23,8 +23,9 @@ See [the current agy matrix](antigravity-feature-parity.md) and the three launch
 comparisons in the READMEs. `--native-config` selects model configuration, not
 TUI versus managed transport; Claude/Codex gateway model ownership is unchanged.
 
-Unattended execution is supported by managed Claude, native Claude through
-its Hook channel, and managed Codex. Native Codex uses Codex's own approval policy and supports manual answers from either device.
+Unattended execution is supported by managed and native Claude, managed
+Codex, and native Codex through its bridge. The OriginRouter policy decides
+which native Codex requests need a manual answer from the reader.
 See [agent-autonomy.md](./agent-autonomy.md) for the guarded/full decision
 boundary.
 
@@ -42,6 +43,10 @@ against a per-session, authenticated loopback bridge to one local Codex app-serv
 The first answer from the terminal or App completes the original request.
 The App can open a session while it is waiting and recover the pending card.
 The rollout for the TUI's own thread supplies history and activity.
+The App can change Default/Plan mode and the effort supported by the active
+model. Routed sessions keep the gateway alias when the App switches upstream
+models. With `--native-config`, the model picker uses the official client's
+catalogue.
 
 Run `node scripts/test-codex-native-live.mjs` to exercise the installed official
 TUI with an isolated daemon and a scripted local model endpoint. Pass
@@ -50,8 +55,8 @@ TUI with an isolated daemon and a scripted local model endpoint. Pass
 Older Codex versions without authenticated `--remote`, explicit remote endpoints,
 local-only launch options (including `--worktree`, `--add-dir`, `--profile`,
 and `--no-daemon`), and noninteractive Codex subcommands use the existing native
-launch path. These launches keep terminal input and interrupt; approvals stay in Codex.
-Use `originrouter codex-terminal` for OriginRouter-managed unattended approval policies.
+launch path. These launches retain terminal input and interrupt. Codex owns
+their approvals and the App marks autonomy, mode and effort as unsupported.
 
 Both Codex runtimes still mirror non-blocking state. Native Codex reads the
 rollout JSONL for messages, reasoning summaries, tools, web search, plan/goal

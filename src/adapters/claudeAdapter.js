@@ -1,5 +1,5 @@
 import { buildPtyPromptText } from "../attachments/attachmentDelivery.js";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compareSemver } from "../update/semver.js";
@@ -24,7 +24,9 @@ import {
 } from "../config/agentInteractionTimeout.js";
 import { readClaudeConversationHistory } from "../runtime/claudeConversationHistory.js";
 import { CLAUDE_PTY_EFFORT_LEVELS } from "../runtime/agentEffort.js";
-import { readConfig } from "../persistence/state.js";
+import { clampReasoningEffortInBody } from "../runtime/agentModelRewrite.js";
+import { readerEffortLevels } from "../runtime/modelEffortCatalog.js";
+import { getStateDir, readConfig } from "../persistence/state.js";
 import { TerminalResponseFilter } from '../utils/terminalResponses.js';
 
 const CLAUDE_NATIVE_MODES = Object.freeze([
@@ -697,22 +699,35 @@ export class ClaudeAdapter extends TerminalAdapter {
   // the runtime has.
   availableEfforts() {
     if (this.effortControl !== "supported") return [];
-    return [...this.effortLevels];
+    return this.effortLevels.filter((level) => !this.modelEffortLevels || this.modelEffortLevels.includes(level));
   }
 
   effortStatusEvent({ accepted, reason, requestId } = {}) {
+    const levels = this.availableEfforts();
     return {
       type: "agent.effort.status",
       provider: "claude",
       runtime: "claude-pty",
       sessionId: this.sessionId,
-      effort: this.currentEffort,
-      effortControl: this.effortControl,
-      availableEfforts: this.availableEfforts(),
+      effort: !this.modelEffortLevels || levels.includes(this.currentEffort) ? this.currentEffort : null,
+      effortControl: levels.length ? "supported" : "unsupported",
+      availableEfforts: levels,
       ...(accepted == null ? {} : { accepted: Boolean(accepted) }),
       ...(reason ? { reason: safeText(reason, 128) } : {}),
       ...(requestId ? { requestId: safeText(requestId, 96) } : {}),
     };
+  }
+
+  async reconcileEffortWithModel({ model, provider, config, executor }) {
+    this.modelEffortLevels = readerEffortLevels(config, model, provider);
+    const supported = this.availableEfforts();
+    if (this.currentEffort && supported.length && !supported.includes(this.currentEffort)) {
+      const settings = { reasoning_effort: this.currentEffort };
+      clampReasoningEffortInBody(settings, model, () => supported);
+      await this.setEffort({ effort: settings.reasoning_effort }, executor);
+    }
+    this.pendingEvents.push(this.effortStatusEvent());
+    this.onEventsReady?.();
   }
 
   // Reads the session's level out of the terminal.
@@ -778,7 +793,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     };
     if (this.effortControl !== "supported") return fail("effort_control_unsupported");
     if (!this.sessionReady) return fail("effort_change_not_ready");
-    if (!this.effortLevels.includes(requested)) {
+    if (!this.availableEfforts().includes(requested)) {
       return fail("effort_level_unsupported");
     }
     if (!executor || typeof executor.write !== "function") {
@@ -893,15 +908,38 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.settingsOverride = override || null;
   }
 
+  setInjections({ instructions = "", deviceMcpConfig = null }) {
+    const optionArgs = this.args.slice(0, this.args.includes("--") ? this.args.indexOf("--") : this.args.length);
+    const has = (flag) => optionArgs.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+    this.appendedInstructions = has("--system-prompt") ? "" : instructions;
+    this.deviceMcpConfig = has("--strict-mcp-config") ? null : deviceMcpConfig;
+  }
+
+  get supportsDeviceTools() { return Boolean(this.mcpConfigPath); }
+
   buildLaunch() {
     const args = [...this.args];
-    if (this.turnPlugin) args.push("--plugin-dir", this.turnPlugin);
+    const flags = [];
+    if (this.turnPlugin) flags.push("--plugin-dir", this.turnPlugin);
     if (this.hookSettingsPath) {
       // Always last: Claude Code's flagSettings layer is what makes the
       // transport override outrank ~/.claude/settings.json, and the user
       // never types this flag.
-      args.push("--settings", this.hookSettingsPath);
+      flags.push("--settings", this.hookSettingsPath);
     }
+    if (this.mcpConfigPath) flags.push("--mcp-config", this.mcpConfigPath);
+    const separator = args.includes("--") ? args.indexOf("--") : args.length;
+    if (this.appendedInstructions) {
+      const flag = "--append-system-prompt";
+      const index = args.slice(0, separator).findLastIndex((arg) => arg === flag || arg.startsWith(`${flag}=`));
+      if (index < 0) flags.push(flag, this.appendedInstructions);
+      else if (args[index] === flag && index + 1 < separator) {
+        args[index + 1] += `\n\n${this.appendedInstructions}`;
+      } else if (args[index].startsWith(`${flag}=`)) {
+        args[index] += `\n\n${this.appendedInstructions}`;
+      }
+    }
+    args.splice(separator, 0, ...flags);
     return {
       command: "claude",
       args,
@@ -919,6 +957,16 @@ export class ClaudeAdapter extends TerminalAdapter {
   }
 
   async beforeStart({ sessionId, send, onEventsReady, attachmentContext }) {
+    if (this.deviceMcpConfig) {
+      const directory = join(getStateDir(), "tmp", "claude-mcp");
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      this.mcpConfigPath = join(directory, `session-mcp-${process.pid}.json`);
+      const { command, args, env } = this.deviceMcpConfig;
+      writeFileSync(this.mcpConfigPath, JSON.stringify({ mcpServers: {
+        originrouter_device: { command, args, env },
+      } }), { mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(this.mcpConfigPath, 0o600);
+    }
     this.attachmentContext = attachmentContext;
     this.scanner.attachmentContext = attachmentContext;
     this.onEventsReady = onEventsReady;
@@ -1208,6 +1256,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       registerPermissionRequest: true,
       registerElicitation: true,
       settingsOverride: this.settingsOverride,
+      allowDeviceToolsMcp: this.supportsDeviceTools,
       // Same value the hook server was started with above. Read again rather
       // than held in a field so a config change between the two is not
       // possible to half-apply — both are written from one expression, and a
@@ -1582,6 +1631,8 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.hookServer?.cancelAllSilently?.();
     this.hookServer?.stop();
     cleanupClaudeHookSettings(this.hookSettingsPath);
+    cleanupClaudeHookSettings(this.mcpConfigPath);
+    this.mcpConfigPath = null;
     this.pendingInteractionInputs.clear();
     this.pendingInteractionIdsByIdentity.clear();
   }

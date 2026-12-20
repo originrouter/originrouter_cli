@@ -12,6 +12,7 @@ import {
   readSessionModels,
   resolveLaunchModelTarget,
   resolvePricingTarget,
+  resolveSessionModelTarget,
   routeModelControl,
   sessionIdFromCredential,
   sessionIdFromHeaders,
@@ -56,6 +57,7 @@ const config = {
       deviceId: "dev-1",
       models: [{ id: "remote-model", enabled: true }],
     },
+    cloud: { name: "cloud", type: "originrouter" },
   },
   routes: {
     claude: { main: { provider: "deepseek", model: "deepseek-chat" } },
@@ -107,6 +109,26 @@ assert.equal(
 );
 
 // --- storage -------------------------------------------------------------
+
+for (const [source, provider, model] of [
+  ["originrouter-coding", "cloud", "cloud-model"],
+  ["remote-coding", "remote", "remote-model"],
+  ["routes", "deepseek", "deepseek-chat"],
+]) {
+  const routed = { ...config, routes: { codex: { main: { provider, model } } } };
+  const transport = { source, routes: routed.routes.codex };
+  assert.deepEqual(resolveSessionModelTarget(routed, transport, { agent: "codex", model }), {
+    ok: true, provider, model,
+  });
+  const foreign = { provider: "openai-codex", model: "gpt-5-codex" };
+  const expected = source === "routes"
+    ? { ok: true, ...foreign }
+    : { ok: false, reason: "provider_unsupported_for_session" };
+  assert.deepEqual(resolveSessionModelTarget(routed, transport, { agent: "codex", ...foreign }), expected);
+  assert.deepEqual(resolveSessionModelTarget(routed, transport, {
+    agent: "codex", model: `${foreign.provider}/${foreign.model}`,
+  }), expected);
+}
 
 setSessionModel(stateDir, "claude-1", { agent: "claude", provider: "deepseek", model: "deepseek-reasoner" });
 assert.deepEqual(getSessionModel(stateDir, "claude-1"), {

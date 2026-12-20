@@ -205,13 +205,20 @@ test("the proxy publishes a model's levels to Codex, alias included", async () =
   await proxy.start();
   try {
     const status = proxy.status();
-    const response = await fetch(
-      `http://${status.host}:${status.port}/coding/v1/models?client_version=0.155.1`,
-      { method: "GET", headers: { Authorization: `Bearer ${status.localToken}` } },
+    const catalogRequest = (endpoint) => fetch(
+      `http://${status.host}:${status.port}/coding/v1/${endpoint}?client_version=0.155.1`,
+      { headers: { Authorization: `Bearer ${status.localToken}` } },
     );
+    const response = await catalogRequest("codex-models");
     assert.equal(response.status, 200);
     const payload = await response.json();
+    assert.deepEqual(await (await catalogRequest("models")).json(), payload);
     const bySlug = new Map(payload.models.map((model) => [model.slug, model]));
+    assert.equal(bySlug.get(CODEX_MAIN_ALIAS).display_name, CODEX_MAIN_ALIAS);
+    assert.equal(bySlug.get(CODEX_MAIN_ALIAS).visibility, "list");
+    assert.equal(bySlug.get(CODEX_MAIN_ALIAS).priority, 0);
+    assert.equal(bySlug.get("gpt-5.4").visibility, "hide");
+    assert.equal(bySlug.get("gpt-5.4").priority, 100);
 
     // The model's own levels, so Codex's picker and its clamping agree with
     // what the device publishes.

@@ -541,6 +541,7 @@ function policyEvaluationSummary(evaluation) {
 
 export async function resolveWithAutonomy({
   request,
+  signal,
   profile,
   allowedScopes,
   workspaceRoot,
@@ -554,6 +555,7 @@ export async function resolveWithAutonomy({
   workspaceApprovalPolicy = null,
   stateDir = "",
 }) {
+  signal?.throwIfAborted();
   const normalizedProfile = normalizeAutonomyProfile(profile);
   if ([INTERACTION_KINDS.QUESTIONS, INTERACTION_KINDS.FORM].includes(request?.kind)) {
     return requestInteraction(request);
@@ -649,10 +651,13 @@ export async function resolveWithAutonomy({
         runtime,
         workspaceRoot,
         aiReviewPolicy,
+        signal,
       });
     } catch {
+      signal?.throwIfAborted();
       return requestInteraction(request);
     }
+    signal?.throwIfAborted();
     if (!isCurrent() || !review || !["allow", "deny", "escalate"].includes(review.decision)) {
       return requestInteraction(request);
     }

@@ -2,6 +2,8 @@ import { enabledProviderModelEntries, remoteShareModelEntries } from "../config/
 import {
   ROUTE_AGENTS,
   aliasesForRoute,
+  effectiveAgentRoutes,
+  getAgentRoutes,
   resolveAgentRoutes,
   routeProviderForRead,
 } from "../config/routes.js";
@@ -55,7 +57,8 @@ export function buildCompatibilityRouteMap({
   if (mode === "route") {
     for (const name of Object.keys(providers)) addProviderModels(name);
     for (const agent of ROUTE_AGENTS) {
-      const resolved = resolveAgentRoutes(config, agent);
+      const routes = effectiveAgentRoutes(agent, getAgentRoutes(config, agent));
+      const resolved = resolveAgentRoutes({ ...config, routes: { [agent]: routes } }, agent);
       for (const entry of Object.values(resolved)) {
         if (!entry?.providerRecord) continue;
         for (const alias of aliasesForRoute(agent, entry.slot)) {
@@ -63,6 +66,7 @@ export function buildCompatibilityRouteMap({
             ...routeEntry(entry.provider, entry.providerRecord, entry.model),
             runtime: agent,
             slot: entry.slot,
+            explicit: !routes[entry.slot]?._fallback,
           };
         }
       }

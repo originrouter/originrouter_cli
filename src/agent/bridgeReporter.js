@@ -9,6 +9,7 @@ import { getStateDir } from "../persistence/state.js";
 import { DEFAULT_ORIGINROUTER_CONTROL_BASE_URL } from "../config/providerRoutes.js";
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { accessTokenFor, OAUTH_RESOURCES } from "../runtime/authContract.js";
+import { slotForAlias } from "../runtime/agentModelRewrite.js";
 import {
   isNonFinalTaskCompletion,
   normalizeTurnSeq,
@@ -167,6 +168,17 @@ export function buildRuntimeEventEnvelope({
   const native = safeText(nativeSessionId, 191);
   const turnState = normalizeTurnState(event?.turn_state ?? event?.turnState);
   const turnSeq = normalizeTurnSeq(event?.turn_seq ?? event?.turnSeq);
+  const reportsModel = projected.eventType === "session_started" || projected.eventType === "agent.model.status";
+  const runtime = reportsModel ? safeText(event?.runtime, 32) : "";
+  const modelSource = safeText(projected.modelSource || (reportsModel ? event?.source : ""), 16);
+  const nativeModels = modelSource === "native" && Array.isArray(event?.availableModels)
+    ? event.availableModels.slice(0, 256).map((item) => ({
+        id: safeText(item?.id, 191),
+        displayName: safeText(item?.displayName, 191),
+        provider: safeText(item?.provider, 191),
+        providerName: safeText(item?.providerName, 191),
+      })).filter((item) => item.id)
+    : null;
   return {
     session_id: safeText(sessionId, 64),
     agent_type: safeText(agentType, 32),
@@ -175,6 +187,10 @@ export function buildRuntimeEventEnvelope({
     // writes it when non-empty, so the empty reports that precede it cannot
     // erase a value recorded by an earlier run of the same session.
     ...(native ? { native_session_id: native } : {}),
+    ...(runtime ? { runtime } : {}),
+    ...(reportsModel && typeof event?.supportsSubagentInput === "boolean"
+      ? { supports_subagent_input: event.supportsSubagentInput }
+      : {}),
     title: safeText(typeof title === "function" ? title() : title, 191),
     device_name: safeText(deviceName, 191),
     ...(safeText(workspaceDisplayPath, 4096)
@@ -195,14 +211,13 @@ export function buildRuntimeEventEnvelope({
     // The session's own model. Empty is a state — the session follows the
     // device route.
     //
-    // The models the device serves do NOT travel here. They are the device's
-    // fact, not this session's: they already go out in the local-control
-    // provider snapshot, and the App reads them from there when it opens the
-    // picker. A copy per event would be a stale duplicate.
-    model: safeText(projected.model, 191),
+    // Routed catalogues stay in the device snapshot. The models in the
+    // official client's catalogue belong to this running native session.
+    model: safeText(projected.model || (modelSource === "native" ? event?.model : ""), 191),
     model_provider: safeText(projected.modelProvider, 191),
-    model_source: safeText(projected.modelSource, 16),
-    model_control: safeText(projected.modelControl, 16),
+    model_source: modelSource,
+    model_control: safeText(projected.modelControl || (modelSource === "native" ? event?.modelControl : ""), 16),
+    ...(reportsModel && nativeModels ? { available_models: nativeModels } : {}),
     // Whether the device accepted the change, and why it refused. Null means
     // the device was not asked — the status only states what the session runs
     // on.
@@ -333,6 +348,7 @@ export function createRuntimeEventReporter({
         || (String(rawEvent?.type || "").startsWith("agent.task.") ? rawEvent?.id : "");
       const isDirectWrapper = context?.bundleOrigin === "direct_wrapper"
         || context?.bundle_origin === "direct_wrapper";
+      const routedModel = isDirectWrapper ? context?.sessionModel : null;
       if (isDirectWrapper && String(rawEvent?.type || "") === "agent.task.started" && rawTaskId) {
         activeDirectRootTaskId = String(rawTaskId);
       }
@@ -359,8 +375,10 @@ export function createRuntimeEventReporter({
         taskKind: rawEvent?.taskKind || rawEvent?.task_kind,
         modelTier: rawEvent?.modelTier || rawEvent?.model_tier,
         attempt: rawEvent?.attempt,
-        provider: rawEvent?.provider,
-        model: rawEvent?.model,
+        provider: routedModel && (!rawEvent?.provider || rawEvent.provider === agentType)
+          ? routedModel.provider : rawEvent?.provider,
+        model: routedModel && (!rawEvent?.model || slotForAlias(agentType, rawEvent.model) === "main")
+          ? routedModel.model : rawEvent?.model,
         responseId: rawEvent?.responseId || rawEvent?.response_id,
         gatewayResponseIds: rawEvent?.gatewayResponseIds
           || rawEvent?.gateway_response_ids

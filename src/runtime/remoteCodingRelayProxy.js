@@ -53,12 +53,16 @@ export class RemoteCodingRelayProxy {
     fetchFn = globalThis.fetch,
     proofProvider = null,
     modelResolverForSession = null,
+    codexCatalogProvider = null,
+    effortLevelsForModel = null,
   }) {
     this.relayUrl = relayUrl;
     this.stateDir = stateDir;
     this.deviceId = deviceId;
     this.targetDeviceId = targetDeviceId;
     this.fetchFn = fetchFn;
+    this.codexCatalogProvider = codexCatalogProvider;
+    this.effortLevelsForModel = effortLevelsForModel;
     // One proxy serves every session on this device, so the resolver is
     // asked per request: the session is named by the credential the agent
     // was started with.
@@ -153,6 +157,17 @@ export class RemoteCodingRelayProxy {
   }
 
   _handle(req, res) {
+    if (req.method === "GET" && req.url?.split("?", 1)[0] === "/v1/codex-models") {
+      try {
+        const catalog = this.codexCatalogProvider?.(req) || { models: [] };
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(catalog));
+      } catch {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "originrouter_codex_catalog_unavailable" }));
+      }
+      return;
+    }
     // The runtime is OpenAI-compatible (Codex) or Anthropic (Claude);
     // either way the body is JSON or SSE. We don't care which — the
     // worker just gets a verbatim forward.
@@ -176,7 +191,12 @@ export class RemoteCodingRelayProxy {
           // and it is not needed — the alias names the runtime by itself, and
           // the two alias tables are disjoint.
           const resolve = this.modelResolverForSession(sessionId);
-          body = rewriteModelInBody(rawBody, resolve);
+          body = rewriteModelInBody(rawBody, resolve, {
+            effortLevelsForModel: this.effortLevelsForModel
+              && ["/v1/responses", "/v1/chat/completions"].includes(req.url?.split("?", 1)[0])
+              ? (id) => this.effortLevelsForModel(id, sessionId)
+              : null,
+          });
         }
         const base64Body = body.length === 0 ? "" : body.toString("base64");
 

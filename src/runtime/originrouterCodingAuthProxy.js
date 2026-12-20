@@ -5,8 +5,8 @@ import http from "node:http";
 import { ensureFreshAccessToken } from "./oauthTokenRefresher.js";
 import { OAUTH_RESOURCES, accessTokenFor } from "./authContract.js";
 import { rewriteModelInBody, createAgentModelResolver, fallbackModelsFor } from "./agentModelRewrite.js";
-import { buildEffortCatalogue } from "./modelEffortCatalog.js";
-import { codexAstraPersistentModelMessages } from "./codexAstraPersistentModelMessages.js";
+import { buildEffortCatalogue, knownEffortLevels } from "./modelEffortCatalog.js";
+import { buildCodexCatalogPayload } from "./codexModelCatalog.js";
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
 import {
   DEFAULT_ORIGINROUTER_BASE_URL,
@@ -16,6 +16,7 @@ const TOKEN_HEADROOM_MS = 120_000;
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 const ALLOWED_PATH_PREFIXES = Object.freeze([
   "/coding/v1/models",
+  "/coding/v1/codex-models",
   "/coding/v1/messages",
   "/coding/v1/chat/completions",
   "/coding/v1/responses",
@@ -112,107 +113,41 @@ function sendJson(res, status, body) {
 function isModelsPath(rawUrl) {
   try {
     const parsed = new URL(rawUrl || "/", "http://127.0.0.1");
-    return parsed.pathname === "/coding/v1/models";
+    return ["/coding/v1/models", "/coding/v1/codex-models"].includes(parsed.pathname);
   } catch {
     return false;
   }
 }
 
-// The levels Codex is told a model has.
-//
-// Codex keeps no list of its own: the levels a model has are the ones the
-// provider's model list says, and this proxy is the provider. An empty list
-// is what Codex falls back to when the provider says nothing — and a model
-// with no levels has no effort to offer, and no way to resolve `ultra`.
-//
-// So the levels the device publishes for a model are published here too, and
-// the two agree because they come from the same catalogue.
-const CODEX_EFFORT_DESCRIPTIONS = Object.freeze({
-  none: "No reasoning at all",
-  minimal: "The lightest reasoning",
-  low: "Faster responses with lighter reasoning",
-  medium: "Balances speed and reasoning depth for everyday tasks",
-  high: "Greater reasoning depth for complex problems",
-  xhigh: "Extra high reasoning depth for complex problems",
-  max: "Maximum reasoning depth for the hardest problems",
-  ultra: "Maximum reasoning with automatic task delegation",
-  persistent: "Persistent mode with extended task budget and automatic wait/resume",
-});
-
-function codexModelInfo(model, levels = [], defaults = {}, concreteModelId = model?.id) {
-  const slug = typeof model?.id === "string" ? model.id.trim() : "";
-  if (!slug) return null;
-  const supported = Array.isArray(levels) ? levels : [];
-  const persistentBudget = supported.includes("persistent") ? defaults.persistentTurnBudget : null;
-  return {
-    slug,
-    display_name: typeof model.name === "string" && model.name.trim()
-      ? model.name.trim()
-      : slug,
-    base_instructions: "",
-    supported_reasoning_levels: supported.map((effort) => ({
-      effort,
-      description: CODEX_EFFORT_DESCRIPTIONS[effort] || "",
-    })),
-    ...(defaults.default ? { default_reasoning_level: defaults.default } : {}),
-    ...(defaults.multiAgent ? { multi_agent_reasoning_effort: defaults.multiAgent } : {}),
-    shell_type: "shell_command",
-    visibility: "list",
-    supported_in_api: true,
-    priority: 0,
-    support_verbosity: false,
-    truncation_policy: { mode: "bytes", limit: 10000 },
-    experimental_supported_tools: persistentBudget ? ["clock"] : [],
-    ...(persistentBudget ? {
-      model_messages: {
-        ...(String(concreteModelId || "").trim().toLowerCase() === "gpt-6.3-astra" ? {
-          persistent_instructions: codexAstraPersistentModelMessages.persistent_instructions,
-        } : {}),
-        persistent_turn_budget: {
-          ...codexAstraPersistentModelMessages.persistent_turn_budget,
-          ...persistentBudget,
-        },
-      },
-    } : {}),
-  };
+function isCodexInferencePath(rawUrl) {
+  return ["/coding/v1/responses", "/coding/v1/chat/completions"].includes(rawUrl?.split("?", 1)[0]);
 }
 
 async function normalizeCodexModelsResponse(req, response, catalogue = null) {
-  if (!isModelsPath(req.url) || !response.ok) return response;
+  if (req.method !== "GET" || !isModelsPath(req.url) || !response.ok) return response;
   const body = await response.text();
   let payload;
   try { payload = JSON.parse(body); } catch { return new Response(body, response); }
-  if (Array.isArray(payload?.models) || !Array.isArray(payload?.data)) {
+  const aliasEntries = catalogue?.aliasModels;
+  const upstreamCodexModels = Array.isArray(payload?.models) ? payload.models : null;
+  if (upstreamCodexModels ? !aliasEntries?.length : !Array.isArray(payload?.data)) {
     return new Response(body, response);
   }
-  const models = payload.data
-    .map((model) => {
-      const known = catalogue?.levelsFor(model?.id) || null;
-      return codexModelInfo(model, known?.levels, known ?? undefined);
-    })
-    .filter(Boolean);
-  // The alias is the model the session actually asks for, so it has to be in
-  // the list: Codex resolves a model by the name it holds, and an alias that
-  // is not in the list is a model it knows nothing about — no levels, no
-  // clamping, and `ultra` with nothing to resolve to.
-  if (catalogue?.aliasModels) {
-    for (const alias of catalogue.aliasModels) {
-      const slug = typeof alias?.slug === "string" ? alias.slug.trim() : "";
-      if (!slug) continue;
-      const concrete = alias.resolveModel?.() || null;
-      const known = catalogue.levelsFor(concrete);
-      models.push(codexModelInfo(
-        { id: slug, name: concrete || slug },
-        known?.levels,
-        known ?? undefined,
-        concrete,
-      ));
-    }
+  const catalog = buildCodexCatalogPayload({
+    upstreamModels: upstreamCodexModels ? [] : payload.data,
+    catalogue,
+    aliasEntries,
+  });
+  if (upstreamCodexModels) {
+    const aliasSlugs = new Set(catalog.models.map((model) => model.slug));
+    catalog.models.push(...upstreamCodexModels
+      .filter((model) => typeof model?.slug === "string" && !aliasSlugs.has(model.slug))
+      .map((model) => ({ ...model, visibility: "hide", priority: 100 })));
   }
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
-  return new Response(JSON.stringify({ models }), {
+  return new Response(JSON.stringify(catalog), {
     status: response.status,
     statusText: response.statusText,
     headers,
@@ -317,6 +252,7 @@ export class OriginRouterCodingAuthProxy {
 
   async _fetchUpstream(req, body, token, signal) {
     const url = new URL(req.url, `${this.upstreamBaseUrl}/`);
+    if (url.pathname === "/coding/v1/codex-models") url.pathname = "/coding/v1/models";
     return this.fetchFn(url, {
       method: req.method,
       headers: forwardedHeaders(req.headers, token, this.runId),
@@ -365,7 +301,14 @@ export class OriginRouterCodingAuthProxy {
       // the concrete model this session runs on, which may have changed since
       // the session started.
       const body = this.modelResolver
-        ? rewriteModelInBody(rawBody, this.modelResolver)
+        ? rewriteModelInBody(rawBody, this.modelResolver, {
+          effortLevelsForModel: isCodexInferencePath(req.url)
+            ? (id) => {
+              const levels = this.effortCatalogue?.levelsFor(id)?.levels;
+              return levels?.length ? levels : knownEffortLevels(id);
+            }
+            : null,
+        })
         : rawBody;
       let token = await this._codingToken();
       publishProxySnapshot(this.stateDir, this.sessionId, req.url, body, req.headers);

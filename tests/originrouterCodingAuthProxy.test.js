@@ -117,6 +117,7 @@ test("coding auth proxy forwards all supported routes with a managed token", asy
   try {
     for (const path of [
       "/coding/v1/models",
+      "/coding/v1/codex-models?client_version=0.177.4",
       "/coding/v1/messages",
       "/coding/v1/chat/completions",
       "/coding/v1/responses",
@@ -126,6 +127,7 @@ test("coding auth proxy forwards all supported routes with a managed token", asy
     }
     assert.deepEqual(calls.map((call) => call.url), [
       "https://api.easytransnote.com/coding/v1/models",
+      "https://api.easytransnote.com/coding/v1/models?client_version=0.177.4",
       "https://api.easytransnote.com/coding/v1/messages",
       "https://api.easytransnote.com/coding/v1/chat/completions",
       "https://api.easytransnote.com/coding/v1/responses",

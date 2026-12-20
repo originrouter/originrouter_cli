@@ -12,7 +12,12 @@ import { prepareManagedLaunchProvider } from "../config/managedAgentProvider.js"
 import { buildAgentProviderEnv } from "../config/claudeConfig.js";
 import { routeProviderForRead } from "../config/routes.js";
 import { readLocalProxySnapshot } from "../proxy/snapshot.js";
-import { getSessionModel } from "../proxy/sessionModels.js";
+import {
+  findPriorConversationSessionModel,
+  getSessionModel,
+  modelTransportForRoute,
+  validatePriorSessionModel,
+} from "../proxy/sessionModels.js";
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
 import { isCodexAppServerAvailable } from "../adapters/codex/appServerClient.js";
 import { detectClaudeAgentSdkAvailability, detectCliAvailability } from "../utils/detect.js";
@@ -462,24 +467,37 @@ export class ManagedAgentSupervisor {
     if (requestedLaunchProvider && (nativeConfig || nativeSessionId)) {
       throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", "The selected provider is incompatible with this launch.");
     }
-    const priorRuns = Array.isArray(resumeConversation?.runs) ? resumeConversation.runs : [];
-    let previousModel = null;
-    if (!nativeConfig && priorRuns.length) {
-      const stateDir = ensureStateDir();
-      for (const run of priorRuns) {
-        const candidateSessionId = run?.originrouter_session_id;
-        if (!candidateSessionId) continue;
-        const found = getSessionModel(stateDir, candidateSessionId);
-        if (found) {
-          previousModel = found;
-          break;
+    let inheritedModel = null;
+    const preferredProvider = safeText(payload.provider, 191);
+    const preferredModel = safeText(payload.model, 191);
+    if (!nativeConfig && !preferredModel && resumeConversation) {
+      const previous = findPriorConversationSessionModel(ensureStateDir(), this.catalog, {
+        agent, conversationId: resumeConversation.conversation_id,
+      });
+      if (previous && (!preferredProvider || preferredProvider === previous.provider)) {
+        const config = readConfig();
+        const routes = config.routes?.[agent];
+        if (previous.launchProvider) {
+          try {
+            const prior = prepareManagedLaunchProvider(
+              config, agent, previous.provider, previous.model, readLocalProxySnapshot(),
+            );
+            inheritedModel = validatePriorSessionModel(prior.config, previous, {
+              source: modelTransportForRoute(prior.config, agent), routes: prior.config.routes?.[agent],
+            });
+          } catch {
+            // The model picked by the previous run may no longer be available.
+          }
+        } else {
+          inheritedModel = validatePriorSessionModel(config, previous, {
+            source: modelTransportForRoute(config, agent), routes,
+          });
         }
       }
     }
-    const pinnedModel = previousModel?.launchProvider ? previousModel : null;
-    const launchProvider = pinnedModel?.provider || requestedLaunchProvider;
-    const provider = pinnedModel?.provider || safeText(payload.provider, 191);
-    const model = pinnedModel?.model || safeText(payload.model, 191);
+    const launchProvider = (inheritedModel?.launchProvider ? inheritedModel.provider : null) || requestedLaunchProvider;
+    const provider = inheritedModel?.provider || preferredProvider;
+    const model = inheritedModel?.model || preferredModel;
     if (launchProvider) {
       if (provider && provider !== launchProvider) {
         throw launchError("LAUNCH_PROVIDER_UNAVAILABLE", "The selected provider is incompatible with this launch.");

@@ -6,9 +6,16 @@ import net from "node:net";
 
 import { CompatibilityEngine } from "./engine.js";
 import { publishProxySnapshot } from "../context/proxyPayloadTap.js";
-import { sessionIdFromHeaders } from "../proxy/sessionModels.js";
+import { CODEX_MAIN_ALIAS } from "../config/routes.js";
+import { createAgentModelConfigReader } from "../runtime/agentModelRewrite.js";
+import { buildRoutedCodexCatalog, codexEffortLevelsForConfig } from "../runtime/codexModelCatalog.js";
 import { createCompatibilityGateway } from "./gateway.js";
-import { createSessionModelResolver } from "../proxy/sessionModels.js";
+import {
+  createSessionModelReader,
+  createSessionModelResolver,
+  launchModelAliases,
+  sessionIdFromHeaders,
+} from "../proxy/sessionModels.js";
 import {
   compatibilityPatchPreferencesPath,
   loadActiveCompatibilityPack,
@@ -107,9 +114,13 @@ async function main() {
     // Per-session model overrides live in their own file and are read on
     // demand (mtime-guarded), so a change takes effect on the next request of
     // that session: no restart, no route hash change.
+    const readConfig = createAgentModelConfigReader(options["state-dir"]);
+    const readSessionModels = createSessionModelReader(options["state-dir"]);
     const resolveSessionModel = createSessionModelResolver({
       stateDir: options["state-dir"],
       knownAliases: () => routeMap.aliases || {},
+      readConfig,
+      readSessionModels,
       logger: console,
     });
     gateway = createCompatibilityGateway({
@@ -117,6 +128,17 @@ async function main() {
       routeMap,
       engineProvider: () => engine,
       sessionModelProvider: resolveSessionModel,
+      codexCatalogProvider: (req) => {
+        const entry = readSessionModels()[sessionIdFromHeaders(req.headers)];
+        const launchAliases = entry?.agent === "codex" ? launchModelAliases(entry, routeMap.aliases || {}) : [];
+        const override = resolveSessionModel(req.headers, { model: CODEX_MAIN_ALIAS });
+        const route = routeMap.aliases?.[launchAliases[0] || CODEX_MAIN_ALIAS];
+        return buildRoutedCodexCatalog(readConfig(), override || {
+          provider: route?.provider,
+          model: route?.upstream_model,
+        }, launchAliases);
+      },
+      effortLevelsForModel: (id, provider) => codexEffortLevelsForConfig(readConfig(), id, provider),
       onForwardRequest: (req, document) => publishProxySnapshot(
         options["state-dir"], sessionIdFromHeaders(req.headers), req.url, document, req.headers,
       ),

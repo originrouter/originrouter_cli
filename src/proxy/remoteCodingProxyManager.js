@@ -17,7 +17,10 @@ import { readCodingAuth } from "../persistence/codingAuth.js";
 import { RemoteCodingRelayProxy } from "../runtime/remoteCodingRelayProxy.js";
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { OAUTH_RESOURCES } from "../runtime/authContract.js";
-import { createAgentModelResolver } from "../runtime/agentModelRewrite.js";
+import { CODEX_MAIN_ALIAS } from "../config/routes.js";
+import { createAgentModelConfigReader, createAgentModelTargetResolver } from "../runtime/agentModelRewrite.js";
+import { buildRoutedCodexCatalog, codexEffortLevelsForConfig } from "../runtime/codexModelCatalog.js";
+import { createSessionModelReader, sessionIdFromHeaders } from "./sessionModels.js";
 
 const REFRESH_LEAD_MS = 60_000; // refresh 60s before expiresAt
 
@@ -111,6 +114,15 @@ export class RemoteCodingProxyManager {
       this._scheduleRefresh();
     }
 
+    const readConfig = createAgentModelConfigReader(this.stateDir);
+    const sessionModels = createSessionModelReader(this.stateDir);
+    const resolveForSession = (sessionId) => createAgentModelTargetResolver({
+      agents: ["claude", "codex"],
+      stateDir: this.stateDir,
+      sessionId,
+      sessionModels,
+      readConfig,
+    });
     const proxy = new RemoteCodingRelayProxy({
       relayUrl: this.relayUrl,
       stateDir: this.stateDir,
@@ -126,13 +138,18 @@ export class RemoteCodingProxyManager {
       // which runtime it is over the wire — that header is ours, and only the
       // relay client sets it — but the alias it asks for belongs to exactly
       // one of them, so the alias itself is enough.
-      modelResolverForSession: (sessionId) =>
-        createAgentModelResolver({
-          agent: "claude",
-          agents: ["claude", "codex"],
-          stateDir: this.stateDir,
-          sessionId,
-        }),
+      modelResolverForSession: (sessionId) => {
+        const resolve = resolveForSession(sessionId);
+        return (alias) => resolve(alias)?.model || null;
+      },
+      codexCatalogProvider: (req) => {
+        const resolve = resolveForSession(sessionIdFromHeaders(req.headers));
+        return buildRoutedCodexCatalog(readConfig(), resolve(CODEX_MAIN_ALIAS));
+      },
+      effortLevelsForModel: (id, sessionId) => {
+        const target = resolveForSession(sessionId)(CODEX_MAIN_ALIAS);
+        return codexEffortLevelsForConfig(readConfig(), id, target?.provider);
+      },
     });
     try {
       const result = await proxy.start();

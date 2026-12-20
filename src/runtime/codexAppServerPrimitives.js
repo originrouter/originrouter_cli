@@ -238,6 +238,29 @@ export function assertNoCodexBypassFlag(args = []) {
   throw error;
 }
 
+const approvalPolicyFlags = new Set(["-a", "--ask-for-approval", "-c", "--config"]);
+const deprecatedApprovalPolicyConfig = /^\s*(?:approval_policy|"approval_policy"|'approval_policy')\s*=\s*(?:untrusted|"untrusted"|'untrusted')\s*(?:#.*)?$/;
+
+export function assertSupportedCodexApprovalPolicy(args = []) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") break;
+    const separator = arg.indexOf("=");
+    const key = separator < 0 ? arg : arg.slice(0, separator);
+    if (!approvalPolicyFlags.has(key)) continue;
+    const value = separator < 0 ? args[++index] : arg.slice(separator + 1);
+    const untrusted = key === "-c" || key === "--config"
+      ? deprecatedApprovalPolicyConfig.test(value || "")
+      : value === "untrusted";
+    if (untrusted) {
+      const error = new Error('approval_policy="untrusted" is no longer supported by Codex. Use "on-request" or manage approvals in OriginRouter.');
+      error.code = "CODEX_APPROVAL_POLICY_UNSUPPORTED";
+      error.exitCode = 64;
+      throw error;
+    }
+  }
+}
+
 // The collaboration mode a Codex thread runs under.
 //
 // The reasoning level rides **inside** the mode, not beside it. The

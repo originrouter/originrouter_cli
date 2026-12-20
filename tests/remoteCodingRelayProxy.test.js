@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { buildAgentProviderEnv, willRouteRemoteCoding } from "../src/config/claudeConfig.js";
 import { RemoteCodingRelayProxy } from "../src/runtime/remoteCodingRelayProxy.js";
+import { buildRoutedCodexCatalog } from "../src/runtime/codexModelCatalog.js";
 import { staticProxyStatusFn, NOOP_REMOTE_CODING_SNAPSHOT } from "../src/proxy/snapshot.js";
 import {
   decryptRemoteCodingRequest,
@@ -270,12 +271,26 @@ async function makeProxy() {
     relayUrl: `http://127.0.0.1:${RELAY_PORT}`,
     stateDir: fakeDaemonHome,
     deviceId: "caller-test",
+    codexCatalogProvider: () => buildRoutedCodexCatalog({}, { model: "gpt-5.4" }),
   });
   await proxy.start();
   return proxy;
 }
 
 const proxies = [];
+
+{
+  const proxy = await makeProxy();
+  proxies.push(proxy);
+  const attempts = fakeDaemon.getPostedEnvelopes().length;
+  const url = `http://127.0.0.1:${proxy.status().port}/v1/codex-models?client_version=0.177.4`;
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  const { models: [alias] } = await response.json();
+  assert.equal(alias.display_name, "originrouter-codex-model");
+  assert.equal(alias.visibility, "list");
+  assert.equal(fakeDaemon.getPostedEnvelopes().length, attempts);
+}
 
 // Group B1: target_offline → 502
 {

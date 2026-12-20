@@ -110,17 +110,18 @@ OriginRouter wrapper session ID.
 
 ## App control coverage
 
-| Native command | Conversation/history | App message and interrupt | Structured approvals | Unattended execution |
-| --- | --- | --- | --- | --- |
-| `originrouter claude` | Yes | Yes | Yes, through Claude Hooks | Yes |
-| `originrouter codex` | Yes | Yes | Yes, for compatible official TUI launches | No |
+| Native command | Conversation/history | App message and interrupt | Structured approvals | Unattended execution | Mode and effort |
+| --- | --- | --- | --- | --- | --- |
+| `originrouter claude` | Yes | Yes | Yes, through Claude Hooks | Yes | Native controls, when observed |
+| `originrouter codex` | Yes | Yes | Yes, through the native bridge | Yes, through the native bridge | Default/Plan and model-supported effort through the bridge |
 
-Compatible Codex terminals share manual approvals and questions with the App.
+Compatible Codex terminals share manual approvals and questions with the App,
+and apply the selected OriginRouter permission policy. Explicit
+`approval_policy="untrusted"` is rejected on startup with exit code 64.
+Older versions and local-only flags such as `--no-daemon` and `--worktree`
+run in pure PTY mode with approvals managed in Codex.
 See [the capability matrix](agent-control-capability-matrix.md#native-codex-terminal-control)
-for compatibility and fallback behavior. Use `originrouter codex-terminal` for
-OriginRouter-managed unattended approvals. Managed sessions intentionally do
-not support `--native-config`; they require an explicit provider
-environment.
+for compatibility and fallback behavior.
 
 Claude native configuration mode can be combined with the session-scoped
 unattended policy:

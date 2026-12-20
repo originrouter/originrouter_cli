@@ -5,19 +5,43 @@ import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
 import { runCapture } from "../../utils/detect.js";
 import { spawnCommand } from "../../utils/spawn.js";
-import { codexApprovalExpiresAt } from "../../runtime/codexAppServerPrimitives.js";
+import {
+  assertSupportedCodexApprovalPolicy,
+  codexApprovalExpiresAt,
+  codexThreadPermissionPin,
+  codexTurnPermissionPin,
+} from "../../runtime/codexAppServerPrimitives.js";
 import { codexInteraction } from "../../runtime/codexInteraction.js";
 
 const tokenEnv = "ORIGINROUTER_CODEX_TUI_TOKEN";
 const localCommands = new Set(("agents exec e review login logout mcp plugin app-server remote-control app completion update doctor " +
   "sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help").split(" "));
+const threadMethods = new Set(["thread/start", "thread/resume", "thread/fork"]);
+const turnSettingsMethods = new Set(["turn/start", "thread/settings/update"]);
+const approvalConfig = /^\s*(["']?)(?:approval_policy|approvals_reviewer|sandbox_mode)\1\s*=/;
+const readOnlyConfig = /^\s*(?:sandbox_mode|"sandbox_mode"|'sandbox_mode')\s*=\s*(?:read-only|"read-only"|'read-only')\s*(?:#.*)?$/;
+
+export function clampCodexBridgePermission(method, params, { strictSandbox = false } = {}) {
+  if (threadMethods.has(method)) {
+    const sandbox = strictSandbox || params?.sandbox === "read-only" ? "read-only" : "workspace-write";
+    return { ...params, ...codexThreadPermissionPin(), sandbox };
+  }
+  if (turnSettingsMethods.has(method)) {
+    const pin = codexTurnPermissionPin();
+    if (params?.sandboxPolicy?.type === "readOnly") pin.sandboxPolicy = params.sandboxPolicy;
+    else if (strictSandbox) pin.sandboxPolicy = { type: "readOnly" };
+    return { ...params, ...pin };
+  }
+  return params;
+}
 
 // Forward server-owned configuration at server startup. Preserve CLI invocations
 // that require a local-only feature or a different transport on their native path.
 export function codexBridgeArgs(args, cwd) {
+  assertSupportedCodexApprovalPolicy(args);
   const config = [], tui = [];
   let serverCwd = cwd;
-  let hasCwd = false, positional = false;
+  let hasCwd = false, positional = false, strictSandbox = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") { tui.push(...args.slice(i)); break; }
@@ -27,6 +51,10 @@ export function codexBridgeArgs(args, cwd) {
     if (["-c", "--config", "--enable", "--disable"].includes(key)) {
       const value = arg.includes("=") && key !== arg ? arg.slice(key.length + 1) : args[++i];
       if (!value || /^\s*sandbox_workspace_write(?:\.writable_roots)?\s*=/.test(value)) return null;
+      if (["-c", "--config"].includes(key) && approvalConfig.test(value)) {
+        strictSandbox ||= readOnlyConfig.test(value);
+        continue;
+      }
       config.push(key, value);
       tui.push(key, value);
       continue;
@@ -47,9 +75,10 @@ export function codexBridgeArgs(args, cwd) {
         continue;
       }
       if (["-s", "--sandbox", "-a", "--ask-for-approval"].includes(key)) {
-        const setting = ["-s", "--sandbox"].includes(key) ? "sandbox_mode" : "approval_policy";
-        config.push("-c", `${setting}=${JSON.stringify(value)}`);
+        strictSandbox ||= ["-s", "--sandbox"].includes(key) && value === "read-only";
+        continue;
       }
+      if (["-m", "--model"].includes(key)) config.push("-c", `model=${JSON.stringify(value)}`);
       if (arg.includes("=")) tui.push(arg);
       else tui.push(key, value);
       continue;
@@ -63,13 +92,25 @@ export function codexBridgeArgs(args, cwd) {
     }
     tui.push(arg);
   }
-  return { config, serverCwd, tui: [...(hasCwd ? [] : ["-C", cwd]), ...tui] };
+  const pins = [
+    "-c", 'approval_policy="on-request"',
+    "-c", 'approvals_reviewer="user"',
+    "-c", `sandbox_mode=${strictSandbox ? '"read-only"' : '"workspace-write"'}`,
+  ];
+  // Codex's remote resume rejects client-side permission flags. The local
+  // server and the five setting-bearing frames carry the permissions.
+  return { config: [...config, ...pins], serverCwd, strictSandbox, tui: [...(hasCwd ? [] : ["-C", cwd]), ...tui] };
 }
 
-export async function startCodexNativeBridge({ launch, cwd, env, sessionId, interactions, onThread, onThreadStatus, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem }) {
+export async function startCodexNativeBridge({
+  launch, cwd, env, sessionId, interactions, resolveInteraction, onAutoResolved,
+  extraServerConfigArgs = [], appendedDeveloperInstructions = "", onSettingsUpdated,
+  onThread, onThreadStatus, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem,
+  probe = runCapture, spawnServer = spawnCommand,
+}) {
   const args = codexBridgeArgs(launch.args, cwd);
   if (!args) return null;
-  const help = await runCapture("codex", ["--help"]);
+  const help = await probe("codex", ["--help"]);
   if (!help.ok || !help.output.includes("--remote-auth-token-env")) return null;
 
   // The socket belongs exclusively to this TUI. The bearer is passed only in
@@ -88,6 +129,7 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   }
   const bridgeId = randomUUID();
   const pending = new Map();
+  const completedRequests = new Map();
   const fileChanges = new Map();
   const threadRequests = new Map();
   const ephemeralThreadRequests = new Set();
@@ -95,27 +137,60 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
   let server, terminal;
   let closed = false, registered = false;
 
+  function retireRequest(id, entry) {
+    pending.delete(id);
+    completedRequests.set(id, entry.forwardedToTerminal);
+    if (completedRequests.size > 512) completedRequests.delete(completedRequests.keys().next().value);
+  }
+
   function finish(id, reason) {
     const entry = pending.get(id);
     if (!entry) return;
-    pending.delete(id);
-    if (!entry.published || entry.withdrawn) return;
-    const applied = entry.winner === "app" && reason === "server_resolved";
-    void interactions.markResult(entry.card.request.interactionId, applied ? "applied" : "canceled", {
-      reason: entry.winner === "terminal" ? "answered_on_terminal" : reason,
-    });
+    retireRequest(id, entry);
+    if (entry.published) {
+      const applied = entry.winner === "app" && reason === "server_resolved";
+      void interactions.markResult(entry.card.request.interactionId, applied ? "applied" : "canceled", {
+        reason: entry.winner === "terminal" ? "answered_on_terminal" : reason,
+      });
+    }
+    entry.controller.abort();
   }
   const childRequests = new Map();
   const childRequestPrefix = "or-child-" + randomUUID() + "-";
+  let mainThreadId = null;
+  let lastSettings = {};
+  const settingsWaiters = new Set();
+  const registeredWaiters = new Set();
   function close() {
     if (closed) return;
     closed = true;
     for (const id of pending.keys()) finish(id, "codex_disconnected");
+    for (const done of settingsWaiters) done(new Error("Codex disconnected"));
+    registeredWaiters.clear();
     for (const settle of childRequests.values()) settle({ error: true });
     terminal?.terminate();
     endpoint.close();
     server?.stdin.end();
     server?.kill();
+  }
+  function observeSettings(threadId, values) {
+    if (threadId !== mainThreadId || !threadId || !values) return;
+    const mode = values.collaborationMode;
+    const settings = mode?.settings;
+    lastSettings = {
+      model: settings?.model ?? values.model ?? lastSettings.model,
+      effort: settings ? settings.reasoning_effort ?? null
+        : Object.hasOwn(values, "effort") ? values.effort : values.reasoningEffort ?? lastSettings.effort,
+      mode: mode?.mode ?? lastSettings.mode,
+      developerInstructions: values.developerInstructions ?? lastSettings.developerInstructions,
+      collaborationInstructions: settings
+        ? settings.developer_instructions ?? null
+        : lastSettings.collaborationInstructions,
+      sandboxPolicy: values.sandboxPolicy
+        ?? (values.sandbox === "read-only" ? { type: "readOnly" } : undefined)
+        ?? lastSettings.sandboxPolicy,
+    };
+    onSettingsUpdated?.(lastSettings);
   }
   function send(frame) {
     if (!server.stdin.write(JSON.stringify(frame) + "\n") && terminal && !terminal.isPaused) {
@@ -136,7 +211,16 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       const threadRequest = threadRequests.get(frame.id);
       if (threadRequest) {
         threadRequests.delete(frame.id);
-        if (frame.result?.thread) onThread(frame.result.thread, threadRequest);
+        const thread = frame.result?.thread;
+        if (thread && !thread.ephemeral && !thread.parentThreadId && !thread.source?.subAgent) {
+          if (mainThreadId !== thread.id) {
+            for (const done of settingsWaiters) done(new Error("Codex thread changed"));
+            lastSettings = {};
+          }
+          mainThreadId = thread.id;
+          observeSettings(mainThreadId, { ...threadRequest.settings, ...frame.result });
+        }
+        if (thread) onThread?.(thread, threadRequest);
       }
       return;
     }
@@ -148,10 +232,24 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
     if ((frame.method === "thread/closed" || frame.method === "thread/archived") && (!statusThreadId || !ephemeralThreadIds.has(statusThreadId))) {
       onThreadStatus?.(statusThreadId || null, { type: "idle" });
     }
+    if (frame.method === "thread/closed" || frame.method === "thread/archived") {
+      for (const [id, entry] of pending) {
+        if (statusThreadId && entry.threadId === statusThreadId) finish(id, "thread_closed");
+      }
+      if (statusThreadId && statusThreadId === mainThreadId) {
+        for (const done of settingsWaiters) done(new Error("Codex thread closed"));
+        mainThreadId = null;
+        lastSettings = {};
+      }
+    }
+    if (frame.method === "thread/settings/updated" && threadId === mainThreadId) {
+      observeSettings(threadId, frame.params?.threadSettings);
+      for (const done of settingsWaiters) done(null, lastSettings);
+    }
     if (frame.method === "turn/completed") {
       const completedTurnId = frame.params?.turn?.id;
       for (const [id, entry] of pending) {
-        if (entry.turnId ? completedTurnId && entry.turnId === completedTurnId : entry.threadId && entry.threadId === threadId) {
+        if (threadId && entry.threadId === threadId && (!entry.turnId || entry.turnId === completedTurnId)) {
           finish(id, "turn_completed");
         }
       }
@@ -170,9 +268,13 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
     }
     if (frame.method === "serverRequest/resolved") {
       finish(frame.params.requestId, "server_resolved");
-      return;
     }
-    if (frame.id == null || pending.has(frame.id)) return;
+  }
+  function interceptRequest(frame, line) {
+    if (!frame.method || frame.id == null) return false;
+    if (pending.has(frame.id)) return true;
+    completedRequests.delete(frame.id);
+    const { threadId, itemId } = frame.params || {};
     let params = frame.params || {};
     if (frame.method === "item/fileChange/requestApproval" && !params.fileChanges) {
       params = { ...params, fileChanges: fileChanges.get(JSON.stringify([threadId, itemId])) };
@@ -181,29 +283,70 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       sessionId, runtime: "codex-pty", interactionId: `codex:${bridgeId}:${frame.id}`,
       expiresAt: codexApprovalExpiresAt(),
     });
-    if (!card) return;
-    const entry = { card, winner: null, turnId: params.turnId || null, threadId: threadId || null };
+    if (!card) return false;
+    const entry = {
+      card, rawLine: line, winner: null, forwardedToTerminal: false,
+      turnId: params.turnId || null, threadId: threadId || null, controller: new AbortController(),
+    };
     pending.set(frame.id, entry);
-    if (registered) publish(frame.id, entry);
+    void resolveRequest(frame.id, entry);
+    return true;
   }
-  function publish(id, entry) {
-    entry.published = true;
-    void interactions.request(entry.card.request).then(resolved => {
-      if (pending.get(id) !== entry || entry.winner || closed) return;
+  async function resolveRequest(id, entry) {
+    const { signal } = entry.controller;
+    const active = () => !closed && !signal.aborted && !entry.winner && pending.get(id) === entry;
+    const manual = () => {
+      if (!active()) return Promise.reject(new Error("interaction_aborted"));
+      if (!entry.forwardedToTerminal) {
+        entry.forwardedToTerminal = true;
+        terminal.send(entry.rawLine);
+      }
+      if (registered) {
+        entry.published = true;
+        return interactions.request(entry.card.request, signal);
+      }
+      return new Promise((resolve, reject) => {
+        const publish = () => resolve(manual());
+        registeredWaiters.add(publish);
+        signal.addEventListener("abort", () => {
+          registeredWaiters.delete(publish);
+          reject(new Error("interaction_aborted"));
+        }, { once: true });
+      });
+    };
+    try {
+      const resolved = resolveInteraction
+        ? await resolveInteraction(entry.card.request, { signal, onManualFallback: manual })
+        : await manual();
+      if (!active()) return;
       const result = entry.card.reply(resolved);
-      entry.winner = "app";
+      entry.winner = resolved.autoResolved ? "autonomy" : "app";
       send({ id, result });
-    }).catch(() => {
-      entry.withdrawn = true;
-      // Expiry or session shutdown withdraws the mobile card. A still-open
-      // terminal request is owned by Codex until it reports resolution.
-    });
+      if (resolved.autoResolved) {
+        retireRequest(id, entry);
+        entry.controller.abort();
+        const report = () => Promise.resolve(onAutoResolved?.(entry.card.request, resolved)).catch(() => {});
+        if (registered) await report();
+        else registeredWaiters.add(report);
+      }
+    } catch {
+      if (active() && !entry.forwardedToTerminal) {
+        // An unavailable policy cannot stand in for a reader's decision.
+        try {
+          const resolved = await manual();
+          if (!active()) return;
+          const result = entry.card.reply(resolved);
+          entry.winner = "app";
+          send({ id, result });
+        } catch { /* The terminal can still decide a forwarded request. */ }
+      }
+    }
   }
   endpoint.on("error", close);
   endpoint.on("connection", socket => {
     attached = true;
     terminal = socket;
-    server = spawnCommand("codex", ["app-server", ...args.config], {
+    server = spawnServer("codex", ["app-server", ...extraServerConfigArgs, ...args.config], {
       env: { ...env, ...launch.env }, cwd: args.serverCwd, stdio: ["pipe", "pipe", "inherit"],
     });
     server.on("error", close);
@@ -220,7 +363,10 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
         childRequests.get(frame.id)?.(frame);
         return;
       }
-      socket.send(line);
+      if (interceptRequest(frame, line)) return;
+      const resolvedId = frame.method === "serverRequest/resolved" ? frame.params?.requestId : null;
+      if (resolvedId == null || (pending.get(resolvedId)?.forwardedToTerminal
+          ?? completedRequests.get(resolvedId)) !== false) socket.send(line);
       observe(frame);
     });
     socket.on("message", bytes => {
@@ -232,42 +378,87 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
         return;
       }
       if (frame.method === "thread/compact/start") onCompactRequest?.(frame);
-      if (frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
+      frame.params = clampCodexBridgePermission(frame.method, frame.params, args);
+      if (["thread/start", "thread/resume"].includes(frame.method) && !frame.params?.ephemeral
+          && !frame.params?.threadSource?.subAgent && !ephemeralThreadIds.has(frame.params?.threadId)
+          && appendedDeveloperInstructions.trim()) {
+        const existing = frame.params.developerInstructions;
+        const padded = `\n\n${existing?.trim() || ""}\n\n`;
+        if (!padded.includes(`\n\n${appendedDeveloperInstructions.trim()}\n\n`)) {
+          frame.params.developerInstructions = [existing, appendedDeveloperInstructions].filter(Boolean).join("\n\n");
+        }
+      }
+      if (frame.params?.ephemeral && threadMethods.has(frame.method)) {
         ephemeralThreadRequests.add(frame.id);
-      } else if (!frame.params?.ephemeral && ["thread/start", "thread/resume", "thread/fork"].includes(frame.method)) {
+      } else if (threadMethods.has(frame.method)) {
         threadRequests.set(frame.id, {
           method: frame.method,
           source: typeof frame.params?.sessionStartSource === "string"
             ? frame.params.sessionStartSource
             : null,
+          settings: frame.params,
         });
       }
+      if (frame.method === "turn/start") observeSettings(frame.params?.threadId, frame.params);
       if (!frame.method && frame.id != null) {
         const entry = pending.get(frame.id);
-        if (entry?.winner) return;
+        if (completedRequests.has(frame.id) || (entry && (entry.winner || !entry.forwardedToTerminal))) return;
         if (entry) entry.winner = "terminal";
       }
       send(frame);
     });
   });
+  function request(method, params) {
+    if (closed || !server?.stdin.writable) return Promise.reject(new Error("Codex disconnected"));
+    const id = childRequestPrefix + randomUUID();
+    return new Promise((resolve, reject) => {
+      const settle = frame => {
+        clearTimeout(timer);
+        childRequests.delete(id);
+        if (frame.error) reject(new Error(frame.error.message || "Codex did not confirm the request"));
+        else resolve(frame.result);
+      };
+      const timer = setTimeout(() => settle({ error: true }), 5000);
+      childRequests.set(id, settle);
+      try { send({ id, method, params: clampCodexBridgePermission(method, params, args) }); }
+      catch { settle({ error: true }); }
+    });
+  }
   return {
     close,
-    request(method, params) {
-      if (closed || !server?.stdin.writable) return Promise.reject(new Error("Codex disconnected"));
-      const id = childRequestPrefix + randomUUID();
-      return new Promise((resolve, reject) => {
-        const settle = frame => {
-          clearTimeout(timer);
-          childRequests.delete(id);
-          if (frame.error) reject(new Error("Codex did not confirm the subagent request"));
-          else resolve(frame.result);
+    request,
+    get lastSettings() { return { ...lastSettings }; },
+    async updateSettings(params) {
+      if (!mainThreadId || params.threadId !== mainThreadId) throw new Error("native_session_not_ready");
+      const wanted = params.collaborationMode;
+      let done;
+      let timeout;
+      const confirmation = new Promise((resolve, reject) => {
+        done = (error, settings) => {
+          if (error) reject(error);
+          else if (settings.model === wanted.settings.model && settings.mode === wanted.mode
+              && (wanted.settings.reasoning_effort == null || settings.effort === wanted.settings.reasoning_effort)) {
+            resolve(settings);
+          }
         };
-        const timer = setTimeout(() => settle({ error: true }), 5000);
-        childRequests.set(id, settle);
-        try { send({ id, method, params }); } catch { settle({ error: true }); }
+        settingsWaiters.add(done);
+        timeout = setTimeout(() => done(new Error("codex_settings_update_not_confirmed")), 5000);
       });
+      try {
+        const [, settings] = await Promise.all([request("thread/settings/update", {
+          ...params,
+          ...(lastSettings.sandboxPolicy?.type === "readOnly" ? { sandboxPolicy: lastSettings.sandboxPolicy } : {}),
+        }), confirmation]);
+        return settings;
+      } finally {
+        clearTimeout(timeout);
+        settingsWaiters.delete(done);
+      }
     },
     hasPendingInput: () => pending.size > 0,
+    hasPendingInputOutsideTurn: (turnId) => [...pending.values()].some(
+      (entry) => entry.threadId !== mainThreadId || Boolean(entry.turnId && entry.turnId !== turnId),
+    ),
     resolvePermission(payload) {
       const interactionId = payload.interactionId || payload.callId;
       const entry = [...pending.values()].find(item => item.card.request.interactionId === interactionId);
@@ -280,9 +471,9 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
     },
     onRegistered() {
       registered = true;
-      for (const [id, entry] of pending) {
-        if (!entry.winner && !entry.published) publish(id, entry);
-      }
+      const waiters = [...registeredWaiters];
+      registeredWaiters.clear();
+      for (const publish of waiters) publish();
     },
     launch: { ...launch, args: ["--remote", `ws://127.0.0.1:${endpoint.address().port}`,
       "--remote-auth-token-env", tokenEnv, ...args.tui], env: { ...launch.env, [tokenEnv]: token } },

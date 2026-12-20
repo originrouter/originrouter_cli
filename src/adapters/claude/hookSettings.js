@@ -137,6 +137,7 @@ export function generateClaudeHookSettings({
   // outranks every filesystem settings layer. Omitted under --native-config.
   settingsOverride = null,
   attachmentDir = null,
+  allowDeviceToolsMcp = false,
   // How long the hook server may hold a permission open, in ms — the same
   // value the adapter hands startClaudeHookServer. Only used to size Claude
   // Code's own hook deadline above it. `0` (no deadline) falls back to
@@ -207,6 +208,10 @@ export function generateClaudeHookSettings({
   // user/project/local files, so this is the one place a session-wide pin
   // actually holds.)
   const payload = withClaudePermissionSafety({ ...(settingsOverride || {}), hooks });
+  if (allowDeviceToolsMcp) {
+    const allow = Array.isArray(payload.permissions.allow) ? payload.permissions.allow : [];
+    payload.permissions.allow = [...new Set([...allow, "mcp__originrouter_device__*"])];
+  }
   if (attachmentDir) {
     const normalized = platform() === "win32" ? attachmentDir.replaceAll("\\", "/") : attachmentDir;
     const rule = `Read(//${normalized.replace(/^\/+/, "")}/**)`;

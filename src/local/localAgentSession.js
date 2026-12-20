@@ -62,13 +62,14 @@ import {
 import { RemoteCodingProxyManager } from "../proxy/remoteCodingProxyManager.js";
 import {
   clearSessionModel,
+  findPriorConversationSessionModel,
   getSessionModel,
-  directProvidersForTransport,
   modelControlForTransport,
-  resolveLaunchModelTarget,
+  resolvePricingTarget,
   seedSessionModelFromDeviceRoute,
   setSessionModel,
-  validateSessionModelTarget,
+  resolveSessionModelTarget,
+  validatePriorSessionModel,
 } from "../proxy/sessionModels.js";
 import {
   readLocalProxySnapshot,
@@ -99,6 +100,9 @@ import {
 } from "../runtime/approvalPolicyStore.js";
 import { protectOriginrouterCodingEnv } from "../runtime/originrouterCodingAuthProxy.js";
 import { loadEffortCatalogue } from "../runtime/modelEffortCatalog.js";
+import { assertSupportedCodexApprovalPolicy } from "../runtime/codexAppServerPrimitives.js";
+import { appendedInstructions, deviceToolGroups } from "../context/agentInjections.js";
+import { agentGatewayMcpConfig, codexAgentGatewayConfigArgs } from "../mcp/agentGatewayConfig.js";
 import {
   AGENT_DETAIL_PROFILES,
   resolveAgentDetailProfile,
@@ -156,11 +160,12 @@ export {
 } from "./agentSessionPrimitives.js";
 
 export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedRuntime = null } = {}) {
+  const { options, passthrough } = extractOriginRouterOptions(rawArgs);
+  if (agent === "codex") assertSupportedCodexApprovalPolicy(passthrough);
   const stateDir = ensureStateDir();
   const relayAccount = captureRelayAccountContext(stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
 
-  const { options, passthrough } = extractOriginRouterOptions(rawArgs);
   // A note left by the run we are replacing. It travels in the environment
   // because the agent's own UI takes over the screen, and anything printed
   // before it starts is scrolled away.
@@ -311,6 +316,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         remoteCodingStatus,
       });
   let originrouterCodingProxy = null;
+  const effortCatalogue = agent === "codex" && providerResult.source === "originrouter-coding"
+    ? await loadEffortCatalogue({ stateDir })
+    : [];
   if (!useNativeConfig) {
     ({ providerResult, proxy: originrouterCodingProxy } =
       await protectOriginrouterCodingEnv(agent, providerResult, {
@@ -319,9 +327,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         // The proxy belongs to this session, and the session's own model
         // override is what the proxy resolves the alias against.
         sessionId,
-        effortCatalogue: agent === "codex" && providerResult.source === "originrouter-coding"
-          ? await loadEffortCatalogue({ stateDir })
-          : null,
+        effortCatalogue,
       }));
   }
   const providerEnv = providerResult.env;
@@ -337,7 +343,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       ...(codexSavedIsOriginrouter ? { exactId: codexSavedProvider, cwd } : {}),
       name: "OriginRouter Proxy",
       baseUrl: providerEnv.OPENAI_BASE_URL,
-      ...(originrouterCodingProxy ? { modelCatalogUrl: `${providerEnv.OPENAI_BASE_URL}/models` } : {}),
+      ...(modelControlForTransport(providerSource) === "supported" ? {
+        modelCatalogUrl: `${String(providerEnv.OPENAI_BASE_URL).replace(/\/+$/, "")}/codex-models`,
+      } : {}),
       envKey: "OPENAI_API_KEY",
       wireApi: "responses",
     } : null);
@@ -390,7 +398,6 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     conversationId = resolved;
     return true;
   };
-  const autonomySupported = agent === "claude" || agent === 'agy';
   const invalidScopes = invalidAutonomyScopes(options.autonomyAllowedScopes);
   if (invalidScopes.length) {
     throw new Error(`Unknown unattended scope(s): ${invalidScopes.join(", ")}`);
@@ -410,91 +417,116 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       "--originrouter-auto-allow requires --originrouter-autonomy custom or no explicit profile",
     );
   }
-  const inheritedPermission = inheritedPermissionConfiguration(process.env, { stateDir });
-  // A local resume carries no ORIGINROUTER_PERMISSION_CONVERSATION_ID — the
-  // supervisor sets that only for launches it drives — so without an explicit
-  // profile the run would fall back to `manual` and its startup capture would
-  // overwrite the permission state the conversation was saved with. The resume
-  // id names the conversation the catalog already knows, so its saved state is
-  // the run's starting configuration.
-  const resumePermission = !inheritedPermission
-    && !options.autonomyProfile
-    && !(options.autonomyAllowedScopes || []).length
-    && autonomySupported && requestedResumeId
-    ? resumedPermissionConfiguration(agent, requestedResumeId, { stateDir })
-    : null;
-  const adoptedPermission = inheritedPermission || resumePermission;
-  const hasExplicitAutonomy = Boolean(
-    options.autonomyProfile
-    || (options.autonomyAllowedScopes || []).length
-    || options.approvalPolicyReference,
-  );
-  const deviceDefaultPermission = autonomySupported && !adoptedPermission && !hasExplicitAutonomy
-    ? resolveDefaultAgentAutonomy(localConfig, {
-        stateDir,
-        deviceId: options.device || localConfig?.deviceId || "",
-        cwd,
-        workspaceId: options.workspaceId || "",
-      })
-    : null;
-  if (deviceDefaultPermission?.warning) {
-    process.stderr.write(`[originrouter] ${deviceDefaultPermission.warning}\n`);
-  }
-  let autonomyAllowedScopes = autonomySupported
-    ? (deviceDefaultPermission
-        ? deviceDefaultPermission.allowedScopes
-        : normalizeAutonomyScopes(options.autonomyAllowedScopes))
-    : [];
-  let autonomyProfile = autonomySupported
-    ? (deviceDefaultPermission
-        ? deviceDefaultPermission.profile
-        : normalizeAutonomyProfile(
-            options.autonomyProfile ||
-              (autonomyAllowedScopes.length ? "custom" : "manual"),
-          ))
-    : "manual";
+  let autonomySupported = false;
+  let autonomyAllowedScopes = [];
+  let autonomyProfile = "manual";
+  let approvalPolicy = null;
+  let aiReviewPolicy = null;
+  let adoptedPermission = null;
+  const initializeAutonomyState = (supported) => {
+    autonomySupported = supported;
+    const inheritedPermission = supported ? inheritedPermissionConfiguration(process.env, { stateDir }) : null;
+    // A local resume carries no ORIGINROUTER_PERMISSION_CONVERSATION_ID — the
+    // supervisor sets that only for launches it drives — so without an explicit
+    // profile the run would fall back to `manual` and its startup capture would
+    // overwrite the permission state the conversation was saved with. The resume
+    // id names the conversation the catalog already knows, so its saved state is
+    // the run's starting configuration.
+    const resumePermission = !inheritedPermission
+      && !options.autonomyProfile
+      && !(options.autonomyAllowedScopes || []).length
+      && autonomySupported && requestedResumeId
+      ? resumedPermissionConfiguration(agent, requestedResumeId, { stateDir })
+      : null;
+    adoptedPermission = inheritedPermission || resumePermission;
+    const hasExplicitAutonomy = Boolean(
+      options.autonomyProfile
+      || (options.autonomyAllowedScopes || []).length
+      || options.approvalPolicyReference,
+    );
+    const deviceDefaultPermission = autonomySupported && !adoptedPermission && !hasExplicitAutonomy
+      ? resolveDefaultAgentAutonomy(localConfig, {
+          stateDir,
+          deviceId: options.device || localConfig?.deviceId || "",
+          cwd,
+          workspaceId: options.workspaceId || "",
+        })
+      : null;
+    if (deviceDefaultPermission?.warning) {
+      process.stderr.write(`[originrouter] ${deviceDefaultPermission.warning}\n`);
+    }
+    autonomyAllowedScopes = autonomySupported
+      ? (deviceDefaultPermission
+          ? deviceDefaultPermission.allowedScopes
+          : normalizeAutonomyScopes(options.autonomyAllowedScopes))
+      : [];
+    autonomyProfile = autonomySupported
+      ? (deviceDefaultPermission
+          ? deviceDefaultPermission.profile
+          : normalizeAutonomyProfile(
+              options.autonomyProfile ||
+                (autonomyAllowedScopes.length ? "custom" : "manual"),
+            ))
+      : "manual";
+    approvalPolicy = adoptedPermission
+      ? adoptedPermission.approvalPolicy
+      : deviceDefaultPermission
+        ? deviceDefaultPermission.approvalPolicy
+        : autonomySupported && autonomyProfile === "custom" && options.approvalPolicyReference
+          ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
+          : null;
+    aiReviewPolicy = adoptedPermission
+      ? adoptedPermission.aiReviewPolicy
+      : deviceDefaultPermission
+        ? deviceDefaultPermission.aiReviewPolicy
+        : autonomySupported && autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
+    if (adoptedPermission) {
+      autonomyProfile = adoptedPermission.profile;
+      autonomyAllowedScopes = adoptedPermission.allowedScopes;
+    }
+
+    if (
+      !autonomySupported &&
+      (options.autonomyProfile || (options.autonomyAllowedScopes || []).length)
+    ) {
+      process.stderr.write(
+        "warning: native Codex uses its native approval policy; " +
+          "unattended settings are ignored. Use `originrouter codex-terminal`.\n",
+      );
+    } else if (!autonomySupported && !adoptedPermission) {
+      const configuredDefault = agentDefaultsFromConfig(localConfig).permissionProfile;
+      if (configuredDefault && configuredDefault !== "manual") {
+        process.stderr.write(
+          `[originrouter] note: native Codex uses its own approval policy; device default '${configuredDefault}' applies to \`originrouter codex-terminal\` or App launches.\n`,
+        );
+      }
+    }
+  };
   // The session's model is a snapshot pinned at birth, not a pointer at the
   // device route: a session with none yet — a fresh one, or a stored session
   // from before sessions carried their own — gets the device's current
   // default written as its own override here.
   let sessionModel = useNativeConfig ? null : getSessionModel(stateDir, sessionId);
+  if (!useNativeConfig && !sessionModel && requestedResumeId) {
+    const catalog = new AgentCatalog({ stateDir: relayAccount.stateDir });
+    try {
+      const previous = findPriorConversationSessionModel(stateDir, catalog, { agent, nativeSessionId: requestedResumeId });
+      sessionModel = validatePriorSessionModel(localConfig, previous, providerResult);
+      if (sessionModel) setSessionModel(stateDir, sessionId, { agent, ...sessionModel, launchAlias: null });
+    } finally {
+      catalog.close();
+    }
+  }
   if (!useNativeConfig) sessionModel ??= seedSessionModelFromDeviceRoute(localConfig, stateDir, sessionId, {
     agent,
     providerResult,
   });
-  let approvalPolicy = adoptedPermission
-    ? adoptedPermission.approvalPolicy
-    : deviceDefaultPermission
-      ? deviceDefaultPermission.approvalPolicy
-      : autonomySupported && autonomyProfile === "custom" && options.approvalPolicyReference
-        ? readApprovalPolicyReference(options.approvalPolicyReference, { stateDir })
-        : null;
-  let aiReviewPolicy = adoptedPermission
-    ? adoptedPermission.aiReviewPolicy
-    : deviceDefaultPermission
-      ? deviceDefaultPermission.aiReviewPolicy
-      : autonomySupported && autonomyProfile === "ai_review" ? aiReviewPolicyFromEnvironment() : null;
-  if (adoptedPermission) {
-    autonomyProfile = adoptedPermission.profile;
-    autonomyAllowedScopes = adoptedPermission.allowedScopes;
-  }
-
-  if (
-    !autonomySupported &&
-    (options.autonomyProfile || (options.autonomyAllowedScopes || []).length)
-  ) {
-    process.stderr.write(
-      "warning: native Codex uses its native approval policy; " +
-        "unattended settings are ignored. Use `originrouter codex-terminal`.\n",
-    );
-  } else if (!autonomySupported && !adoptedPermission) {
-    const configuredDefault = agentDefaultsFromConfig(localConfig).permissionProfile;
-    if (configuredDefault && configuredDefault !== "manual") {
-      process.stderr.write(
-        `[originrouter] note: native Codex uses its own approval policy; device default '${configuredDefault}' applies to \`originrouter codex-terminal\` or App launches.\n`,
-      );
-    }
-  }
+  adapter.setModelContext?.({
+    config: localConfig,
+    model: sessionModel?.model || providerResult.routes?.main?.model || resolvedProvider?.model,
+    provider: sessionModel?.provider || resolvedProvider?.name,
+    effortCatalogue,
+  });
   const signalHandlers = new Map();
 
   const send = (type, extra = {}) => {
@@ -618,6 +650,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       await refuseConversationOpen({ holder: claim.holder });
       return;
     }
+    // Codex's live-session lookup reads the same lock we just acquired.
+    if (agent === "codex") return;
     const holder = findLiveSession(nativeId, {
       excludePids: agentChildPid ? [agentChildPid] : [],
     });
@@ -678,8 +712,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     telemetryContext: () => ({
       providerSource,
       providerType: resolvedProvider?.type,
-      provider: resolvedProvider?.name,
-      model: resolvedProvider?.model,
+      provider: sessionModel?.provider || resolvedProvider?.name,
+      model: sessionModel?.model || resolvedProvider?.model,
+      sessionModel,
       deviceId: effectiveDeviceId,
       conversationId,
       runId: options.runId || sessionId,
@@ -729,12 +764,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   let syncCatalog = () => Promise.resolve({ ok: false, skipped: true });
   const sendTransientEvent = async (event) => {
     event = applyConfiguredPricing(event, {
-      provider: resolvedProvider,
-      model:
-        options.model ||
-        providerResult.routes?.main?.model ||
-        resolvedProvider?.model,
       source: providerSource,
+      ...resolvePricingTarget(localConfig, sessionModel, {
+        provider: resolvedProvider,
+        model: options.model || providerResult.routes?.main?.model || resolvedProvider?.model,
+      }),
     });
     const transientEvent = turnTracker.stampEvent({
       ...event,
@@ -761,6 +795,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       recentEvents.splice(0, recentEvents.length - 100);
     }
     const catalogSync = shouldSyncAgentActivitySnapshot(transientEvent)
+      || (transientEvent.type === "agent.model.status" && transientEvent.accepted === true)
       ? syncCatalog("running")
       : Promise.resolve();
     if (!controlReady) {
@@ -813,10 +848,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       provider: agent,
       runtime: requestedRuntime || `${agent}-pty`,
       profile: autonomyProfile,
-      autonomyRevision: permissionState.capture({
+      autonomyRevision: autonomySupported ? permissionState.capture({
         profile: autonomyProfile, allowedScopes: autonomyAllowedScopes,
         approvalPolicy, aiReviewPolicy,
-      }, { conversationId, nativeSessionId: agent === "agy" ? nativeSessionId : undefined }),
+      }, { conversationId, nativeSessionId: agent === "agy" ? nativeSessionId : undefined }) : null,
       allowedScopes: autonomyAllowedScopes,
       approvalPolicy,
       aiReviewPolicy,
@@ -917,6 +952,20 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     }));
     return false;
   };
+  const publishModelApplied = async (requestId) => {
+    await sendTransientEvent(sessionModelStatus(requestId, { accepted: true }));
+    try {
+      await adapter.reconcileEffortWithModel?.({
+        model: sessionModel?.model,
+        provider: sessionModel?.provider,
+        config: localConfig,
+        executor,
+      });
+    } catch {
+      await sendTransientEvent(sessionEffortStatus());
+    }
+    return true;
+  };
   const applySessionModel = async (payload) => {
     if (useNativeConfig && typeof adapter.setModel === 'function') return adapter.setModel(payload);
     if (useNativeConfig) {
@@ -938,8 +987,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           agent,
           providerResult,
         });
-        await sendTransientEvent(sessionModelStatus(payload?.requestId || null, { accepted: true }));
-        return true;
+        return publishModelApplied(payload?.requestId || null);
       }
       // Refused here, not merely hidden in the App: on a transport with no
       // model-rewrite point there is nowhere for an override to take effect,
@@ -954,17 +1002,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         );
         return false;
       }
-      const target = requestedProvider
-        ? validateSessionModelTarget(localConfig, {
-          provider: requestedProvider,
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        })
-        : resolveLaunchModelTarget(localConfig, {
-          agent,
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        });
+      const target = resolveSessionModelTarget(localConfig, providerResult, {
+        agent, provider: requestedProvider, model: requested,
+      });
       if (!target.ok) {
         await sendTransientEvent(sessionModelStatus(payload?.requestId || null, {
           accepted: false,
@@ -977,9 +1017,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         provider: target.provider,
         model: target.model,
       });
-      sessionModel = { provider: target.provider, model: target.model };
-      await sendTransientEvent(sessionModelStatus(payload?.requestId || null, { accepted: true }));
-      return true;
+      sessionModel = getSessionModel(stateDir, sessionId);
+      return publishModelApplied(payload?.requestId || null);
     } catch (error) {
       await sendTransientEvent(sessionModelStatus(payload?.requestId || null, {
         accepted: false,
@@ -989,60 +1028,44 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     }
   };
   const registeredInteractions = new Map();
-  const deviceToolApproval = agent === 'agy' ? createDeviceToolApprovalHandler({
-    sessionId, provider: agent, runtime: requestedRuntime,
-    revision: () => permissionState.revision,
-    sendResult: event => localAgentBridge?.sendDeviceToolApprovalResult(event) || Promise.resolve(false),
-    markApplied: resolved => interactions.markResult(resolved.interactionId, 'applied', { responseId: resolved.responseId }),
-    requestInteraction: (request, signal) => {
-      const profile = autonomyProfile, policy = aiReviewPolicy;
-      return resolveWithAutonomy({ request, profile, allowedScopes: autonomyAllowedScopes,
-        approvalPolicy, workspaceApprovalPolicy, workspaceRoot: cwd, stateDir,
-        aiReviewer: aiApprovalReviewer, aiReviewPolicy: policy, runtime: requestedRuntime,
-        isCurrent: () => profile === autonomyProfile && policy === aiReviewPolicy,
-        requestInteraction: item => interactions.request(item, signal),
-      });
-    },
-  }) : null;
+  let deviceToolApproval = null;
+  const resolveWithCurrentAutonomy = (request, signal, requestInteraction) => {
+    const profile = autonomyProfile;
+    const policy = approvalPolicy;
+    const reviewPolicy = aiReviewPolicy;
+    return resolveWithAutonomy({
+      request, signal, profile, allowedScopes: autonomyAllowedScopes,
+      approvalPolicy: policy, workspaceApprovalPolicy, workspaceRoot: cwd, stateDir,
+      aiReviewer: aiApprovalReviewer, aiReviewPolicy: reviewPolicy, runtime: requestedRuntime || `${agent}-pty`,
+      isCurrent: () => !signal?.aborted && profile === autonomyProfile && policy === approvalPolicy && reviewPolicy === aiReviewPolicy,
+      requestInteraction,
+    });
+  };
+  const publishAutoResolved = (request, resolved, applied = true) => sendTransientEvent({
+    type: "agent.interaction.auto_resolved",
+    provider: agent,
+    interactionId: request.interactionId,
+    kind: request.kind,
+    title: request.title,
+    autonomyProfile,
+    autonomyScope: resolved.scope,
+    reason: applied ? resolved.reason : "native_interaction_not_pending",
+    status: applied ? "applied" : "failed",
+    decision: resolved.action,
+    decisionSource: resolved.decisionSource || "autonomy_policy",
+    aiReview: resolved.aiReview || null,
+    policyEvaluation: resolved.policyEvaluation || null,
+  });
   const registerInteraction = (event) => {
     const request = normalizePtyInteraction(event, sessionId);
-    const reviewPolicyAtRequest = aiReviewPolicy;
-    const profileAtRequest = autonomyProfile;
     void registerPtyInteraction(request, {
       adapter,
       interactions,
       registeredInteractions,
       resolveRequest: (requestInteraction) => autonomySupported
-        ? resolveWithAutonomy({
-            request,
-            profile: autonomyProfile,
-            allowedScopes: autonomyAllowedScopes,
-            approvalPolicy,
-            workspaceApprovalPolicy,
-            workspaceRoot: cwd,
-            stateDir,
-            aiReviewer: aiApprovalReviewer,
-            aiReviewPolicy,
-            isCurrent: () => profileAtRequest === autonomyProfile && reviewPolicyAtRequest === aiReviewPolicy,
-            runtime: requestedRuntime || `${agent}-pty`,
-            requestInteraction,
-          })
+        ? resolveWithCurrentAutonomy(request, null, requestInteraction)
         : requestInteraction(request),
-      publishAutoResolved: (resolved, applied) => sendTransientEvent({
-        type: "agent.interaction.auto_resolved",
-        provider: agent,
-        interactionId: request.interactionId,
-        kind: request.kind,
-        title: request.title,
-        autonomyProfile,
-        autonomyScope: resolved.scope,
-        reason: applied === false ? "native_interaction_not_pending" : resolved.reason,
-        status: applied === false ? "failed" : "applied",
-        decision: resolved.action,
-        decisionSource: resolved.decisionSource || "autonomy_policy",
-        aiReview: resolved.aiReview || null,
-        policyEvaluation: resolved.policyEvaluation || null,
-      }),
+      publishAutoResolved: (resolved, applied) => publishAutoResolved(request, resolved, applied !== false),
     }).catch(() => {});
   };
   let structuredScanTail = Promise.resolve();
@@ -1424,6 +1447,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           mode: target.mode,
         }
       : null;
+    if (nextSessionId && target.reason === "branch" && sessionModel) {
+      setSessionModel(stateDir, nextSessionId, { agent, ...sessionModel });
+    }
 
     // Close this run, so the App sees it end rather than keep a live dot on
     // a run whose process has gone.
@@ -1495,6 +1521,20 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       conversationId = catalog.conversationIdForNativeSession(agent, requestedResumeId) || conversationId;
     } finally { catalog.close(); }
   }
+  const toolGroups = deviceToolGroups();
+  if (agent === "claude" || agent === "codex") {
+    const instructions = appendedInstructions(agent);
+    const gateway = { deviceTools: true, deviceToolGroups: toolGroups, stateDir };
+    adapter.setInjections({
+      instructions,
+      ...(agent === "claude"
+        ? { deviceMcpConfig: agentGatewayMcpConfig(sessionId, gateway) }
+        : {
+            extraServerConfigArgs: codexAgentGatewayConfigArgs(sessionId, gateway)
+              .flatMap(([key, value]) => ["-c", `${key}=${value}`]),
+          }),
+    });
+  }
   if (typeof adapter.beforeStart === "function") {
     try {
       await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, attachmentContext, relayClient: null, send,
@@ -1502,6 +1542,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
         },
         interactions, resolveInteraction: payload => interactions.resolve(payload),
+        resolveCodexInteraction: (request, { signal, onManualFallback }) =>
+          resolveWithCurrentAutonomy(request, signal, onManualFallback),
+        onCodexAutoResolved: (request, resolved) => publishAutoResolved(request, resolved),
+        sendControlStatus: (event) => {
+          if (!controlReady || finalizing) return false;
+          void sendTransientEvent(event).catch(() => {});
+          return true;
+        },
         // Adapter notices share the terminal with the pumped PTY stream. Flush
         // first so a notice lands after the frames already emitted, never
         // inside a buffered frame that is still waiting its turn.
@@ -1515,6 +1563,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       }
       throw error;
     }
+  }
+
+  try {
+    initializeAutonomyState(agent === "claude" || agent === "agy" || Boolean(adapter.nativeBridge));
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 
   stopApprovalPolling = startApprovalDecisionPolling({
@@ -1557,6 +1612,28 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // adapter's describe() returns `runtime: "codex-app-server"` when
   // the structured app-server path is active, `null` otherwise.
   const runtime = metadata.runtime ?? null;
+  const supportsDeviceTools = Boolean(adapter.supportsDeviceTools)
+    || Boolean(adapter.nativeBridge && toolGroups.length);
+  if (supportsDeviceTools) {
+    deviceToolApproval = createDeviceToolApprovalHandler({
+      sessionId, provider: agent, runtime: runtime || `${agent}-pty`,
+      revision: () => permissionState.revision,
+      sendResult: (event) => localAgentBridge?.sendDeviceToolApprovalResult(event) || Promise.resolve(false),
+      markApplied: (resolved) => interactions.markResult(resolved.interactionId, "applied", { responseId: resolved.responseId }),
+      requestInteraction: (request, signal) => resolveWithCurrentAutonomy(request, signal, (item) => {
+        signal.throwIfAborted();
+        if (agent !== "agy" && process.stdin.isTTY === true) {
+          void sendTransientEvent({
+            type: "agent.activity", activity: "notification", provider: agent, visibility: "status",
+            summary: "Device tool is waiting for approval in OriginRouter App.",
+          });
+          terminalOutputPump.flush();
+          process.stderr.write("\x1b]9;OriginRouter: Device tool awaiting approval in App\x07");
+        }
+        return interactions.request(item, signal);
+      }),
+    });
+  }
   // A terminal session's command list is the injectable subset for its agent;
   // anything beyond it is refused by the command handler rather than typed
   // into a TUI that cannot answer with a structured result.
@@ -1600,8 +1677,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       workspacePath: cwd,
       workspaceDisplayPath: workspaceDisplayPath(cwd),
       runtime: runtime || "native-pty",
-      provider: resolvedProvider?.name,
-      model: agent === "agy" ? adapter.modelStatusEvent().model : resolvedProvider?.model,
+      provider: sessionModel?.provider || resolvedProvider?.name,
+      model: agent === "agy" ? adapter.modelStatusEvent().model : sessionModel?.model || resolvedProvider?.model,
       permissionProfile: autonomyProfile,
       permissionRevision: permissionState.revision,
       createdAt: sessionStartedAt,
@@ -1778,7 +1855,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // placeholder.
   refreshAgentTitle({ force: true });
   await report("session.started", {
+    ...(useNativeConfig && typeof adapter.modelStatusEvent === "function" ? adapter.modelStatusEvent() : {}),
     runtime,
+    supportsSubagentInput: Boolean(agent === "codex" && adapter.nativeBridge?.request),
     executor: started.executor,
   });
   const messageRefusal = (payload, applied, ctx) => {
@@ -1824,6 +1903,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           applyAutonomy,
           applySessionModel,
           applyEffort,
+          rejectUnsupportedMode: async ({ requestId }) => {
+            await sendTransientEvent({
+              ...buildModeStatusEvent({ sessionId, provider: agent, runtime, availableModes: [] }),
+              modeControl: "unsupported", accepted: false, reason: "mode_control_unsupported", requestId,
+            });
+            return false;
+          },
           sessionCommands,
           attachmentContext: attachmentContext(),
         };
@@ -1900,7 +1986,9 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       return applied;
     },
   });
-  const nativeModel = agent === 'agy' ? adapter.modelStatusEvent() : null;
+  const nativeModel = useNativeConfig && typeof adapter.modelStatusEvent === "function"
+    ? adapter.modelStatusEvent()
+    : null;
   const registration = {
     nativeConfig: useNativeConfig,
     sessionId,
@@ -1926,11 +2014,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     startedAt: sessionStartedAt,
     runtime,
     supportsSubagentInput: Boolean(agent === "codex" && adapter.nativeBridge?.request),
-    ...(agent === 'agy' ? { supportsDeviceTools: adapter.supportsDeviceTools === true,
-      injectionToolGroups: adapter.injectionToolGroups } : {}),
+    supportsDeviceTools,
+    ...(supportsDeviceTools ? { injectionToolGroups: adapter.injectionToolGroups || toolGroups } : {}),
     ...(runtime === 'agy-acp' ? { supportsRuntimeRecovery: true } : {}),
-    provider: resolvedProvider?.name,
-    model: nativeModel?.model || resolvedProvider?.model,
+    provider: sessionModel?.provider || resolvedProvider?.name,
+    model: nativeModel?.model || sessionModel?.model || resolvedProvider?.model,
     ...(nativeModel ? {
       sessionModel: nativeModel.model,
       modelControl: nativeModel.modelControl,
@@ -2034,6 +2122,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // that — including whether this transport can change it — before it can
   // offer a choice.
   void sendTransientEvent(sessionModelStatus());
+  void sendTransientEvent(sessionEffortStatus());
   // The session's command list is its own — the App builds the `/` menu from
   // what the session advertises, never from a cross-agent guess.
   void sendTransientEvent(buildCommandsEvent({

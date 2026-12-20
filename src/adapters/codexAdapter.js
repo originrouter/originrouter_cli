@@ -11,7 +11,10 @@ import { contextCompactionEvent } from "../agent/slashCommands.js";
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
 import { CodexJsonlScanner, readCodexConversationHistory } from "./codex/jsonlScanner.js";
 import { CodexAuthoritativeThreadTracker } from "./codex/turnState.js";
-import { assertNoCodexBypassFlag } from "../runtime/codexAppServerPrimitives.js";
+import { assertNoCodexBypassFlag, assertSupportedCodexApprovalPolicy, buildCodexCollaborationMode } from "../runtime/codexAppServerPrimitives.js";
+import { codexEffortLevelsForConfig } from "../runtime/codexModelCatalog.js";
+import { knownDefaultEffort } from "../runtime/modelEffortCatalog.js";
+import { NativeModelControl } from "../runtime/nativeModelControl.js";
 import {
   permissionEventToInteraction,
   INTERACTION_SOURCES,
@@ -52,6 +55,12 @@ export class CodexAdapter extends TerminalAdapter {
     this.nativeConfig = Boolean(nativeConfig);
     this.routedModel = null;
     this.modelProvider = null;
+    this.currentMode = "default";
+    this.currentEffort = null;
+    this.effortCatalogue = [];
+    this.activeConcreteModel = null;
+    this.nativeModelControl = null;
+    this.settingsTail = Promise.resolve();
     this.threadStatusTracker = new CodexAuthoritativeThreadTracker();
   }
 
@@ -62,6 +71,138 @@ export class CodexAdapter extends TerminalAdapter {
 
   setModelProvider(modelProvider) {
     this.modelProvider = modelProvider?.baseUrl ? { ...modelProvider } : null;
+  }
+
+  setModelContext({ model, provider, config, effortCatalogue = [] }) {
+    this.activeConcreteModel = model;
+    this.activeModelProvider = provider;
+    this.modelConfig = config;
+    this.effortCatalogue = effortCatalogue;
+    this.persistentEffortAtLaunch = this.routedEffortLevels().includes("persistent");
+  }
+
+  setInjections({ instructions = "", extraServerConfigArgs = [] }) {
+    this.injections = { appendedDeveloperInstructions: instructions, extraServerConfigArgs };
+  }
+
+  routedEffortLevels() {
+    return codexEffortLevelsForConfig(this.modelConfig, this.activeConcreteModel, this.activeModelProvider, this.effortCatalogue);
+  }
+
+  availableEfforts() {
+    if (!this.nativeBridge) return [];
+    if (this.nativeConfig) return this.nativeModelControl?.efforts() || [];
+    return this.routedEffortLevels().filter((level) => level !== "persistent" || this.persistentEffortAtLaunch);
+  }
+
+  modeStatusEvent({ accepted, reason, requestId } = {}) {
+    return {
+      type: "agent.mode.status", provider: "codex", runtime: "codex-pty", sessionId: this.sessionId,
+      mode: this.currentMode,
+      modeControl: this.nativeBridge ? "supported" : "unsupported",
+      availableModes: this.nativeBridge ? [{ id: "default", label: "Default" }, { id: "plan", label: "Plan" }] : [],
+      accepted, reason, requestId,
+    };
+  }
+
+  effortStatusEvent({ accepted, reason, requestId } = {}) {
+    const availableEfforts = this.availableEfforts();
+    return {
+      type: "agent.effort.status", provider: "codex", runtime: "codex-pty", sessionId: this.sessionId,
+      effort: this.currentEffort,
+      effortControl: availableEfforts.length ? "supported" : "unsupported",
+      availableEfforts, accepted, reason, requestId,
+    };
+  }
+
+  publishControlStatus(...events) {
+    let queued = false;
+    for (const event of events) {
+      if (this.sendControlStatus?.(event) === true) continue;
+      this.pendingEvents.push(event);
+      queued = true;
+    }
+    if (queued) this.onEventsReady?.();
+  }
+
+  changeSettings(update) {
+    const threadId = this.nativeThread?.id;
+    const result = this.settingsTail.then(async () => {
+      if (!this.nativeBridge || !threadId || this.nativeThread?.id !== threadId) throw new Error("native_session_not_ready");
+      const last = this.nativeBridge.lastSettings;
+      const settings = {
+        model: last.model || this.routedModel,
+        mode: last.mode || this.currentMode,
+        effort: last.effort ?? this.currentEffort,
+        ...update,
+      };
+      if (settings.model === last.model && settings.mode === last.mode && settings.effort === last.effort) return;
+      // Codex supplies its own instructions when entering a mode. Keep the
+      // active mode's instructions on effort/model updates within that mode.
+      const instructions = settings.mode === last.mode ? last.collaborationInstructions : null;
+      await this.nativeBridge.updateSettings({
+        threadId,
+        collaborationMode: buildCodexCollaborationMode(
+          settings.mode, settings.model, settings.effort, instructions,
+        ),
+      });
+    });
+    this.settingsTail = result.catch(() => {});
+    return result;
+  }
+
+  async setMode(payload) {
+    const { mode, requestId } = payload;
+    let reason;
+    if (!this.nativeBridge) reason = "mode_control_unsupported";
+    else if (!["default", "plan"].includes(mode)) reason = "mode_unsupported";
+    else {
+      try { await this.changeSettings({ mode }); }
+      catch (error) { reason = error.message; }
+    }
+    this.publishControlStatus(this.modeStatusEvent({ accepted: !reason, reason, requestId }));
+    return !reason;
+  }
+
+  async setEffort(payload) {
+    const { effort, requestId } = payload;
+    const levels = this.availableEfforts();
+    let reason;
+    if (!levels.length) reason = "effort_control_unsupported";
+    else if (!levels.includes(effort)) reason = "effort_level_unsupported";
+    else {
+      try { await this.changeSettings({ effort }); }
+      catch (error) { reason = error.message; }
+    }
+    this.publishControlStatus(this.effortStatusEvent({ accepted: !reason, reason, requestId }));
+    return !reason;
+  }
+
+  async reconcileEffortWithModel({ model, provider, config }) {
+    if (!this.nativeBridge) return;
+    this.activeConcreteModel = model;
+    this.activeModelProvider = provider;
+    this.modelConfig = config;
+    const levels = this.availableEfforts();
+    if (this.currentEffort && !levels.includes(this.currentEffort)) {
+      const fallback = knownDefaultEffort(model);
+      await this.changeSettings({ effort: levels.includes(fallback) ? fallback : null });
+    }
+    this.publishControlStatus(this.effortStatusEvent());
+  }
+
+  modelStatusEvent(values) {
+    return this.nativeModelControl?.status({ sessionId: this.sessionId, ...values }) || {
+      type: "agent.model.status", provider: "codex", runtime: "codex-pty", sessionId: this.sessionId,
+      source: "native", model: null, modelControl: "unsupported", availableModels: [], ...values,
+    };
+  }
+
+  async setModel(payload) {
+    const result = await this.nativeModelControl?.set(payload)
+      || { accepted: false, reason: "model_control_unsupported" };
+    this.publishControlStatus(this.modelStatusEvent({ ...result, requestId: payload.requestId }));
+    return result.accepted;
   }
 
   describe() {
@@ -89,6 +230,7 @@ export class CodexAdapter extends TerminalAdapter {
     // later point at which that can be restored.
     if (this.nativeBridge) return this.nativeBridge.launch;
     assertNoCodexBypassFlag(this.args);
+    assertSupportedCodexApprovalPolicy(this.args);
     let args = this.args.slice();
     if (this.nativeConfig) {
       return {
@@ -128,18 +270,45 @@ export class CodexAdapter extends TerminalAdapter {
     return events;
   }
 
-  async beforeStart({ sessionId, cwd, env, interactions, onEventsReady, attachmentContext }) {
+  async beforeStart({
+    sessionId, cwd, env, interactions, resolveCodexInteraction, onCodexAutoResolved,
+    sendControlStatus, onEventsReady, attachmentContext,
+  }) {
     // Stage 8.9: capture sessionId for dual-emit. The Codex event
     // mapper never sees sessionId; the adapter enriches here.
     this.sessionId = sessionId ?? null;
     this.cwd = cwd || this.cwd;
     this.startedAt = Date.now();
     this.attachmentContext = attachmentContext;
+    this.onEventsReady = onEventsReady;
+    this.sendControlStatus = sendControlStatus;
     this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
     this.scanner.attachmentContext = this.attachmentContext;
     if (interactions && this.appServerAvailable === null) {
       this.nativeBridge = await startCodexNativeBridge({
         launch: this.buildLaunch(), sessionId, cwd: this.cwd, env, interactions,
+        ...this.injections,
+        resolveInteraction: resolveCodexInteraction,
+        onAutoResolved: onCodexAutoResolved,
+        onSettingsUpdated: ({ model, mode, effort }) => {
+          const events = [];
+          const modelChanged = Boolean(model && model !== this.currentNativeModel);
+          if (mode && mode !== this.currentMode) {
+            this.currentMode = mode;
+            events.push(this.modeStatusEvent());
+          }
+          if (modelChanged) {
+            this.currentNativeModel = model;
+            if (this.nativeModelControl?.models.length) events.push(this.modelStatusEvent());
+          }
+          if (effort !== undefined && effort !== this.currentEffort) {
+            this.currentEffort = effort;
+            events.push(this.effortStatusEvent());
+          } else if (modelChanged && this.nativeModelControl?.models.length) {
+            events.push(this.effortStatusEvent());
+          }
+          if (events.length) this.publishControlStatus(...events);
+        },
         onTurnRequest: frame => this.observeSubmissionRequest(frame),
         onReply: frame => {
           this.observeSubmissionReply(frame);
@@ -227,6 +396,11 @@ export class CodexAdapter extends TerminalAdapter {
             this.threadStatusTracker.setMainThreadId(thread.id);
           }
           this.nativeThread = thread;
+          if (this.nativeModelControl && !this.nativeModelsReady) {
+            this.nativeModelsReady = this.nativeModelControl.refresh().then(() => {
+              this.publishControlStatus(this.modelStatusEvent(), this.effortStatusEvent());
+            });
+          }
           this.scanner.transcriptPath = thread.path || null;
           const source = meta?.source === "clear"
             ? "clear"
@@ -245,7 +419,20 @@ export class CodexAdapter extends TerminalAdapter {
           onEventsReady?.();
         },
       });
-      if (this.nativeBridge) return true;
+      if (this.nativeBridge) {
+        if (this.nativeConfig) this.nativeModelControl = new NativeModelControl({
+          enabled: true, provider: "codex", runtime: "codex-pty", current: () => this.currentNativeModel,
+          load: async () => (await this.nativeBridge.request("model/list", { limit: 100 })).data.map((item) => ({
+            id: item.model || item.id, displayName: item.displayName,
+            efforts: (item.supportedReasoningEfforts || []).map((level) => typeof level === "string" ? level : level.reasoningEffort || level.effort),
+          })),
+          apply: async (model) => {
+            const levels = this.nativeModelControl.models.find((item) => item.id === model)?.efforts || [];
+            await this.changeSettings({ model, effort: levels.includes(this.currentEffort) ? this.currentEffort : null });
+          },
+        });
+        return true;
+      }
     }
     if (this.appServerAvailable === null) {
       this.appServerAvailable = false;
@@ -406,7 +593,8 @@ export class CodexAdapter extends TerminalAdapter {
       let next = compact?.operationId && compact.operationId === event.operationId
         ? { ...event, commandName: "compact", commandRequestId: compact.requestId }
         : event;
-      if (["agent.task.complete", "agent.task.aborted", "agent.task.failed"].includes(next.type) && backgroundActive) {
+      if (["agent.task.complete", "agent.task.aborted", "agent.task.failed"].includes(next.type)
+          && (backgroundActive || this.nativeBridge?.hasPendingInputOutsideTurn?.(next.id))) {
         next = { ...next, fullyIdle: false, backgroundActive: true };
       }
       return next;

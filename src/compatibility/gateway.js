@@ -2,6 +2,7 @@ import http from "node:http";
 
 import { CompatibilityEngine, CompatibilityPatchError, protocolForRequest } from "./engine.js";
 import { compatibilityContextForRequest } from "./routeMap.js";
+import { clampReasoningEffortInBody } from "../runtime/agentModelRewrite.js";
 
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
 const HOP_BY_HOP = new Set([
@@ -246,6 +247,8 @@ export function createCompatibilityGateway({
   // happens before the compatibility context is built so patches see the
   // provider family the request will actually reach.
   sessionModelProvider = null,
+  codexCatalogProvider = null,
+  effortLevelsForModel = null,
   onForwardRequest = null,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   logger = console,
@@ -253,6 +256,16 @@ export function createCompatibilityGateway({
   if (!upstreamBaseUrl) throw new Error("upstreamBaseUrl is required");
   const upstream = new URL(upstreamBaseUrl);
   return http.createServer(async (req, res) => {
+    if (codexCatalogProvider && req.method === "GET"
+        && req.url?.split("?", 1)[0] === "/v1/codex-models") {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        sendJson(res, 200, await codexCatalogProvider(req));
+      } catch {
+        sendJson(res, 500, { error: { code: "originrouter_codex_catalog_unavailable" } });
+      }
+      return;
+    }
     if (!isPatchableRequest(req)) {
       await proxyRequest({ req, res, upstream });
       return;
@@ -274,13 +287,15 @@ export function createCompatibilityGateway({
       return;
     }
     const protocol = protocolForRequest(req.url);
+    const originalRoute = routeMap.aliases?.[document?.model];
+    let override = null;
     // Per-session model override. This is the only place the alias the agent
     // holds is translated into a different upstream model, which is why a
     // session can change models without the agent touching its own model
     // string, and without restarting LiteLLM.
     if (typeof sessionModelProvider === "function") {
       try {
-        const override = sessionModelProvider(req.headers, document);
+        override = sessionModelProvider(req.headers, document);
         if (override && typeof document?.model === "string") {
           document.model = override.alias;
         }
@@ -297,6 +312,12 @@ export function createCompatibilityGateway({
       body: document,
     });
     try {
+      const codexInference = (originalRoute?.runtime === "codex" || override?.agent === "codex")
+        && ["openai.responses", "openai.chat_completions"].includes(protocol);
+      if (codexInference && effortLevelsForModel) {
+        clampReasoningEffortInBody(document, override?.model || originalRoute?.upstream_model,
+          (id) => effortLevelsForModel(id, override?.provider || originalRoute?.provider));
+      }
       const activeEngine = typeof engineProvider === "function" ? engineProvider() : engine;
       const result = await activeEngine.apply("request", context, document);
       const body = Buffer.from(JSON.stringify(result.document));

@@ -377,6 +377,42 @@ assert.equal(providerArgs[providerArgs.indexOf(sourceFlag) + 1], "local");
 assert.equal(providerArgs[providerArgs.indexOf("--model") + 1], "local-model");
 child.emit("exit", 0, null);
 
+// A conversation pinned on the device route has no explicit launch provider.
+const routedConfig = {
+  ...launchConfig,
+  providers: { local: { ...launchConfig.providers.local, models: [
+    ...launchConfig.providers.local.models, { id: "device-default", enabled: true },
+  ] } },
+  routes: { codex: { main: { provider: "local", model: "device-default" } } },
+};
+writeConfig(routedConfig);
+catalog.upsertSession({
+  sessionId: "original-route-session", conversationId: "conversation-on-device-route",
+  nativeSessionId: "native-device-route", agent: "codex", cwd: workspace.canonical_path,
+  workspaceId: workspace.workspace_id, deviceId: "device-1",
+});
+setSessionModel(stateDir, "original-route-session", { agent: "codex", provider: "local", model: "local-model" });
+const resumeRoute = {
+  ...providerLaunch, launchId: "resume-device-route", sessionId: "resume-device-route",
+  resumeConversationId: "conversation-on-device-route", nativeSessionId: "native-device-route", initialMessage: "",
+};
+assert.equal((await supervisor.start(resumeRoute)).accepted, true);
+providerArgs = spawns.at(-1).args;
+assert.equal(providerArgs[providerArgs.indexOf("--model") + 1], "local-model");
+assert.ok(!providerArgs.includes(sourceFlag));
+child.emit("exit", 0, null);
+
+writeConfig({
+  ...routedConfig,
+  providers: { local: { ...routedConfig.providers.local, models: [{ id: "device-default", enabled: true }] } },
+});
+assert.equal((await supervisor.start({
+  ...resumeRoute, launchId: "resume-disabled-model", sessionId: "resume-disabled-model",
+})).accepted, true);
+assert.ok(!spawns.at(-1).args.includes("--model"));
+child.emit("exit", 0, null);
+writeConfig(launchConfig);
+
 // Single-writer guard: resuming a conversation that already has a live
 // attached process on this device must be refused with CONVERSATION_ALREADY_ACTIVE,
 // and succeed once that live session detaches.

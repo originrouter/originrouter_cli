@@ -10,6 +10,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import xterm from "@xterm/headless";
 import { CODEX_MAIN_ALIAS, getAllRoutes, hashRoutes } from "../src/config/routes.js";
 import { PtyExecutor } from "../src/executors/ptyExecutor.js";
+import { createCompatibilityGateway } from "../src/compatibility/gateway.js";
+import { buildCompatibilityRouteMap } from "../src/compatibility/routeMap.js";
+import { createSessionModelResolver } from "../src/proxy/sessionModels.js";
+import { buildRoutedCodexCatalog, codexEffortLevelsForConfig, codexModelInfo } from "../src/runtime/codexModelCatalog.js";
 
 const bin = fileURLToPath(new URL("../bin/originrouter.js", import.meta.url));
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "or-codex-live-")));
@@ -17,13 +21,25 @@ const state = path.join(root, "state"), home = path.join(root, "codex"), cwd = p
 for (const dir of [state, home, cwd]) fs.mkdirSync(dir);
 fs.writeFileSync(path.join(state, "local-api.json"), JSON.stringify({ relayMode: "off" }));
 let phase = "allow", sequence = 0, questionAnswered = false;
+let lastInference = null;
 const model = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url.split("?", 1)[0] === "/v1/codex-models") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(nativeConfig
+      ? { models: ["gpt-5.4", "gpt-5.4-mini"].map((id) =>
+          codexModelInfo({ id }, ["low", "medium", "high", "xhigh"], { default: "medium" })) }
+      : buildRoutedCodexCatalog({}, { model: "gpt-5.4" })));
+    return;
+  }
   if (!req.url.endsWith("/responses")) { res.writeHead(404).end(); return; }
   let body = "";
   for await (const chunk of req) body += chunk;
   const request = JSON.parse(body);
   const hasTools = request.tools?.length > 0;
-  if (hasTools) assert.equal(request.model, nativeConfig ? "gpt-5.4" : CODEX_MAIN_ALIAS);
+  if (hasTools) assert.ok((nativeConfig
+    ? ["gpt-5.4", "gpt-5.4-mini"]
+    : [CODEX_MAIN_ALIAS, "fixture/gpt-5.4", "fixture/gpt-5.4-mini"]).includes(request.model));
+  if (hasTools) lastInference = request;
   for (const item of request.input || []) {
     if (item.type !== "function_call_output" || typeof item.output !== "string") continue;
     try {
@@ -73,6 +89,7 @@ request_permissions_tool=true
 [model_providers.fixture]
 name="Fixture"
 base_url="http://127.0.0.1:${model.address().port}/v1"
+model_catalog_url="http://127.0.0.1:${model.address().port}/v1/codex-models"
 wire_api="responses"
 [projects.${JSON.stringify(cwd)}]
 trust_level="trusted"
@@ -81,13 +98,28 @@ show_tooltips=false
 `);
 const env = { ...process.env, CODEX_HOME: home, ORIGINROUTER_HOME: state, ORIGINROUTER_DISABLE_UPDATE_CHECK: "1", TERM: "xterm-256color" };
 const nativeConfig = process.argv.includes("--native-config");
+let gateway;
 if (!nativeConfig) {
   const cli = (...args) => execFileSync(process.execPath, [bin, ...args], { cwd, env, stdio: "pipe" });
   cli("provider", "add", "fixture", "--type", "litellm", "--litellm-provider", "openai", "--api-key", "fixture", "--model", "gpt-5.4");
   cli("route", "set", "codex.main", "--provider", "fixture", "--model", "gpt-5.4");
-  const config = JSON.parse(fs.readFileSync(path.join(state, "config.json")));
+  const configPath = path.join(state, "config.json");
+  const config = JSON.parse(fs.readFileSync(configPath));
+  config.providers.fixture.models.push({ id: "gpt-5.4-mini", enabled: true });
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  const routeMap = buildCompatibilityRouteMap({ config });
+  const resolveSessionModel = createSessionModelResolver({ stateDir: state, knownAliases: () => routeMap.aliases });
+  const catalogTarget = { model: "gpt-5.4", provider: "fixture" };
+  gateway = createCompatibilityGateway({
+    upstreamBaseUrl: `http://127.0.0.1:${model.address().port}`, routeMap,
+    sessionModelProvider: resolveSessionModel,
+    effortLevelsForModel: (id, provider) => codexEffortLevelsForConfig(config, id, provider),
+    codexCatalogProvider: (req) =>
+      buildRoutedCodexCatalog(config, resolveSessionModel(req.headers, { model: CODEX_MAIN_ALIAS }) || catalogTarget),
+  });
+  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
   fs.writeFileSync(path.join(state, "proxy.state.json"), JSON.stringify({
-    state: "running", pid: process.pid, host: "127.0.0.1", port: model.address().port,
+    state: "running", pid: process.pid, host: "127.0.0.1", port: gateway.address().port,
     mode: "route", routesHash: hashRoutes(getAllRoutes(config)), aliases: [CODEX_MAIN_ALIAS],
   }));
 }
@@ -130,7 +162,21 @@ const answer = (card, action, response = {}) => api("interaction", { interaction
 const result = (card, status) => wait("App result " + status, async () =>
   (await api("snapshot")).events?.find(e => e.type === "agent.interaction.result" && e.interactionId === card.interactionId && e.status === status));
 const message = message => api("message", { message, messageId: crypto.randomUUID() });
-const launch = args => outer.start({ command: process.execPath, args: [bin, "codex", ...(nativeConfig ? ["--native-config"] : []), "--originrouter-session", session, ...args],
+const change = async (action, type, values) => {
+  const requestId = crypto.randomUUID();
+  await api(action, { ...values, requestId });
+  let snapshot;
+  try {
+    return await wait(`App ${action} acknowledgement`, async () => {
+      snapshot = await api("snapshot");
+      return snapshot.controlResults?.find(e => e.type === type && e.requestId === requestId && e.accepted != null);
+    });
+  } catch (error) {
+    error.message += "\nControl receipts: " + JSON.stringify(snapshot?.controlResults);
+    throw error;
+  }
+};
+const launch = args => outer.start({ command: process.execPath, args: [bin, "codex", ...(nativeConfig ? ["--native-config"] : []), "--originrouter-session", session, "-s", "read-only", ...args],
     cwd, env, cols: 120, rows: 40, onOutput: data => terminal.write(data), onExit: status => { exited = status; } });
 try {
   await wait("daemon startup", () => {
@@ -200,8 +246,38 @@ try {
   await api("interrupt", {});
   await wait("interrupt", async () => (await api("history")).messages?.filter(m => m.event?.type === "agent.task.aborted").length > abortedBefore);
   console.log("PASS App interrupt");
+  assert.equal((await change("mode", "agent.mode.status", { mode: "default" })).accepted, true);
+  assert.equal((await change("mode", "agent.mode.status", { mode: "plan" })).accepted, true);
+  await wait("Plan mode after App change", () => /Plan mode/i.test(screen()));
+  const effortReceipt = await change("effort", "agent.effort.status", { effort: "xhigh" });
+  assert.equal(effortReceipt.accepted, true, JSON.stringify(effortReceipt));
+  await wait("TUI reflects App effort", () => /xhigh/i.test(screen()));
+  phase = "answer";
+  const beforeControl = sequence;
+  await message("Check the settings on the next turn.");
+  await wait("App settings reached the model", () => sequence > beforeControl && lastInference?.reasoning?.effort === "xhigh");
+  await wait("settings turn complete", () => screen().includes("Fixture finished " + sequence));
+  console.log("PASS App mode and effort update the official TUI and the next model request");
+
+  const modelReceipt = await change("model", "agent.model.status", {
+    model: "gpt-5.4-mini", ...(nativeConfig ? {} : { provider: "fixture" }),
+  });
+  assert.equal(modelReceipt.accepted, true, JSON.stringify(modelReceipt));
+  const shownModel = nativeConfig ? "gpt-5.4-mini" : CODEX_MAIN_ALIAS;
+  const upstreamModel = nativeConfig ? "gpt-5.4-mini" : "fixture/gpt-5.4-mini";
+  await wait("TUI reflects active model", () => screen().includes(shownModel));
+  const beforeModelChange = sequence;
+  await message("Check the selected model on the next turn.");
+  await wait("selected model reached upstream", () => sequence > beforeModelChange && lastInference?.model === upstreamModel);
+  await wait("selected model turn complete", () => screen().includes("Fixture finished " + sequence));
+  console.log(nativeConfig
+    ? "PASS App changes the official model in native configuration mode"
+    : "PASS App changes the gateway upstream while the TUI keeps the route alias");
+
+  assert.equal((await change("autonomy", "agent.autonomy.status", { profile: "guarded" })).accepted, true);
+  console.log("PASS native Codex accepts App autonomy changes");
   assert.equal(fs.readFileSync(marker, "utf8"), "x");
-  if (nativeConfig) {
+  {
     const nativeId = history.nativeSessionId;
     assert.ok(nativeId);
     outer.write("/quit"); await delay(80); outer.write("\r");
@@ -210,22 +286,43 @@ try {
     session = "codex-native-resumed";
     await launch(["resume", nativeId]);
     const resumed = await wait("same saved history after resume", async () => {
-      const h = await api("history");
+      const h = await api("history?limit=100");
       return h.nativeSessionId === nativeId && h.messages?.some(m => m.text === "Run the first check.") && h;
     });
     assert.equal(resumed.messages.filter(m => m.text === "Run the first check.").length, 1);
+    await wait("restored model and permission", async () => {
+      const snapshot = await api("snapshot");
+      return snapshot.model === "gpt-5.4-mini" && snapshot.autonomyProfile === "guarded";
+    });
+    assert.equal((await change("autonomy", "agent.autonomy.status", { profile: "manual" })).accepted, true);
     phase = "allow"; await message("Check the resumed session.");
     const resumedCard = await nextCard();
     await answer(resumedCard, "deny");
     await result(resumedCard, "applied");
     assert.equal(fs.readFileSync(marker, "utf8"), "x");
-    console.log("PASS resumed the original native thread and answered a fresh approval");
+    console.log("PASS resumed the original thread with its model and permission, then answered a fresh approval");
   }
+  outer.write("/quit"); await delay(80); outer.write("\r");
+  await wait("resumed terminal exited", () => exited);
+  exited = null;
+  session = "codex-pure-pty-live";
+  await launch(["--no-daemon"]);
+  await wait("pure PTY capability", async () => {
+    const snapshot = await api("snapshot");
+    return snapshot.autonomy?.autonomyControl === "unsupported" &&
+      snapshot.session?.mode_control === "unsupported" &&
+      snapshot.effortControl === "unsupported";
+  });
+  const modeRefusal = await change("mode", "agent.mode.status", { mode: "plan" });
+  assert.equal(modeRefusal.accepted, false);
+  assert.equal(modeRefusal.reason, "mode_control_unsupported");
+  console.log("PASS --no-daemon advertises the pure PTY capability boundary");
 } finally {
   outer.stop();
   fs.rmSync(path.join(state, "proxy.state.json"), { force: true });
   daemon.kill();
   model.closeAllConnections(); model.close(); terminal.dispose();
+  gateway?.closeAllConnections(); gateway?.close();
   await delay(1000);
   fs.rmSync(root, { recursive: true, force: true });
 }

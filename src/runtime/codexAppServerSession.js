@@ -73,11 +73,10 @@ import {
   getSessionModel,
   directProvidersForTransport,
   modelControlForTransport,
-  resolveLaunchModelTarget,
   resolvePricingTarget,
   seedSessionModelFromDeviceRoute,
   setSessionModel,
-  validateSessionModelTarget,
+  resolveSessionModelTarget,
 } from "../proxy/sessionModels.js";
 import {
   NOOP_REMOTE_CODING_SNAPSHOT,
@@ -123,6 +122,7 @@ import {
 import {
   CODEX_MODES,
   assertNoCodexBypassFlag,
+  assertSupportedCodexApprovalPolicy,
   codexApprovalExpiresAt,
   createSerialAgentEventQueue,
   createCodexServerRequestTracker,
@@ -174,6 +174,7 @@ export async function runCodexAppServerSession(rawArgs) {
   // flags has already lost its approval path, and there is no way to restore it
   // afterwards: the thread would be running with a reviewer we cannot reach.
   assertNoCodexBypassFlag(rawArgs);
+  assertSupportedCodexApprovalPolicy(rawArgs);
   const stateDir = ensureStateDir();
   const relayAccount = captureRelayAccountContext(stateDir);
   const attachmentStore = new SessionAttachmentStore(relayAccount.stateDir);
@@ -327,7 +328,9 @@ export async function runCodexAppServerSession(rawArgs) {
       model: options.model,
       provider: options.provider,
       launchProvider: options.launchProvider,
+      launchAlias: launchProvider?.proxyAlias ?? null,
       allowedProviders: directProvidersForTransport(providerResult),
+      directOnly: providerResult.source !== "routes",
     });
     if (!launchModel.applied) {
       if (launchProvider) {
@@ -970,21 +973,13 @@ export async function runCodexAppServerSession(rawArgs) {
         });
         return false;
       }
-      const target = requestedProvider
-        ? validateSessionModelTarget(config, {
-          provider: requestedProvider,
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        })
-        : resolveLaunchModelTarget(config, {
-          agent: "codex",
-          model: requested,
-          allowedProviders: directProvidersForTransport(providerResult),
-        });
-      if (!target.ok || (launchProvider && providerResult.source !== "routes" && target.provider !== options.launchProvider)) {
+      const target = resolveSessionModelTarget(config, providerResult, {
+        agent: "codex", provider: requestedProvider, model: requested,
+      });
+      if (!target.ok) {
         await reportSessionModel(payload?.requestId || null, {
           accepted: false,
-          reason: target.reason || "provider_unsupported_for_session",
+          reason: target.reason,
         });
         return false;
       }
@@ -2027,9 +2022,9 @@ export async function runCodexAppServerSession(rawArgs) {
             ...(savedProviderIsOriginrouter ? { exactId: savedModelProvider, cwd } : {}),
             name: "OriginRouter Route",
             baseUrl: routedBaseUrl,
-            // Codex discovers HTTPS provider catalogues automatically. Our
-            // per-session HTTP proxy needs an explicit same-origin catalogue.
-            ...(originrouterCodingProxy ? { modelCatalogUrl: `${routedBaseUrl}/models` } : {}),
+            ...(modelControlForTransport(providerResult.source) === "supported" ? {
+              modelCatalogUrl: `${String(routedBaseUrl).replace(/\/+$/, "")}/codex-models`,
+            } : {}),
             envKey: "OPENAI_API_KEY",
             wireApi: "responses",
           }
@@ -2123,6 +2118,7 @@ export async function runCodexAppServerSession(rawArgs) {
     });
     await report("session.started", {
       runtime: "codex-app-server",
+      supportsSubagentInput: true,
       executor: "app-server",
     });
     localAgentBridge = new LocalAgentBridgeClient({

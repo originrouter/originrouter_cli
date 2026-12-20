@@ -10,9 +10,19 @@
 
 | Type | Transport | Endpoint prefix | Auth | Notes |
 |---|---|---|---|---|
-| `originrouter` | `originrouter-coding` | `/coding/...` | session-local auth proxy | Real model id. Fixed upstream `https://api.easytransnote.com`. |
+| `originrouter` | `originrouter-coding` | `/coding/...` | session-local auth proxy | Rewrites `originrouter-claude-model` and its auxiliary slots, or `originrouter-codex-model`, to the session's upstream model. Codex reads `GET /coding/v1/codex-models`. |
 | `proxy` | `proxy` | `/v1/...` | Proxy-rendered; engine is `litellm` | Fixed alias per slot. |
 | `remote` | `remote` | `null` (the device resolves) | device grant | Off by default. 9.1+ real impl. |
+
+The LiteLLM and remote-coding gateways serve the Codex directory at
+`GET /v1/codex-models`. They pass the standard `GET /v1/models` through
+to their upstreams.
+
+A managed LiteLLM session launched with an explicit provider may hold
+its original `provider/model` alias for the life of the run. Its session
+override and Codex directory resolve that alias to the currently selected
+model. Cloud and remote-device sessions can select models from the provider
+bound at launch.
 
 `litellm` is a CLI-input alias that persists as
 `proxy(engine=litellm)`. It is NOT a wire type. `openai-compatible`

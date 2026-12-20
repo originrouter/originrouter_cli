@@ -1184,6 +1184,26 @@ test("runtime telemetry preserves gateway ids and measurable facts", async () =>
   assert.equal(queued[0].input.payload.retry_count, 2);
 });
 
+test("direct-wrapper telemetry resolves the model and provider after a routed model change", async () => {
+  const queued = [];
+  let sessionModel = { provider: "old-provider", model: "old-model" };
+  const reporter = createRuntimeEventReporter({
+    sessionId: "routed-session",
+    agentType: "codex",
+    title: "Routed session",
+    telemetryContext: () => ({ bundleOrigin: "direct_wrapper", sessionModel }),
+    telemetryQueue: { enqueue: (event) => { queued.push(event); } },
+    reportRuntimeEventFn: async () => ({ ok: true }),
+  });
+  const status = { type: "agent.model.status", provider: "codex", model: "originrouter-codex-model" };
+  await reporter.report("agent.event", { event: status });
+  sessionModel = { provider: "new-provider", model: "new-model" };
+  await reporter.report("agent.event", { event: status });
+  assert.deepEqual(queued.map(({ provider, model }) => [provider, model]), [
+    ["old-provider", "old-model"], ["new-provider", "new-model"],
+  ]);
+});
+
 test("runtime reporter does not treat an empty session exit as a task result", async () => {
   const reported = [];
   const reporter = createRuntimeEventReporter({
