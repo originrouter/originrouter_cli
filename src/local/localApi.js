@@ -1167,7 +1167,7 @@ async function dispatch(ctx, req, res) {
             ),
           });
         }
-        const runs = ctx.collaborationStore.listRuns({ limit: url.searchParams.get("limit") })
+        const runs = ctx.collaborationStore.listRuns({ limit: url.searchParams.get("limit"), sort: url.searchParams.get("sort") })
           .map((run) => flattenCollaborationSnapshot(
             ctx.collaborationStore.getSnapshot(run.run_id),
           ));

@@ -753,7 +753,7 @@ export class AgyAdapter extends TerminalAdapter {
     const text = staged.length ? buildPtyPromptText(message, staged) : message;
     if (!validAgyQueuedMessage({ text, id })) return refuse('native_message_invalid');
     if (id) this.messageIds.add(id);
-    this.messages.push({ text, id, isCommand: payload.isCommand === true });
+    this.messages.push({ text, id, isCommand: payload.isCommand === true, fromSupervisor: payload.origin === 'supervisor' });
     if (!this.saveQueue()) {
       this.messages.pop(); if (id) this.messageIds.delete(id);
       return refuse('native_queue_unavailable');
@@ -822,7 +822,7 @@ export class AgyAdapter extends TerminalAdapter {
         const submitted = await this.executor.submitMessage(entry.text);
         if (submitted === false) throw new Error('native_input_write_failed');
         if (!this.unconfirmedIds?.has(entry.id)) {
-          this.noteSubmittedInput(entry.text, entry.id, entry.isCommand);
+          this.noteSubmittedInput(entry.text, entry.id, entry.isCommand, entry.fromSupervisor);
         }
       } catch {
         this.markDeliveryUncertain('native_input_write_failed');
@@ -915,7 +915,7 @@ export class AgyAdapter extends TerminalAdapter {
       if (draft) this.noteSubmittedInput(draft);
     }
   }
-  noteSubmittedInput(text, id, isCommand = false) {
+  noteSubmittedInput(text, id, isCommand = false, fromSupervisor = false) {
     const createdAt = Math.floor(Date.now() / 1000);
     const compact = isAgyCompactInput(text);
     const compaction = compact ? { requestId: isCommand && id ? id : `agy-local-compact-${randomUUID()}` } : null;
@@ -931,6 +931,7 @@ export class AgyAdapter extends TerminalAdapter {
     if (this.submittedInputs.length > 16) this.submittedInputs.shift();
     if (receiptEventId) this.pendingEvents.push({
       type: 'user.text', provider: 'agy', text, eventId: receiptEventId, createdAt,
+      userTurnStarted: !isCommand && !fromSupervisor,
       ...(() => {
         if (!text.includes('[OriginRouter Attachment:')) return {};
         const attachments = collectTranscriptAttachments({

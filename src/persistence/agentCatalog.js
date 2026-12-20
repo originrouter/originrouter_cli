@@ -23,6 +23,7 @@ import {
 } from "../agent/agentTitleSource.js";
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
 import { isSessionActivityEvent } from "../local/turnStateTracker.js";
+import { agentUserTurnAt, epochSeconds } from "../agent/agentRailClocks.js";
 import {
   preflightUnattendedWorkspaceAuthorization,
   requireUnattendedWorkspace,
@@ -169,6 +170,7 @@ export class AgentCatalog {
         pid INTEGER,
         status TEXT NOT NULL,
         started_at TEXT NOT NULL,
+        last_turn_at INTEGER NOT NULL DEFAULT 0,
         exited_at TEXT,
         exit_code INTEGER,
         exit_signal TEXT NOT NULL DEFAULT '',
@@ -282,6 +284,12 @@ export class AgentCatalog {
         .map((column) => column.name),
     );
     if (!runColumns.has('native_config')) this.db.exec('ALTER TABLE agent_runs ADD COLUMN native_config INTEGER NOT NULL DEFAULT 0');
+    if (!runColumns.has("last_turn_at")) {
+      this.db.exec(`
+        ALTER TABLE agent_runs ADD COLUMN last_turn_at INTEGER NOT NULL DEFAULT 0;
+        UPDATE agent_runs SET last_turn_at = COALESCE(CAST(strftime('%s', started_at) AS INTEGER), 0);
+      `);
+    }
     if (!runColumns.has("device_name")) {
       // Local history only stored `device_id`, so a directly connected App had
       // no device to show next to the workspace path even though the CLI knows
@@ -1032,8 +1040,8 @@ export class AgentCatalog {
       INSERT INTO agent_runs(
         run_id, conversation_id, originrouter_session_id, device_id, device_name,
         runtime, provider, model, permission_profile, started_by, pid, status,
-        started_at, exited_at, exit_code, exit_signal, native_config
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        started_at, exited_at, exit_code, exit_signal, native_config, last_turn_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(originrouter_session_id) DO UPDATE SET
         conversation_id = excluded.conversation_id,
         device_id = CASE WHEN excluded.device_id <> '' THEN excluded.device_id ELSE agent_runs.device_id END,
@@ -1046,6 +1054,7 @@ export class AgentCatalog {
         started_by = CASE WHEN excluded.started_by <> '' THEN excluded.started_by ELSE agent_runs.started_by END,
         pid = COALESCE(excluded.pid, agent_runs.pid),
         status = excluded.status,
+        last_turn_at = MAX(agent_runs.last_turn_at, excluded.last_turn_at),
         exited_at = COALESCE(excluded.exited_at, agent_runs.exited_at),
         exit_code = COALESCE(excluded.exit_code, agent_runs.exit_code),
         exit_signal = CASE WHEN excluded.exit_signal <> '' THEN excluded.exit_signal ELSE agent_runs.exit_signal END
@@ -1067,6 +1076,7 @@ export class AgentCatalog {
       Number.isFinite(Number(payload.exitCode)) ? Number(payload.exitCode) : null,
       safeText(payload.exitSignal, 32),
       payload.nativeConfig === true || agent === 'agy' ? 1 : 0,
+      epochSeconds(payload.lastTurnAt) || epochSeconds(startedAt),
     );
     if (effectiveAgent === 'agy' && effectiveNative && existingRun && !existingRun.native_session_id) {
       this.db.prepare("INSERT INTO agent_catalog_insert_queue(conversation_id) VALUES (?)").run(conversationId);
@@ -1220,6 +1230,13 @@ export class AgentCatalog {
     const timestamp = event.createdAt;
     const createdAt = iso(typeof timestamp === "number" && timestamp > 0 && timestamp < 1e11
       ? timestamp * 1000 : timestamp || this.now());
+    const lastTurnAt = agentUserTurnAt({ ...event, createdAt });
+    if (lastTurnAt) {
+      this.db.prepare(`
+        UPDATE agent_runs SET last_turn_at = MAX(last_turn_at, ?)
+        WHERE originrouter_session_id = ?
+      `).run(lastTurnAt, safeText(sessionId, 64));
+    }
     const rawType = safeText(event.type || event.eventType, 96);
     const type = rawType === "agent.task.completed"
       ? "agent.task.complete"
@@ -1400,7 +1417,7 @@ export class AgentCatalog {
     return this.db.prepare(`
       SELECT r.originrouter_session_id, r.conversation_id, r.run_id,
              r.device_id, r.device_name, r.runtime, r.provider, r.model, r.native_config,
-             r.started_by, r.pid, r.status, r.started_at, r.exited_at,
+             r.started_by, r.pid, r.status, r.started_at, r.exited_at, r.last_turn_at,
              c.agent_type, c.native_session_id, c.title, c.transcript_locator,
              c.last_activity_at,
              w.canonical_path AS workspace_path

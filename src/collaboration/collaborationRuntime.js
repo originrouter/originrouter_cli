@@ -1035,6 +1035,7 @@ export class CollaborationRuntime {
       if (action === "cancel") {
         const resolved = this.store.resolveAttention(runId, attentionId, {
           ...input,
+          userTurn: true,
           resolution: action,
         });
         await this.cancel(runId);
@@ -1049,6 +1050,7 @@ export class CollaborationRuntime {
       });
       const resolved = this.store.resolveAttention(runId, attentionId, {
         ...input,
+          userTurn: true,
         resolution: action,
       });
       const resumeState = safeText(item.payload?.resume_state, 64) || "executing";
@@ -1096,6 +1098,7 @@ export class CollaborationRuntime {
       }
       const resolved = this.store.resolveAttention(runId, attentionId, {
         ...input,
+          userTurn: true,
         resolution: action,
       });
       this.store.recordExecutionEvent(runId, {
@@ -1163,6 +1166,7 @@ export class CollaborationRuntime {
     }
     const resolved = this.store.resolveAttention(runId, attentionId, {
       ...input,
+          userTurn: true,
       resolution: action,
     });
     this.store.recordExecutionEvent(runId, {
@@ -1727,7 +1731,7 @@ export class CollaborationRuntime {
         };
       }
       return {
-        runs: this.store.listRuns({ limit: input.limit || 200 })
+        runs: this.store.listRuns({ limit: input.limit || 200, sort: input.sort })
           .map((run) => collaborationSnapshotSummary(this.store.getSnapshot(run.run_id))),
       };
     }
@@ -2969,6 +2973,7 @@ export class CollaborationRuntime {
         usage: run.usage,
         counters: run.counters,
         createdAt: Math.floor(new Date(run.created_at).getTime() / 1000),
+        lastTurnAt: Number(run.last_turn_at) || 0,
         finishedAt: run.finished_at ? Math.floor(new Date(run.finished_at).getTime() / 1000) : null,
         syncMode: syncMode === "reconciliation" ? "reconciliation" : "realtime",
       };

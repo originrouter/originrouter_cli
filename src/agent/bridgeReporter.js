@@ -10,6 +10,8 @@ import { DEFAULT_ORIGINROUTER_CONTROL_BASE_URL } from "../config/providerRoutes.
 import { ensureFreshAccessToken } from "../runtime/oauthTokenRefresher.js";
 import { accessTokenFor, OAUTH_RESOURCES } from "../runtime/authContract.js";
 import { slotForAlias } from "../runtime/agentModelRewrite.js";
+import { agentUserTurnAt, epochSeconds } from "./agentRailClocks.js";
+import { normalizeAgentWorkspacePath } from "./agentRailKeys.js";
 import {
   isNonFinalTaskCompletion,
   normalizeTurnSeq,
@@ -165,7 +167,10 @@ export function buildRuntimeEventEnvelope({
 } = {}) {
   const projected = projectRuntimeEvent({ eventType, event, summary, riskLevel });
   if (!projected) return null;
+  const userTurnAt = agentUserTurnAt(event);
+  const createdAt = projected.eventType === "session_started" ? epochSeconds(event?.createdAt) : 0;
   const native = safeText(nativeSessionId, 191);
+  const displayPath = normalizeAgentWorkspacePath(safeText(workspaceDisplayPath, 4096));
   const turnState = normalizeTurnState(event?.turn_state ?? event?.turnState);
   const turnSeq = normalizeTurnSeq(event?.turn_seq ?? event?.turnSeq);
   const reportsModel = projected.eventType === "session_started" || projected.eventType === "agent.model.status";
@@ -193,9 +198,7 @@ export function buildRuntimeEventEnvelope({
       : {}),
     title: safeText(typeof title === "function" ? title() : title, 191),
     device_name: safeText(deviceName, 191),
-    ...(safeText(workspaceDisplayPath, 4096)
-      ? { workspace_display_path: safeText(workspaceDisplayPath, 4096) }
-      : {}),
+    ...(displayPath ? { workspace_display_path: displayPath } : {}),
     event_type: safeText(projected.eventType, 64),
     status: safeText(projected.status, 32),
     summary: compactText(projected.summary, 512),
@@ -237,6 +240,8 @@ export function buildRuntimeEventEnvelope({
       autonomy_status: publicAutonomyStatus(event),
     } : {}),
     ...(turnState && turnSeq > 0 ? { turn_state: turnState, turn_seq: turnSeq } : {}),
+    ...(createdAt ? { created_at: createdAt, last_turn_at: createdAt } : {}),
+    ...(userTurnAt ? { user_turn_started: true, last_turn_at: userTurnAt } : {}),
     ...(event?.preserveActivityAt === true
       || event?.preserve_activity_at === true
       || event?.reason === "idle_timeout"
@@ -282,16 +287,24 @@ export function createRuntimeEventReporter({
   let taskIdleViaStateAt = 0;
   let lastReportedTurnSeq = 0;
   let activeDirectRootTaskId = "";
+  const startedAt = Math.floor(Date.now() / 1000);
+
+  const sendRuntimeEvent = (payload) => reportRuntimeEventFn(payload, {
+    stateDir, expectedAccountStateDir, accountSelectionRoot: selectionRoot,
+  }).catch(() => ({ ok: false, error: "request_failed" }));
 
   const sendWithRetry = async (payload) => {
     let result = { ok: false, error: "request_failed" };
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      result = await reportRuntimeEventFn(payload, { stateDir, expectedAccountStateDir,
-        accountSelectionRoot: selectionRoot }).catch(() => ({
-        ok: false,
-        error: "request_failed",
-      }));
+      result = await sendRuntimeEvent(payload);
       if (result?.ok) return result;
+      if (result?.status === 422 && (payload.last_turn_at || payload.created_at || payload.user_turn_started)) {
+        const legacy = { ...payload };
+        delete legacy.last_turn_at;
+        delete legacy.created_at;
+        delete legacy.user_turn_started;
+        return sendRuntimeEvent(legacy);
+      }
       if (attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
@@ -300,7 +313,9 @@ export function createRuntimeEventReporter({
   };
 
   const report = (eventType, extra = {}) => {
-    const rawEventObj = eventType === "agent.event" ? extra.event : extra;
+    const rawEventObj = eventType === "agent.event"
+      ? extra.event
+      : eventType === "session.started" ? { createdAt: startedAt, ...extra } : extra;
     let eventForEnvelope = rawEventObj;
     if (
       typeof getTurnState === "function"
@@ -457,7 +472,7 @@ export function createRuntimeEventReporter({
       // Launching a runtime and receiving the provider's structured turn
       // start can describe the same task. One activity event is enough unless
       // the authoritative `turn_seq` has advanced to a newer turn.
-      if (taskActive && !(payload.turn_seq > lastReportedTurnSeq)) return tail;
+      if (taskActive && !payload.user_turn_started && !(payload.turn_seq > lastReportedTurnSeq)) return tail;
       taskActive = true;
       taskIdleViaStateAt = 0;
     } else if (isNonFinalComplete) {

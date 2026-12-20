@@ -1949,6 +1949,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
             type: "user.text",
             provider: agent,
             text: message,
+            userTurnStarted: payload.origin !== "supervisor",
             ...stagedClientRefs(agentCommandCtx?.stagedAttachments || []),
             ...(payload.origin === "supervisor" ? { origin: "supervisor" } : {}),
             eventId:

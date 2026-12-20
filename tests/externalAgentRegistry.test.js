@@ -572,3 +572,35 @@ console.log("external agent registry tests ok");
   registry.appendEvent(sessionId, { type: "agent.interaction.result", interactionId: "dta_device", status: "applied" });
   assert.equal(registry.list()[0].pending_approval_count, 0);
 }
+
+{
+  const stateDir = mkdtempSync(join(tmpdir(), 'originrouter-rail-clock-'));
+  const catalog = new AgentCatalog({stateDir});
+  try {
+    let time = Date.parse('2026-12-20T10:00:00Z');
+    const registry = new ExternalAgentRegistry({catalog, now: () => time});
+    const base = {agent: 'codex', nativeSessionId: 'one-conversation', deviceId: 'test-device'};
+    const first = registry.register({...base, sessionId: 'first', startedAt: new Date(time).toISOString()});
+    assert.equal(first.created_at, time / 1000);
+    const created = first.created_at;
+    registry.unregister('first');
+    time += 60_000;
+    const resumed = registry.register({...base, sessionId: 'resume', startedAt: new Date(time).toISOString()});
+    assert.equal(resumed.created_at, created);
+    assert.equal(resumed.last_turn_at, time / 1000);
+    time += 30_000;
+    registry.appendEvent('resume', {type: 'agent.tool_call.start'});
+    registry.appendEvent('resume', {type: 'agent.task.started', origin: 'supervisor'});
+    assert.equal(registry.list()[0].last_turn_at, resumed.last_turn_at);
+    registry.appendEvent('resume', {type: 'agent.task.started', userTurnStarted: true});
+    assert.equal(registry.list()[0].last_turn_at, time / 1000);
+    time += 30_000;
+    registry.appendEvent('resume', {type: 'agent.task.complete'});
+    const restarted = new ExternalAgentRegistry({catalog, now: () => time});
+    restarted.rehydrate();
+    assert.equal(restarted.list().find(row => row.session_id === 'resume').last_turn_at, (time - 30_000) / 1000);
+  } finally {
+    catalog.close();
+    rmSync(stateDir, {recursive: true, force: true});
+  }
+}

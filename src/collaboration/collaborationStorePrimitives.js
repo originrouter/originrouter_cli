@@ -203,6 +203,7 @@ export function publicRun(row) {
     account_budget_blocked: Boolean(row.account_budget_blocked),
     resume_state: row.resume_state || null,
     created_at: row.created_at,
+    last_turn_at: Number(row.last_turn_at) || Math.floor(Date.parse(row.created_at) / 1000) || 0,
     updated_at: row.updated_at,
     started_at: row.started_at || null,
     finished_at: row.finished_at || null,

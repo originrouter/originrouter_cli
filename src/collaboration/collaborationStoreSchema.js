@@ -399,6 +399,7 @@ export function installCollaborationSchema(store) {
     store.ensureColumn("collaboration_runs", "plan_revision_feedback", "TEXT NOT NULL DEFAULT ''");
     store.ensureColumn("collaboration_runs", "plan_json", "TEXT NOT NULL DEFAULT ''");
     store.ensureColumn("collaboration_runs", "archived_at", "TEXT");
+    store.ensureColumn("collaboration_runs", "last_turn_at", "INTEGER NOT NULL DEFAULT 0");
     store.ensureColumn("collaboration_usage_receipts", "amount_micros", "INTEGER NOT NULL DEFAULT 0");
     store.ensureColumn("collaboration_usage_receipts", "currency", "TEXT NOT NULL DEFAULT ''");
     store.ensureColumn("collaboration_usage_receipts", "cost_source", "TEXT NOT NULL DEFAULT ''");

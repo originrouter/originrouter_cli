@@ -1923,6 +1923,7 @@ export async function runClaudeSdkSession(rawArgs) {
         type: "agent.task.started",
         provider: "claude",
         id: payload.messageId || payload.commandId,
+        userTurnStarted: payload.origin !== "supervisor",
       });
       messageQueue.push(toUserMessage(staged.length ? buildClaudeSdkUserContent(text, staged) : text));
       await sendAgentEvent({
@@ -2408,6 +2409,7 @@ export async function runClaudeSdkSession(rawArgs) {
         type: "agent.task.started",
         provider: "claude",
         id: launchId,
+        userTurnStarted: true,
       });
       messageQueue.push(toUserMessage(initialMessage));
       await sendAgentEvent({

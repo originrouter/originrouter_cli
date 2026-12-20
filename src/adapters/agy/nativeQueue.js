@@ -33,6 +33,7 @@ export class AgyNativeQueueStore {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const temporary = `${this.file}.${process.pid}.tmp`;
     const copy = entry => entry ? { id: entry.id || null, text: entry.text, isCommand: entry.isCommand === true,
+      ...(entry.fromSupervisor ? { fromSupervisor: true } : {}),
       ...(entry.attachmentRoot ? { attachmentRoot: entry.attachmentRoot } : {}) } : null;
     const content = JSON.stringify({ pending: pending.map(copy), inFlight: copy(inFlight), confirmed: confirmed.slice(-128), uncertain: uncertain.slice(-128) });
     if (Buffer.byteLength(content) > 16000000) throw new Error('Native message queue is too large');

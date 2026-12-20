@@ -1677,6 +1677,7 @@ export async function runCodexAppServerSession(rawArgs) {
         type: "agent.task.started",
         provider: "codex",
         id: messageId || `turn:${Date.now()}`,
+        userTurnStarted: origin !== "supervisor" && origin !== "command",
       });
     }
     await sendAgentEvent({

@@ -1,0 +1,44 @@
+{
+  "paths": [
+    {
+      "input": "",
+      "normalized": ""
+    },
+    {
+      "input": "  ",
+      "normalized": ""
+    },
+    {
+      "input": "/",
+      "normalized": "/"
+    },
+    {
+      "input": "~/work//app/",
+      "normalized": "~/work/app"
+    },
+    {
+      "input": "C:\\",
+      "normalized": "C:/"
+    },
+    {
+      "input": " C:\\Workspace\\app\\ ",
+      "normalized": "C:/Workspace/app"
+    },
+    {
+      "input": "\\\\nas\\teams\\app\\",
+      "normalized": "//nas/teams/app"
+    },
+    {
+      "input": "ssh://dev//work///app/",
+      "normalized": "ssh://dev/work/app"
+    },
+    {
+      "input": "file:///Users/dev/project/",
+      "normalized": "file:///Users/dev/project"
+    },
+    {
+      "input": "/work/项目/",
+      "normalized": "/work/项目"
+    }
+  ]
+}

@@ -619,10 +619,15 @@ export class CollaborationStore {
     return run;
   }
 
-  listRuns({ limit = 50, includeArchived = false } = {}) {
+  listRuns({ limit = 50, includeArchived = false, sort } = {}) {
     const archived = includeArchived ? "" : "WHERE archived_at IS NULL";
+    const clock = sort === "created_at" ? "created_at"
+      : sort === "recent_turn" ? "COALESCE(NULLIF(last_turn_at, 0), CAST(strftime('%s', created_at) AS INTEGER), 0)" : "";
+    const order = clock
+      ? `state IN ('completed', 'failed', 'cancelled', 'expired') ASC, ${clock} DESC, run_id ASC`
+      : "updated_at DESC, run_id DESC";
     return this.db.prepare(
-      `SELECT * FROM collaboration_runs ${archived} ORDER BY updated_at DESC, run_id DESC LIMIT ?`,
+      `SELECT * FROM collaboration_runs ${archived} ORDER BY ${order} LIMIT ?`,
     ).all(Math.max(1, Math.min(200, Number(limit) || 50))).map(publicRun);
   }
 
@@ -1358,10 +1363,11 @@ export class CollaborationStore {
       this.db.prepare(`
         UPDATE collaboration_runs
         SET plan_status = 'confirmed', state = 'executing', phase = 'execution',
+            last_turn_at = MAX(last_turn_at, CAST(strftime('%s', ?) AS INTEGER)),
             updated_at = ?, revision = revision + 1,
             started_at = COALESCE(started_at, ?)
         WHERE run_id = ?
-      `).run(updatedAt, updatedAt, runId);
+      `).run(updatedAt, updatedAt, updatedAt, runId);
       this.db.prepare(`
         UPDATE collaboration_plan_revisions
         SET status = 'confirmed', confirmed_at = ?
@@ -1411,9 +1417,10 @@ export class CollaborationStore {
         UPDATE collaboration_runs
         SET plan_status = 'draft', state = 'designing', phase = 'plan_design',
             plan_revision_feedback = ?, counters_json = ?,
+            last_turn_at = MAX(last_turn_at, CAST(strftime('%s', ?) AS INTEGER)),
             updated_at = ?, revision = revision + 1
         WHERE run_id = ?
-      `).run(normalizedFeedback, JSON.stringify(counters), updatedAt, runId);
+      `).run(normalizedFeedback, JSON.stringify(counters), updatedAt, updatedAt, runId);
       this.db.prepare(`
         DELETE FROM collaboration_tasks
         WHERE run_id = ? AND task_key <> '__planner__'
@@ -2578,9 +2585,10 @@ export class CollaborationStore {
       this.db.prepare(`
         UPDATE collaboration_runs
         SET state = ?, resume_state = '', pause_reason = '',
+            last_turn_at = MAX(last_turn_at, CAST(strftime('%s', ?) AS INTEGER)),
             phase = ?, blocked_reason = '', updated_at = ?, revision = revision + 1
         WHERE run_id = ?
-      `).run(nextState, projected.phase || run.phase || "execution", updatedAt, run.run_id);
+      `).run(nextState, updatedAt, projected.phase || run.phase || "execution", updatedAt, run.run_id);
       this.db.prepare(`
         UPDATE collaboration_tasks
         SET state = ?, waiting_reason = '', finished_at = NULL, updated_at = ?
@@ -3189,6 +3197,11 @@ export class CollaborationStore {
       "SELECT * FROM collaboration_attention_items WHERE attention_id = ?",
     ).get(current.attention_id);
     if (result.changes === 0) return { item: this.publicAttention(item), duplicate: true };
+    if (input.userTurn === true) {
+      this.db.prepare(`UPDATE collaboration_runs
+        SET last_turn_at = MAX(last_turn_at, CAST(strftime('%s', ?) AS INTEGER)) WHERE run_id = ?`
+      ).run(resolvedAt, current.run_id);
+    }
     this.touchRun(current.run_id, resolvedAt);
     return { item: this.publicAttention(item), duplicate: false };
   }

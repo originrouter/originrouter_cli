@@ -124,7 +124,8 @@ export class AgyAcpAdapter extends AgyAdapter {
       ...(commandName ? { commandName, commandRequestId: payload.requestId } : {}),
       eventId: `local-message-${payload.messageId || randomUUID()}`,
       ...stagedClientRefs(staged) });
-    if (starting) this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy', supervisorTurnId: turnId });
+    if (starting) this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy', supervisorTurnId: turnId,
+      userTurnStarted: payload.origin !== 'supervisor' && !payload.isCommand });
     // ACP explicitly defines a concurrent prompt as steering the current
     // turn. It is not a second turn and its early response cannot end it.
     void this.client.request('session/prompt', { sessionId: this.nativeSessionId, prompt }, { timeoutMs: 0 })

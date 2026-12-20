@@ -658,7 +658,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       buffer.baseY + buffer.cursorY > row || buffer.cursorX > prompt[0].length));
   }
 
-  async submitRemoteMessage(executor, message, { onRefusal, stagedAttachments = [] } = {}) {
+  async submitRemoteMessage(executor, message, { onRefusal, stagedAttachments = [], origin, isCommand } = {}) {
     if (this.checkInterruptedDraft) {
       await this.screen?.flush;
       if (this.hasRestoredDraft()) {
@@ -668,6 +668,9 @@ export class ClaudeAdapter extends TerminalAdapter {
     }
     if (this.disposed || this.nativeControlActive) return false;
     if (stagedAttachments.length) message = buildPtyPromptText(message, stagedAttachments);
+    if (origin === "supervisor" || isCommand) {
+      this.nonUserRailPrompt = { text: message.trim(), until: Date.now() + 30_000 };
+    }
     if (typeof executor?.submitMessage === 'function') return (await executor.submitMessage(message)) !== false;
     executor.write(message);
     await delay(30);
@@ -1190,6 +1193,11 @@ export class ClaudeAdapter extends TerminalAdapter {
           }
         }
         if (hookEvent === "UserPromptSubmit") {
+          const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
+          const excluded = this.nonUserRailPrompt;
+          const automated = excluded?.until >= Date.now() && excluded.text === prompt;
+          if (automated) this.nonUserRailPrompt = null;
+          if (event && prompt && !automated && !prompt.startsWith('/')) event.userTurnStarted = true;
           const promptId = payload.prompt_id || payload.promptId || null;
           if (promptId && this.activeBackgroundTasks === 0 && this.runningSubagents.size === 0) {
             this.cancelPendingInteractions({ reason: "superseded_by_new_prompt", promptIdNotEqual: promptId });

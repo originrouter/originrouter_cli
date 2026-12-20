@@ -550,8 +550,14 @@ export class CodexAdapter extends TerminalAdapter {
     }
   }
 
-  observeSubmissionRequest({ id, params }) {
+  observeSubmissionRequest({ id, method, params }) {
     const pending = this.submission;
+    if (!pending && id != null && method === "turn/start" && this.nativeThread?.id === params?.threadId &&
+        Array.isArray(params?.input) && params.input.length) {
+      const requests = this.railTerminalTurns ??= new Set();
+      requests.add(id);
+      if (requests.size > 16) requests.delete(requests.values().next().value);
+    }
     if (!pending || id == null || pending.requestId != null || !pending.ownerId || !Array.isArray(params?.input)) return;
     const text = params.input.filter(part => part.type === "text").map(part => part.text).join("\n");
     if (pending.message.trim() !== text.trim()) return;
@@ -565,6 +571,10 @@ export class CodexAdapter extends TerminalAdapter {
   }
 
   observeSubmissionReply(frame) {
+    if (this.railTerminalTurns?.delete(frame.id) && !frame.error) {
+      this.pendingEvents.push({ type: "agent.task.started", provider: "codex", userTurnStarted: true });
+      this.onEventsReady?.();
+    }
     if (this.submission?.requestId != null && frame.id === this.submission.requestId) {
       this.submission.finish(frame.error ? "native_not_ready" : null);
     }

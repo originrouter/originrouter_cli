@@ -3,6 +3,8 @@ import { usageEventTokens } from "../usage/usageTypes.js";
 import { randomUUID } from "node:crypto";
 import { defaultConversationTitle, looksLikePlaceholderTitle } from "../agent/agentTitleSource.js";
 import { redactAgentActivityText } from "../agent/bridgeProjections.js";
+import { agentUserTurnAt, epochSeconds } from "../agent/agentRailClocks.js";
+import { normalizeAgentWorkspacePath } from "../agent/agentRailKeys.js";
 import { workspaceDisplayPath } from "../persistence/agentCatalog.js";
 
 import { readClaudeConversationHistory } from "../runtime/claudeConversationHistory.js";
@@ -327,6 +329,7 @@ export class ExternalAgentRegistry {
         nativeSessionId: safeText(row.native_session_id, 191),
         transcriptPath: safeText(row.transcript_locator, 4096),
         startedAt: safeText(row.started_at, 64) || nowIso(),
+        lastTurnAt: Number(row.last_turn_at) || epochSeconds(row.started_at),
         // The grace window is what separates "the catalog thinks it is
         // running" from "it is running": it starts now, and the first
         // wrapper call re-attaches the row before `expireStale` retires it.
@@ -723,6 +726,9 @@ export class ExternalAgentRegistry {
         "",
       startedAt:
         safeText(payload?.startedAt, 64) || existing?.startedAt || nowIso(),
+      lastTurnAt: conversationChanged || existing?.launching
+        ? Math.floor(this.now() / 1000)
+        : existing?.lastTurnAt || epochSeconds(payload?.startedAt) || Math.floor(this.now() / 1000),
       lastSeenAtMs: this.now(),
       lastActivityAtMs:
         (!existing || conversationChanged || existing.launching || !LIVE_STATUSES.has(existing.status))
@@ -888,6 +894,7 @@ export class ExternalAgentRegistry {
       );
       const conversation = this.catalog?.upsertSession({
         ...payload, sessionKind: session.sessionKind,
+        lastTurnAt: session.lastTurnAt,
         // A registration can carry an old launch title across reconnects or
         // resumes. It may name a new conversation, but it must neither undo a
         // later rename nor promote an existing automatic title to custom.
@@ -1121,6 +1128,8 @@ export class ExternalAgentRegistry {
       return session.eventSequence;
     }
     session.eventSequence += 1;
+    const lastTurnAt = agentUserTurnAt(event, this.now());
+    if (lastTurnAt) session.lastTurnAt = Math.max(session.lastTurnAt || 0, lastTurnAt);
     if (event?.type === 'agent.capabilities') {
       const capabilities = event.promptCapabilities || {};
       session.promptCapabilities = {
@@ -1336,7 +1345,7 @@ export class ExternalAgentRegistry {
       ? session.currentStep
       : this.stepForEvent(event, session.currentStep);
     try {
-      this.catalog?.recordEvent(sessionId, event);
+      this.catalog?.recordEvent(sessionId, lastTurnAt ? { ...event, lastTurnAt } : event);
     } catch {}
     if (session.events.length > MAX_EVENTS) {
       session.events.splice(0, session.events.length - MAX_EVENTS);
@@ -1625,7 +1634,11 @@ export class ExternalAgentRegistry {
       if (this.catalog?.isDeletedIdentity?.(session)) this.sessions.delete(session.sessionId);
       else if (includeCollaboration || session.sessionKind !== "collaboration") rows.push(this.project(session));
     }
-    return rows;
+    const live = (row) => row.status === "waiting_device" || (row.attached && LIVE_STATUSES.has(row.status));
+    return rows.sort((left, right) =>
+      Number(live(right)) - Number(live(left))
+      || right.last_turn_at - left.last_turn_at
+      || (left.session_id < right.session_id ? -1 : Number(left.session_id > right.session_id)));
   }
 
   expireStale() {
@@ -1699,7 +1712,7 @@ export class ExternalAgentRegistry {
       managed_headless: Boolean(session.managed),
       workspace_id: conversation?.workspace_id || "",
       workspace_path: session.cwd,
-      workspace_display_path: conversation?.workspace_display_path || workspaceDisplayPath(session.cwd),
+      workspace_display_path: normalizeAgentWorkspacePath(conversation?.workspace_display_path || workspaceDisplayPath(session.cwd)),
       current_step: status === "waiting_approval"
         ? "Waiting for approval"
         : status === "waiting_input"
@@ -1710,6 +1723,8 @@ export class ExternalAgentRegistry {
               ? "Starting"
               : "Stopped",
       last_activity_at: new Date(session.lastSeenAtMs).toISOString(),
+      created_at: epochSeconds(conversation?.created_at || session.startedAt),
+      last_turn_at: session.lastTurnAt || epochSeconds(session.startedAt),
       // Attachment is the authoritative presence fact. `status` describes the
       // turn; `attached` describes whether the Agent process is still here.
       // The cloud mirrors both and must never derive one from the other.

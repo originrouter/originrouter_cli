@@ -1228,6 +1228,40 @@ test("runtime reporter does not treat an empty session exit as a task result", a
   assert.equal(reported.some((item) => item.event_type === "task_result_ready"), false);
 });
 
+test("qualified user turn clocks survive reporting and a legacy 422 retries once", async () => {
+  const sent = [];
+  const reporter = createRuntimeEventReporter({
+    sessionId: "turn-clock", agentType: "codex",
+    reportRuntimeEventFn: async payload => {
+      sent.push(payload);
+      return { ok: payload.last_turn_at == null, status: payload.last_turn_at == null ? 200 : 422 };
+    },
+  });
+  await reporter.report("session.started");
+  await reporter.report("agent.event", { event: { type: "agent.task.started" } });
+  await reporter.report("agent.event", { event: {
+    type: "agent.task.started", createdAt: 1797700000, userTurnStarted: true,
+  } });
+  assert.equal(sent.length, 5);
+  assert.equal(sent[0].created_at, sent[0].last_turn_at);
+  assert.equal(sent[1].created_at, undefined);
+  assert.equal(sent[2].last_turn_at, undefined);
+  assert.equal(sent[3].last_turn_at, 1797700000);
+  assert.equal(sent[4].user_turn_started, undefined);
+  assert.equal(sent[4].client_event_id, sent[3].client_event_id);
+});
+
+test("runtime projections use the shared normalized workspace paths", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { paths } = JSON.parse(await readFile(new URL("../contract/agent_rail_grouping_rules.json", import.meta.url), "utf8"));
+  for (const {input, normalized} of paths) {
+    const event = buildRuntimeEventEnvelope({
+      sessionId: "path", agentType: "codex", eventType: "session.started", workspaceDisplayPath: input,
+    });
+    assert.equal(event.workspace_display_path ?? "", normalized);
+  }
+});
+
 test("runtime reporter creates one task outcome for an active structured task", async () => {
   const reported = [];
   const reporter = createRuntimeEventReporter({
