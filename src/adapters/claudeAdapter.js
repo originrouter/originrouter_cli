@@ -8,7 +8,7 @@ import { runCapture } from "../utils/detect.js";
 import { claudeSessionsDir } from "../local/claudeLiveSessions.js";
 import { TerminalAdapter } from "./terminalAdapter.js";
 import { startClaudeHookServer } from "./claude/hookServer.js";
-import { permissionRequestIdentity } from "./claude/hookIdentity.js";
+import { permissionRequestIdentity, permissionRequestToolDigest } from "./claude/hookIdentity.js";
 import { cleanupClaudeHookSettings, generateClaudeHookSettings } from "./claude/hookSettings.js";
 import { ClaudeJsonlScanner, getClaudeProjectPath } from "./claude/jsonlScanner.js";
 import {
@@ -973,16 +973,19 @@ export class ClaudeAdapter extends TerminalAdapter {
         // model. The hook server itself never sees sessionId; the
         // adapter enriches from this.sessionId captured above.
         this.pendingEvents.push(event);
-        if (this.sessionId == null) return;
         this.pendingInteractionInputs.set(callId, {
+          kind: "permission",
           tool: event.tool,
           input: event.input && typeof event.input === "object" ? event.input : {},
           permissionSuggestions: Array.isArray(event.permissionSuggestions)
             ? event.permissionSuggestions
             : [],
           identity: meta.identity || null,
+          toolDigest: meta.toolDigest || null,
+          promptId: meta.promptId || this.promptId || null,
         });
         if (meta.identity) this.pendingInteractionIdsByIdentity.set(meta.identity, callId);
+        if (this.sessionId == null) return;
         try {
           const interaction = event.tool === "AskUserQuestion"
             ? buildInteractionRequest({
@@ -1041,12 +1044,16 @@ export class ClaudeAdapter extends TerminalAdapter {
           callId,
           decision: "denied",
           reason: meta.reason || "timeout",
+          status: meta.reason === "client_disconnected" ? "canceled" : "expired",
         });
+        this.onEventsReady?.();
       },
       onElicitationRequest: (interactionId, event) => {
         this.pendingInteractionInputs.set(interactionId, {
           kind: "elicitation",
           mode: event.mode,
+          serverName: event.serverName || "",
+          promptId: this.promptId || null,
         });
         this.pendingEvents.push(buildInteractionRequest({
           provider: "claude",
@@ -1064,15 +1071,17 @@ export class ClaudeAdapter extends TerminalAdapter {
           expiresAt: claudeInteractionExpiresAt(),
         }));
       },
-      onElicitationTimeout: (interactionId) => {
+      onElicitationTimeout: (interactionId, _event, meta = {}) => {
         this.forgetPendingInteraction(interactionId);
         this.pendingEvents.push({
           type: "agent.permission.resolved",
           provider: "claude",
           callId: interactionId,
           decision: "denied",
-          reason: "timeout",
+          reason: meta.reason || "timeout",
+          status: meta.reason === "client_disconnected" ? "canceled" : "expired",
         });
+        this.onEventsReady?.();
       },
       onHookEvent: (payload) => {
         const hookEvent = safeText(
@@ -1084,51 +1093,30 @@ export class ClaudeAdapter extends TerminalAdapter {
           hookEvent === "PostToolUseFailure" ||
           hookEvent === "PermissionDenied"
         ) {
-          // `PostToolUse` / `PermissionDenied` carry a `tool_use_id`; the
-          // `PermissionRequest` that produced them never did. Joining on
-          // `tool_use_id` alone therefore never matched anything, and a
-          // decision taken in the terminal left the App's card hanging until
-          // its hold expired. Resolve the call id from `tool_use_id` when it
-          // is the key we actually hold, and otherwise from the identity the
-          // two events do share.
-          const nativeToolUseId = safeText(
-            payload.tool_use_id || payload.toolUseId,
-            191,
-          );
-          const identity = permissionRequestIdentity(payload);
-          const interactionId = this.pendingInteractionInputs.has(nativeToolUseId)
-            ? nativeToolUseId
-            : (identity && this.pendingInteractionIdsByIdentity.get(identity)) || "";
-          const pending = interactionId
-            ? this.pendingInteractionInputs.get(interactionId)
-            : null;
-          if (pending) {
-            const denied = hookEvent === "PermissionDenied";
-            const decision = denied ? "denied" : "approved";
-            const settled = this.hookServer?.resolvePermission({
-              callId: interactionId,
-              decision,
-              reason: "handled_in_terminal",
-            });
-            if (settled) {
-              this.forgetPendingInteraction(interactionId);
-              this.pendingEvents.push({
-                type: "agent.interaction.result",
-                provider: "claude",
-                sessionId: this.sessionId,
-                interactionId,
-                responseId: `terminal:${interactionId}`,
-                status: denied ? "canceled" : "applied",
-                decisionSource: "terminal",
-              });
-              this.pendingEvents.push({
-                type: "agent.permission.resolved",
-                provider: "claude",
+          const interactionId = this.findTerminalPermission(payload);
+          if (interactionId) {
+            const accepted = hookEvent !== "PermissionDenied";
+            if (this.hookServer?.releasePermissionSilently) {
+              this.hookServer.releasePermissionSilently(interactionId);
+            } else {
+              this.hookServer?.resolvePermission({
                 callId: interactionId,
-                decision,
-                decisionSource: "terminal",
+                decision: accepted ? "approved" : "denied",
+                reason: "handled_in_terminal",
               });
             }
+            this.recordTerminalInteraction(interactionId, accepted);
+          }
+        } else if (hookEvent === "ElicitationResult") {
+          const rawId = safeText(payload.elicitation_id || payload.elicitationId, 191);
+          const serverName = safeText(payload.mcp_server_name || payload.serverName, 191);
+          const interactionId = this.pendingInteractionInputs.get(rawId)?.kind === "elicitation"
+            ? rawId
+            : this.findUniquePendingInteraction((entry) =>
+                entry.kind === "elicitation" && (!serverName || entry.serverName === serverName));
+          if (interactionId) {
+            this.hookServer?.releaseElicitationSilently?.(interactionId);
+            this.recordTerminalInteraction(interactionId, safeText(payload.action, 32).toLowerCase() === "accept");
           }
         }
         this.observeMode(payload.permission_mode || payload.permissionMode);
@@ -1154,10 +1142,14 @@ export class ClaudeAdapter extends TerminalAdapter {
           }
         }
         if (hookEvent === "UserPromptSubmit") {
+          const promptId = payload.prompt_id || payload.promptId || null;
+          if (promptId && this.activeBackgroundTasks === 0 && this.runningSubagents.size === 0) {
+            this.cancelPendingInteractions({ reason: "superseded_by_new_prompt", promptIdNotEqual: promptId });
+          }
           this.previousPrompt = typeof payload.prompt === "string" ? payload.prompt : "";
           this.checkInterruptedDraft = false;
           this.nativeTurnId = null;
-          this.promptId = payload.prompt_id || null;
+          this.promptId = promptId;
           this.turnStartedMs = Date.now();
           this.taskActive = true;
           this.authoritativeTurnState = "running";
@@ -1184,6 +1176,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           }
           if (!this.taskActive && this.turnStartedMs) return;
           this.taskActive = false;
+          this.cancelPendingInteractions({ reason: "turn_idle" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
         } else if (hookEvent === "StopFailure") {
@@ -1192,6 +1185,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.taskActive = false;
           this.activeBackgroundTasks = 0;
           this.runningSubagents.clear();
+          this.cancelPendingInteractions({ reason: "turn_failed" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
         } else if (hookEvent === "SessionEnd") {
@@ -1199,6 +1193,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.nativeTurnId = null;
           this.activeBackgroundTasks = 0;
           this.runningSubagents.clear();
+          this.cancelPendingInteractions({ reason: "session_ended" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
         }
@@ -1249,6 +1244,14 @@ export class ClaudeAdapter extends TerminalAdapter {
             };
             copyFallback(sourceDir, directory);
           }
+          const hookManifest = join(directory, "hooks", "hooks.json");
+          const baseHooks = readFileSync(hookManifest, "utf8");
+          const hooks = JSON.parse(baseHooks);
+          hooks.modules.push("./sessionState.js");
+          writeFileSync(hookManifest, JSON.stringify(hooks));
+          // Older native builds expose turn hooks but reject the session-state event.
+          const validation = await runCapture("claude", ["plugin", "validate", directory]);
+          if (!validation.ok) writeFileSync(hookManifest, baseHooks);
           this.turnPlugin = directory;
         } catch (error) {
           try { if (directory) rmSync(directory, { recursive: true, force: true }); } catch {}
@@ -1269,7 +1272,10 @@ export class ClaudeAdapter extends TerminalAdapter {
     if (nextState === "running" && emitTaskStart) {
       this.pendingEvents.push({ type: "agent.task.started", provider: "claude", source });
     } else {
-      this.pendingEvents.push({ type: "agent.turn.state", provider: "claude", state: nextState, source });
+      this.pendingEvents.push({
+        type: "agent.turn.state", provider: "claude", state: nextState, source,
+        ...(nextState === "idle" ? { clearInteractions: true } : {}),
+      });
     }
     this.onEventsReady?.();
   }
@@ -1305,6 +1311,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.activeBackgroundTasks = 0;
     this.runningSubagents.clear();
     this.lastIdleAt = Date.now();
+    this.cancelPendingInteractions({ reason: "session_idle" });
     this.publishAuthoritativeTurnState("idle", "claude_session_state");
   }
 
@@ -1335,6 +1342,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     }
     this.taskActive = false;
     this.checkInterruptedDraft = phase === "aborted";
+    this.cancelPendingInteractions({ reason: phase === "aborted" ? "turn_aborted" : "turn_ended" });
     this.authoritativeTurnState = "idle";
     this.lastIdleAt = Date.now();
     if (phase !== "answer") {
@@ -1389,6 +1397,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       this.nativeTurnId = null;
       this.activeBackgroundTasks = 0;
       this.runningSubagents.clear();
+      this.cancelPendingInteractions({ reason: "turn_aborted" });
       this.authoritativeTurnState = "idle";
       this.lastIdleAt = Date.now();
       return true;
@@ -1415,6 +1424,63 @@ export class ClaudeAdapter extends TerminalAdapter {
 
   readConversationHistory(options = {}) {
     return readClaudeConversationHistory(this.getTranscriptPath(), { ...options, attachmentContext: this.attachmentContext?.() });
+  }
+
+  findUniquePendingInteraction(predicate) {
+    const matches = [...this.pendingInteractionInputs].filter(([, entry]) => predicate(entry));
+    return matches.length === 1 ? matches[0][0] : null;
+  }
+
+  findTerminalPermission(payload) {
+    const nativeId = safeText(payload.tool_use_id || payload.toolUseId, 191);
+    if (this.pendingInteractionInputs.has(nativeId)) return nativeId;
+    const exactId = this.pendingInteractionIdsByIdentity.get(permissionRequestIdentity(payload));
+    if (exactId) return exactId;
+    const tool = safeText(payload.tool_name || payload.toolName, 191);
+    if (!["AskUserQuestion", "ExitPlanMode", "exit_plan_mode"].includes(tool)) return null;
+
+    const toolDigest = permissionRequestToolDigest(payload);
+    const digestId = toolDigest && this.findUniquePendingInteraction((entry) =>
+      entry.kind === "permission" && entry.toolDigest === toolDigest);
+    return digestId || this.findUniquePendingInteraction((entry) =>
+      entry.kind === "permission" && entry.tool === tool);
+  }
+
+  recordTerminalInteraction(callId, accepted) {
+    this.forgetPendingInteraction(callId);
+    this.pendingEvents.push({
+      type: "agent.permission.resolved",
+      provider: "claude",
+      callId,
+      decision: accepted ? "approved" : "denied",
+      status: accepted ? "applied" : "canceled",
+      reason: "handled_in_terminal",
+      decisionSource: "terminal",
+    });
+    this.onEventsReady?.();
+  }
+
+  cancelPendingInteractions({ reason = "turn_ended", promptIdNotEqual = null } = {}) {
+    const matchesPrompt = (promptId) => !promptIdNotEqual || (promptId && promptId !== promptIdNotEqual);
+    const released = this.hookServer?.cancelAllSilently?.({
+      predicate: ({ callId, entry }) => matchesPrompt(this.pendingInteractionInputs.get(callId)?.promptId || entry.promptId),
+    }) || [];
+    const releasedIds = new Set(released.map(({ callId }) => callId));
+    let canceled = false;
+    for (const [callId, entry] of this.pendingInteractionInputs) {
+      if (!releasedIds.has(callId)) {
+        if (!matchesPrompt(entry.promptId)) continue;
+        if (entry.kind === "elicitation") this.hookServer?.releaseElicitationSilently?.(callId);
+        else this.hookServer?.releasePermissionSilently?.(callId);
+      }
+      this.forgetPendingInteraction(callId);
+      this.pendingEvents.push({
+        type: "agent.permission.resolved", provider: "claude", callId,
+        decision: "denied", status: "canceled", reason,
+      });
+      canceled = true;
+    }
+    if (canceled) this.onEventsReady?.();
   }
 
   // Both pending indexes have to move together, or a resolved call id would
@@ -1513,6 +1579,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       this.effortWaiter.resolve(null);
       this.effortWaiter = null;
     }
+    this.hookServer?.cancelAllSilently?.();
     this.hookServer?.stop();
     cleanupClaudeHookSettings(this.hookSettingsPath);
     this.pendingInteractionInputs.clear();

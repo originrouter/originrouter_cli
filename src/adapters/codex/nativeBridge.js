@@ -148,6 +148,14 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
     if ((frame.method === "thread/closed" || frame.method === "thread/archived") && (!statusThreadId || !ephemeralThreadIds.has(statusThreadId))) {
       onThreadStatus?.(statusThreadId || null, { type: "idle" });
     }
+    if (frame.method === "turn/completed") {
+      const completedTurnId = frame.params?.turn?.id;
+      for (const [id, entry] of pending) {
+        if (entry.turnId ? completedTurnId && entry.turnId === completedTurnId : entry.threadId && entry.threadId === threadId) {
+          finish(id, "turn_completed");
+        }
+      }
+    }
     if (frame.method === "turn/started" || frame.method === "turn/completed") {
       onTurn?.(threadId, frame.params?.turn?.id, frame.method);
     }
@@ -174,7 +182,7 @@ export async function startCodexNativeBridge({ launch, cwd, env, sessionId, inte
       expiresAt: codexApprovalExpiresAt(),
     });
     if (!card) return;
-    const entry = { card, winner: null };
+    const entry = { card, winner: null, turnId: params.turnId || null, threadId: threadId || null };
     pending.set(frame.id, entry);
     if (registered) publish(frame.id, entry);
   }

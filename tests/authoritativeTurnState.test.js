@@ -395,8 +395,8 @@ test("Red-team Catch #2 & #8: AGY Stop(hasError, fullyIdle:false), PreToolUse re
   const adapter = new AgyAdapter({ args: ["--conversation", "err-conv"], cwd: home, home });
   const tracker = new TurnStateTracker();
   try {
-    // 1. PreInvocation -> Stop(hasError: true, fullyIdle: false) must reset authoritativeTurnState
-    // so the next PreInvocation is NOT suppressed!
+    // A foreground error leaves the overall turn active while workers remain.
+    // The next foreground invocation still needs its own start event.
     adapter.onHook({ conversationId: "err-conv", hookEventName: "PreInvocation" });
     for (const e of adapter.scanStructuredEvents()) tracker.stampEvent(e);
     assert.equal(tracker.turnState, "running");
@@ -404,9 +404,9 @@ test("Red-team Catch #2 & #8: AGY Stop(hasError, fullyIdle:false), PreToolUse re
     adapter.onHook({ conversationId: "err-conv", hookEventName: "Stop", fullyIdle: false, error: "quota" });
     const afterErr = adapter.scanStructuredEvents();
     for (const e of afterErr) tracker.stampEvent(e);
-    assert.equal(afterErr.some((e) => e.type === "agent.task.failed"), true);
-    assert.equal(tracker.turnState, "idle");
-    assert.equal(adapter.authoritativeTurnState, "idle");
+    assert.equal(afterErr.find((e) => e.type === "agent.task.failed")?.backgroundActive, true);
+    assert.equal(tracker.turnState, "running");
+    assert.equal(adapter.authoritativeTurnState, "running");
 
     // Next turn PreInvocation MUST emit agent.task.started and flip back to running!
     adapter.onHook({ conversationId: "err-conv", hookEventName: "PreInvocation" });

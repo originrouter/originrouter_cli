@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { PendingInteractionRegistry } from "../src/runtime/pendingInteractionRegistry.js";
+import { isDeviceToolInteractionId, PendingInteractionRegistry } from "../src/runtime/pendingInteractionRegistry.js";
 
 const requested = [];
 const results = [];
@@ -128,3 +128,21 @@ assert.equal(autoExpiringResults.at(-1).status, "expired");
 assert.equal(autoExpiringResults.at(-1).reason, "auto_resolution_timeout");
 
 console.log("pending interaction registry tests passed");
+
+{
+  const canceled = [];
+  const registry = new PendingInteractionRegistry({ onResult: async (result) => canceled.push(result) });
+  const old = registry.request({ ...request, interactionId: "old-turn" });
+  const device = registry.request({ ...request, interactionId: "dta_device" });
+  const rejected = assert.rejects(old, /turn_ended/);
+  assert.deepEqual(await registry.cancelMatching((_entry, id) => !isDeviceToolInteractionId(id)), ["old-turn"]);
+  await rejected;
+  assert.deepEqual(canceled.map(({ interactionId, status, reason }) => [interactionId, status, reason]), [
+    ["old-turn", "canceled", "turn_ended"],
+  ]);
+  assert.equal(registry.resolve({ interactionId: "old-turn", action: "cancel" }).status, "canceled");
+  assert.deepEqual(registry.snapshot().map(({ interactionId }) => interactionId), ["dta_device"]);
+  const deviceStopped = assert.rejects(device, /session_stopped/);
+  assert.deepEqual(await registry.cancelAll(), ["dta_device"]);
+  await deviceStopped;
+}

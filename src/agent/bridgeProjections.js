@@ -418,7 +418,7 @@ function projectRuntimeEvent({ eventType, event, summary, riskLevel }) {
   })[rawNestedType] || rawNestedType;
   if (!nestedType) return null;
   if (
-    nestedType === "agent.task.complete"
+    ["agent.task.complete", "agent.task.aborted", "agent.task.failed"].includes(nestedType)
     && (event?.fullyIdle === false || event?.backgroundActive === true)
   ) {
     return {

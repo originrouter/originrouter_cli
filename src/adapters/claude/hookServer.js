@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { permissionCallId, permissionRequestIdentity } from "./hookIdentity.js";
+import { permissionCallId, permissionRequestIdentity, permissionRequestToolDigest } from "./hookIdentity.js";
 
 // Claude Code passes the JSON hook input to the hook command's stdin.
 // For `PermissionRequest`, the input looks like:
@@ -130,6 +130,14 @@ function buildElicitationRequestEvent(interactionId, payload) {
   };
 }
 
+function respondOk(response) {
+  try {
+    if (!response.writableEnded && !response.destroyed) {
+      response.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+    }
+  } catch {}
+}
+
 export function startClaudeHookServer({
   onSessionStart,
   onPermissionRequest,
@@ -193,6 +201,39 @@ export function startClaudeHookServer({
       pending.responseBody = JSON.stringify(decisionToElicitationHookJson(action, { content }));
       pending.respond();
       return true;
+    };
+
+    const releasePermissionSilently = (callId) => {
+      const entry = pendingPermissions.get(callId);
+      if (!entry) return false;
+      releasePermission(entry);
+      clearTimeout(entry.timer);
+      entry.respondSilently();
+      return true;
+    };
+
+    const releaseElicitationSilently = (interactionId) => {
+      const entry = pendingElicitations.get(interactionId);
+      if (!entry) return false;
+      pendingElicitations.delete(interactionId);
+      clearTimeout(entry.timer);
+      entry.respondSilently();
+      return true;
+    };
+
+    const cancelAllSilently = ({ predicate } = {}) => {
+      const released = [];
+      for (const [kind, entries, release] of [
+        ["permission", pendingPermissions, releasePermissionSilently],
+        ["elicitation", pendingElicitations, releaseElicitationSilently],
+      ]) {
+        for (const [callId, entry] of [...entries]) {
+          if ((!predicate || predicate({ callId, kind, entry })) && release(callId)) {
+            released.push({ callId, kind });
+          }
+        }
+      }
+      return released;
     };
 
     const server = createServer((request, response) => {
@@ -261,15 +302,17 @@ export function startClaudeHookServer({
           };
 
           const identity = permissionRequestIdentity(payload);
-          const open = identity ? pendingPermissionsByIdentity.get(identity) : null;
+          const callId = permissionCallId(payload);
+          const open = pendingPermissions.get(callId) || pendingPermissionsByIdentity.get(identity);
           if (open && !open.settled) {
             open.responses.push({ response });
             watchDisconnect(open, response);
             return;
           }
 
-          const callId = permissionCallId(payload);
           const event = buildPermissionRequestEvent(callId, payload);
+          const toolDigest = permissionRequestToolDigest(payload);
+          const promptId = payload.prompt_id || payload.promptId || null;
 
           let timer = null;
           // Stage 8.0A: carry permissionSuggestions on the entry so
@@ -277,6 +320,7 @@ export function startClaudeHookServer({
           const entry = {
             callId,
             identity,
+            promptId,
             settled: false,
             responses: [{ response }],
             permissionSuggestions: event.permissionSuggestions || [],
@@ -291,6 +335,11 @@ export function startClaudeHookServer({
                   target.response.end(body);
                 } catch {}
               }
+            },
+            respondSilently() {
+              if (entry.settled) return;
+              entry.settled = true;
+              for (const target of entry.responses) respondOk(target.response);
             },
             responseBody: null,
             timer: null,
@@ -315,7 +364,7 @@ export function startClaudeHookServer({
 
           if (typeof onPermissionRequest === "function") {
             try {
-              onPermissionRequest(callId, event, { identity });
+              onPermissionRequest(callId, event, { identity, toolDigest, promptId });
             } catch (error) {
               // If the adapter throws synchronously, don't leave the request
               // hanging. Resolve as deny so Claude Code gets a clean answer.
@@ -343,25 +392,45 @@ export function startClaudeHookServer({
             || payload.elicitationId
             || `claude-elicit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
           const event = buildElicitationRequestEvent(interactionId, payload);
-          let settled = false;
+          // A redelivery with the same id replaces the previous transport.
+          releaseElicitationSilently(interactionId);
           const entry = {
+            interactionId,
+            serverName: event.serverName,
+            promptId: payload.prompt_id || payload.promptId || null,
+            settled: false,
+            response,
             responseBody: null,
             timer: null,
             respond() {
-              if (settled) return;
-              settled = true;
+              if (entry.settled) return;
+              entry.settled = true;
               response.writeHead(200, { "Content-Type": "application/json" });
               response.end(entry.responseBody || JSON.stringify(decisionToElicitationHookJson("decline")));
             },
+            respondSilently() {
+              if (entry.settled) return;
+              entry.settled = true;
+              respondOk(response);
+            },
           };
-          entry.timer = armHold(() => {
-            if (!pendingElicitations.has(interactionId)) return;
+          response.on("close", () => {
+            if (entry.settled || response.writableEnded) return;
+            if (pendingElicitations.get(interactionId) !== entry) return;
+            clearTimeout(entry.timer);
+            entry.settled = true;
             pendingElicitations.delete(interactionId);
-            entry.responseBody = JSON.stringify(decisionToElicitationHookJson("decline"));
+            try {
+              onElicitationTimeout?.(interactionId, event, { reason: "client_disconnected" });
+            } catch {}
+          });
+          entry.timer = armHold(() => {
+            if (pendingElicitations.get(interactionId) !== entry) return;
+            pendingElicitations.delete(interactionId);
             entry.respond();
-            if (typeof onElicitationTimeout === "function") {
-              try { onElicitationTimeout(interactionId, event); } catch {}
-            }
+            try {
+              onElicitationTimeout?.(interactionId, event, { reason: "timeout" });
+            } catch {}
           });
           pendingElicitations.set(interactionId, entry);
           if (typeof onElicitationRequest === "function") {
@@ -403,6 +472,9 @@ export function startClaudeHookServer({
         port: address.port,
         resolvePermission,
         resolveElicitation,
+        releasePermissionSilently,
+        releaseElicitationSilently,
+        cancelAllSilently,
         stop: () => {
           for (const [, pending] of pendingPermissions) {
             clearTimeout(pending.timer);

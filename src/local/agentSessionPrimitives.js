@@ -1,3 +1,4 @@
+import { isAuthoritativeTurnIdle, isDeviceToolInteractionId } from "../runtime/pendingInteractionRegistry.js";
 import { stageMessageAttachments } from "../attachments/attachmentDelivery.js";
 import {
   displaySafeToolInput,
@@ -395,3 +396,70 @@ export {
   normalizePtyInteraction,
   permissionDecision,
 };
+
+export async function registerPtyInteraction(request, {
+  adapter, interactions, registeredInteractions, resolveRequest, publishAutoResolved,
+}) {
+  const id = request.interactionId;
+  if (registeredInteractions.has(id)) return;
+  const entry = { request, resolving: false };
+  registeredInteractions.set(id, entry);
+  const isRegistered = () => registeredInteractions.get(id) === entry;
+  const requestInteraction = (item) => isRegistered()
+    ? interactions.request(item)
+    : Promise.reject(new Error("turn_ended"));
+
+  try {
+    const resolved = await resolveRequest(requestInteraction);
+    if (!isRegistered()) return;
+    // The adapter can queue its acknowledgement before its call returns.
+    entry.resolving = true;
+    const applied = await adapter.resolvePermission({
+      callId: resolved.interactionId,
+      interactionId: resolved.interactionId,
+      decision: permissionDecision(resolved),
+      reason: resolved.action,
+      action: resolved.action,
+      response: resolved.response,
+      decisionSource: resolved.decisionSource,
+    });
+    if (!isRegistered()) return;
+    if (resolved.autoResolved) {
+      await publishAutoResolved(resolved, applied);
+    } else {
+      await interactions.markResult(id, applied === false ? "failed" : "applied", {
+        responseId: resolved.responseId,
+        reason: applied === false ? "native_interaction_not_pending" : "",
+      });
+    }
+  } finally {
+    if (isRegistered()) registeredInteractions.delete(id);
+  }
+}
+
+export async function publishStructuredAgentEvent(event, { interactions, registeredInteractions, publish }) {
+  if (event.type === "agent.permission.resolved") {
+    const id = event.callId || event.interactionId;
+    const entry = registeredInteractions.get(id);
+    if (entry && !entry.resolving) {
+      registeredInteractions.delete(id);
+      const explicitStatus = ["applied", "canceled", "expired", "failed"].includes(event.status)
+        ? event.status
+        : null;
+      const expired = /timeout|expired/i.test(String(event.reason || ""));
+      return interactions.markResult(id, explicitStatus || (expired ? "expired" : "canceled"), {
+        responseId: event.decisionSource === "terminal" ? `terminal:${id}` : undefined,
+        decisionSource: event.decisionSource || undefined,
+        reason: event.reason || "native_interaction_resolved",
+      });
+    }
+  }
+  if (isAuthoritativeTurnIdle(event)) {
+    // Retire requests still in policy review before they can open a card.
+    for (const id of registeredInteractions.keys()) {
+      if (!isDeviceToolInteractionId(id)) registeredInteractions.delete(id);
+    }
+    await interactions.cancelMatching((_entry, id) => !isDeviceToolInteractionId(id), "turn_ended");
+  }
+  return publish(event);
+}

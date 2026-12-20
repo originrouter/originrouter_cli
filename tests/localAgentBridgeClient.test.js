@@ -452,3 +452,38 @@ test("reconnect carries latched turnState while mid-turn and resets to idle on c
     globalThis.fetch = originalFetch;
   }
 });
+
+test("daemon reconnect after a fully idle turn replays only the device tool request", async () => {
+  const originalFetch = globalThis.fetch;
+  let registry = new ExternalAgentRegistry();
+  const client = new LocalAgentBridgeClient({
+    stateDir: "/tmp/originrouter-turn-cleanup-reconnect-test", sessionId: "turn-cleanup",
+    endpointProvider: () => ({ baseUrl: "http://127.0.0.1:7437", token: "test" }),
+  });
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body || "{}");
+    if (url.endsWith("/register")) registry.register(body);
+    if (url.endsWith("/events")) registry.appendEvent("turn-cleanup", body.event);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    client.sessionMetadata = { sessionId: "turn-cleanup", agent: "claude" };
+    await client.connect();
+    for (const interactionId of ["old-turn", "dta_device"]) {
+      await client.sendEvent({ type: "agent.interaction.requested", interactionId, kind: "permission" });
+    }
+    await client.sendEvent({ type: "agent.task.complete", fullyIdle: false });
+    assert.equal(client.pendingInteractions.size, 2);
+    await client.sendEvent({ type: "agent.task.complete", fullyIdle: true });
+    assert.deepEqual([...client.pendingInteractions.keys()], ["dta_device"]);
+
+    registry = new ExternalAgentRegistry();
+    client.setEndpoint(null);
+    await client.connect();
+    await client.flushEvents();
+    assert.deepEqual(registry.controlSnapshot("turn-cleanup").interactions.map(item => item.interactionId), ["dta_device"]);
+  } finally {
+    await client.close();
+    globalThis.fetch = originalFetch;
+  }
+});

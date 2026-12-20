@@ -3,6 +3,7 @@ import {
   agentInteractionTimeoutMsFromConfig,
 } from "../config/agentInteractionTimeout.js";
 import { readConfig } from "../persistence/state.js";
+import { isDeviceToolInteractionId } from "./pendingInteractionRegistry.js";
 
 const CODEX_MODES = Object.freeze([
   { id: "default", label: "Default" },
@@ -24,6 +25,45 @@ export function createSerialAgentEventQueue(handler) {
     },
     drain() {
       return tail;
+    },
+  };
+}
+
+export function createCodexServerRequestTracker(interactions) {
+  const pendingServerRequests = new Map();
+
+  function remove(key, entry) {
+    if (pendingServerRequests.get(key) === entry) pendingServerRequests.delete(key);
+  }
+
+  function abort(key, entry) {
+    remove(key, entry);
+    entry.controller.abort();
+  }
+
+  return {
+    begin(id, { interactionId, threadId, turnId }) {
+      const key = String(id);
+      const entry = { controller: new AbortController(), interactionId, threadId, turnId };
+      pendingServerRequests.set(key, entry);
+      return { signal: entry.controller.signal, finish: () => remove(key, entry) };
+    },
+    resolve(id) {
+      const key = String(id ?? "");
+      const entry = pendingServerRequests.get(key);
+      if (entry) abort(key, entry);
+    },
+    finishTurn({ threadId, turnId, all, reason }) {
+      const scopedIds = new Set();
+      for (const [key, entry] of pendingServerRequests) {
+        if (!all && (!turnId || entry.turnId !== turnId || entry.threadId !== threadId)) continue;
+        scopedIds.add(entry.interactionId);
+        abort(key, entry);
+      }
+      return interactions.cancelMatching(
+        (_entry, id) => !isDeviceToolInteractionId(id) && (all || scopedIds.has(id)),
+        reason,
+      );
     },
   };
 }

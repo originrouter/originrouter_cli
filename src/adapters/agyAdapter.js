@@ -247,9 +247,9 @@ export class AgyAdapter extends TerminalAdapter {
     }).catch(() => {}).finally(() => { this.catalogRefreshedAt = Date.now(); this.refreshingCatalog = false; });
   }
 
-  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false } = {}) {
+  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false, force = false } = {}) {
     if (nextState !== 'running' && nextState !== 'idle') return;
-    if (nextState === this.authoritativeTurnState) return;
+    if (nextState === this.authoritativeTurnState && !force) return;
     this.authoritativeTurnState = nextState;
     if (nextState === 'running' && emitTaskStart) {
       this.pendingEvents.push({ type: 'agent.task.started', provider: 'agy' });
@@ -527,8 +527,11 @@ export class AgyAdapter extends TerminalAdapter {
       this.lastStopIdleAt = 0;
       this.dbIdleSince = 0;
       if (this.inFlightMessage?.isCommand) { clearTimeout(this.inFlightMessage.timer); this.inFlightMessage = null; this.saveQueue(); }
+      const wasBusy = this.busy;
       this.busy = true; this.fullyIdle = false; this.ready = false;
-      this.publishAuthoritativeTurnState('running', 'pre_invocation', { emitTaskStart: true });
+      this.publishAuthoritativeTurnState('running', 'pre_invocation', {
+        emitTaskStart: true, force: !wasBusy,
+      });
     }
     if (payload.hookEventName === 'PreToolUse') {
       this.everInvoked = true;
@@ -580,20 +583,28 @@ export class AgyAdapter extends TerminalAdapter {
       // background tasks are still active), so `this.busy` returns to false
       // while `this.fullyIdle` tracks whether the overall turn is truly over.
       this.busy = false;
-      this.fullyIdle = fullyIdle;
+      this.fullyIdle = fullyIdle || canceled;
       this.dbIdleSince = 0;
       if (this.fullyIdle) this.approvedNativeTools = [];
       if (hasError) this.finishCompaction('failed');
-      if (fullyIdle || hasError) {
-        // `agent.task.failed` always transitions TurnStateTracker to `idle`; keep
-        // `authoritativeTurnState` synchronized so a subsequent PreInvocation or
-        // DB reconcile is never suppressed by a stale `'running'` latch.
-        this.authoritativeTurnState = 'idle';
+      if (fullyIdle || hasError || canceled) {
+        const sweepReason = hasError ? 'turn_failed' : canceled ? 'user_interrupted' : 'turn_idle';
+        this.clearNoticeTimers();
+        this.clearNativeConfirmation(sweepReason);
+        for (const entry of [...this.questions.values()]) {
+          this.closeQuestion(entry, false, sweepReason);
+        }
+        if (fullyIdle || canceled) {
+          this.hookServer?.cancelAll(sweepReason);
+          this.pendingHookTools.clear();
+        }
+        this.authoritativeTurnState = this.fullyIdle ? 'idle' : 'running';
         this.lastStopIdleAt = fullyIdle ? Date.now() : 0;
         this.pendingEvents.push({
           type: hasError ? 'agent.task.failed' : canceled ? 'agent.task.aborted' : 'agent.task.complete',
           provider: 'agy',
-          fullyIdle,
+          fullyIdle: this.fullyIdle,
+          ...(!this.fullyIdle ? { backgroundActive: true } : {}),
           ...(hasError ? { error: String(payload.error).slice(0, 4000) } : canceled ? { reason: 'user_interrupted' } : {}),
         });
         this.onEventsReady?.();

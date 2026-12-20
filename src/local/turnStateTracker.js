@@ -1,3 +1,4 @@
+import { isDeviceToolInteractionId } from "../runtime/pendingInteractionRegistry.js";
 function safeText(value, maxLen = 128) {
   const text = String(value ?? "").trim();
   return text.length > maxLen ? text.slice(0, maxLen) : text;
@@ -142,12 +143,13 @@ const SESSION_TERMINAL_TYPES = new Set([
 
 export function isNonFinalTaskCompletion(event) {
   if (!event || typeof event !== "object") return false;
-  return canonicalTurnEventType(event.type) === "agent.task.complete"
+  return ["agent.task.complete", "agent.task.aborted", "agent.task.failed"].includes(canonicalTurnEventType(event.type))
     && (event.fullyIdle === false || event.backgroundActive === true);
 }
 
 export function turnStateForEvent(event, fallback = "unknown") {
   const type = canonicalTurnEventType(event?.type);
+  if (type === "agent.task.failed" && event.commandType) return fallback;
   if (type === "agent.turn.state") {
     return normalizeTurnState(event?.state ?? event?.turnState ?? event?.turn_state) || fallback;
   }
@@ -223,6 +225,12 @@ export class TurnStateTracker {
     return this.snapshot();
   }
 
+  clearTurnInteractions() {
+    for (const id of this.pendingInteractions.keys()) {
+      if (!isDeviceToolInteractionId(id)) this.pendingInteractions.delete(id);
+    }
+  }
+
   /**
    * Apply a level-triggered authoritative state directly from a provider's
    * native runtime state machine (e.g., AGY conversation_summaries.db /
@@ -233,7 +241,7 @@ export class TurnStateTracker {
   setAuthoritativeState(nextState, { clearInteractions = false, forceAdvance = false } = {}) {
     const normalized = normalizeTurnState(nextState);
     if (!normalized) return this.snapshot();
-    if (clearInteractions) this.pendingInteractions.clear();
+    if (clearInteractions) this.clearTurnInteractions();
     if (normalized === "idle") {
       this.latchedTurn = "idle";
       return this._commit(this._computeEffectiveState(), { forceAdvance });
@@ -260,6 +268,7 @@ export class TurnStateTracker {
     const type = canonicalTurnEventType(event.type);
     const interactionId = safeText(event.interactionId || event.callId, 191);
 
+    if (type === "agent.task.failed" && event.commandType) return this.snapshot();
     if (type === "agent.turn.state") {
       return this.setAuthoritativeState(
         event.state ?? event.turnState ?? event.turn_state,
@@ -289,7 +298,7 @@ export class TurnStateTracker {
       }
       // A session blocked on a live approval/question owns an active turn
       // once the user answers.
-      this.latchedTurn = "running";
+      if (!isDeviceToolInteractionId(interactionId)) this.latchedTurn = "running";
       return this._commit(
         interactionId
           ? this._computeEffectiveState()
@@ -318,7 +327,11 @@ export class TurnStateTracker {
     if (TURN_END_TYPES.has(type)) {
       // A finished, aborted, or errored turn cannot leave behind a live
       // blocking approval/question from that turn.
-      this.pendingInteractions.clear();
+      if (SESSION_TERMINAL_TYPES.has(type) || ["session.error", "session_runtime_error"].includes(type)) {
+        this.pendingInteractions.clear();
+      } else {
+        this.clearTurnInteractions();
+      }
       this.latchedTurn = "idle";
       return this._commit(this._computeEffectiveState());
     }

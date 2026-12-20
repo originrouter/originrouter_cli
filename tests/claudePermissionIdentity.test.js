@@ -35,6 +35,7 @@ const { postHookBody } = require("./scripts/claude-session-hook-forwarder-impl.c
 import {
   permissionCallId,
   permissionRequestIdentity,
+  permissionRequestToolDigest,
 } from "../src/adapters/claude/hookIdentity.js";
 import { startClaudeHookServer } from "../src/adapters/claude/hookServer.js";
 
@@ -134,6 +135,27 @@ test("callId prefers Claude Code's own tool_use_id when a version sends one", ()
   // deterministic, which the old random fallback was not.
   assert.equal(permissionCallId(PERMISSION_REQUEST), permissionCallId(PERMISSION_REQUEST));
   assert.match(permissionCallId(PERMISSION_REQUEST), /^claude-perm-[0-9a-f]{32}$/);
+});
+
+test("AskUserQuestion identity ignores answers and annotations added after the request", () => {
+  const tool_input = { questions: [{ question: "Which language?" }] };
+  const request = { ...PERMISSION_REQUEST, tool_name: "AskUserQuestion", tool_input };
+  const result = { ...request, tool_input: { ...tool_input, answers: { q1: "Dart" }, annotations: ["answer"] } };
+  assert.equal(permissionRequestIdentity(request), permissionRequestIdentity(result));
+  const compacted = { ...result, prompt_id: "after-compaction" };
+  assert.notEqual(permissionRequestIdentity(request), permissionRequestIdentity(compacted));
+  assert.equal(permissionRequestToolDigest(request), permissionRequestToolDigest(compacted));
+});
+
+test("ExitPlanMode identity uses the plan across decision fields", () => {
+  for (const tool_name of ["ExitPlanMode", "exit_plan_mode"]) {
+    const request = { ...PERMISSION_REQUEST, tool_name, tool_input: { plan: "Implement the change" } };
+    const result = { ...request, tool_input: { ...request.tool_input, approved: true, allowedPrompts: ["test"] } };
+    assert.equal(permissionRequestIdentity(request), permissionRequestIdentity(result));
+    assert.notEqual(permissionRequestIdentity(request), permissionRequestIdentity({
+      ...result, tool_input: { plan: "A different plan" },
+    }));
+  }
 });
 
 // ---------- hook server ----------

@@ -554,3 +554,21 @@ assert.equal(registry.list()[0].status, "stopped");
 }
 
 console.log("external agent registry tests ok");
+
+{
+  const registry = new ExternalAgentRegistry();
+  const sessionId = "turn-cleanup";
+  registry.register({ sessionId, agent: "claude", turnState: "running", turnSeq: 4 });
+  for (const interactionId of ["old-turn", "dta_device"]) {
+    registry.appendEvent(sessionId, { type: "agent.interaction.requested", interactionId, kind: "permission" });
+  }
+  registry.appendEvent(sessionId, { type: "agent.task.complete", fullyIdle: false, backgroundActive: true });
+  assert.equal(registry.list()[0].pending_approval_count, 2);
+  registry.appendEvent(sessionId, { type: "agent.task.complete", fullyIdle: true, turn_state: "idle", turn_seq: 3 });
+  assert.equal(registry.list()[0].pending_approval_count, 2);
+  registry.appendEvent(sessionId, { type: "agent.task.complete", fullyIdle: true, turn_state: "idle", turn_seq: 5 });
+  assert.equal(registry.list()[0].pending_approval_count, 1);
+  assert.deepEqual(registry.controlSnapshot(sessionId).interactions.map(item => item.interactionId), ["dta_device"]);
+  registry.appendEvent(sessionId, { type: "agent.interaction.result", interactionId: "dta_device", status: "applied" });
+  assert.equal(registry.list()[0].pending_approval_count, 0);
+}

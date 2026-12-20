@@ -259,17 +259,16 @@ const CODEX_CALL_ID = "codex-approval-1781663500000-zyxwvu";
     reason: "handled_in_terminal",
   });
   const events = adapter.scanStructuredEvents();
-  assert.ok(events.some((event) =>
-    event.type === "agent.interaction.result" &&
-    event.interactionId === "toolu-question-1" &&
-    event.status === "applied" &&
-    event.decisionSource === "terminal"
-  ));
-  assert.ok(events.some((event) =>
-    event.type === "agent.permission.resolved" &&
-    event.callId === "toolu-question-1" &&
-    event.decisionSource === "terminal"
-  ));
+  assert.equal(events.some((event) => event.type === "agent.interaction.result"), false);
+  assert.deepEqual(events.filter((event) => event.type === "agent.permission.resolved"), [{
+    type: "agent.permission.resolved",
+    provider: "claude",
+    callId: "toolu-question-1",
+    decision: "approved",
+    status: "applied",
+    decisionSource: "terminal",
+    reason: "handled_in_terminal",
+  }]);
 }
 
 // ---- 2. Codex dual-emit (app-server available) ----

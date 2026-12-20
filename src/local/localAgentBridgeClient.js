@@ -1,3 +1,4 @@
+import { isAuthoritativeTurnIdle, isDeviceToolInteractionId } from "../runtime/pendingInteractionRegistry.js";
 import { readApiToken } from "../persistence/authToken.js";
 import { readDaemonState } from "../persistence/state.js";
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
@@ -327,6 +328,12 @@ export class LocalAgentBridgeClient {
         "agent.interaction.canceled", "agent.interaction.failed", "agent.interaction.auto_resolved"].includes(event.type)
     )) {
       this.pendingInteractions.delete(interactionId);
+    }
+    const eventTurnSeq = normalizeTurnSeq(event?.turn_seq ?? event?.turnSeq);
+    if (event && isAuthoritativeTurnIdle(event) && eventTurnSeq >= this.turnTracker.turnSeq) {
+      for (const id of this.pendingInteractions.keys()) {
+        if (!isDeviceToolInteractionId(id)) this.pendingInteractions.delete(id);
+      }
     }
     this.pendingEvents.push(event);
     if (this.pendingEvents.length > this.maxPendingEvents) {

@@ -406,7 +406,7 @@ export class CodexAdapter extends TerminalAdapter {
       let next = compact?.operationId && compact.operationId === event.operationId
         ? { ...event, commandName: "compact", commandRequestId: compact.requestId }
         : event;
-      if (next.type === "agent.task.complete" && backgroundActive) {
+      if (["agent.task.complete", "agent.task.aborted", "agent.task.failed"].includes(next.type) && backgroundActive) {
         next = { ...next, fullyIdle: false, backgroundActive: true };
       }
       return next;

@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import {
   CodexAppServerClient,
+  CODEX_SERVER_REQUEST_CLOSED,
   isCodexAppServerAvailable,
   isOriginrouterCodexProviderId,
 } from "../adapters/codex/appServerClient.js";
@@ -124,6 +125,7 @@ import {
   assertNoCodexBypassFlag,
   codexApprovalExpiresAt,
   createSerialAgentEventQueue,
+  createCodexServerRequestTracker,
   buildCodexCollaborationMode,
   extractOptions,
   gatewayResponseIdsFromTurnResult,
@@ -724,6 +726,7 @@ export async function runCodexAppServerSession(rawArgs) {
     onGap:() => { outputSampleSequence += 1; }});
   let queuedOutputSamples = 0;
   const agentEventQueue = createSerialAgentEventQueue((event) => {
+    if (event.type === "_interaction.cleanup") return event.delivery;
     if (event.type === "_supervisor.output") {
       return localAgentBridge?.sendObservation(event.turnId, event.text, event.sequence);
     }
@@ -1089,6 +1092,26 @@ export async function runCodexAppServerSession(rawArgs) {
   });
 
   const pendingFileChanges = new Map();
+  const serverRequests = createCodexServerRequestTracker(interactions);
+
+  const finishServerRequests = (options) => {
+    const delivery = serverRequests.finishTurn(options);
+    void delivery.catch(() => {});
+    void agentEventQueue.enqueue({ type: "_interaction.cleanup", delivery });
+  };
+
+  const publishThreadStatus = (observed) => {
+    if (!observed.changed) return;
+    const clearInteractions = observed.state === "idle" && !currentTurnId;
+    if (clearInteractions) finishServerRequests({ all: true, reason: "turn_ended" });
+    void agentEventQueue.enqueue({
+      type: "agent.turn.state",
+      provider: "codex",
+      state: observed.state,
+      source: "codex_thread_status",
+      ...(clearInteractions ? { clearInteractions: true } : {}),
+    });
+  };
 
   client.onServerRequest(async ({ id, method, params }) => {
     let effectiveParams = params;
@@ -1101,15 +1124,24 @@ export async function runCodexAppServerSession(rawArgs) {
       expiresAt: codexApprovalExpiresAt(),
     });
     if (interaction) {
-      let resolved;
+      const requestThreadId = effectiveParams?.threadId || threadId || null;
+      const pending = serverRequests.begin(id, {
+        interactionId: interaction.request.interactionId,
+        threadId: requestThreadId,
+        turnId: effectiveParams?.turnId || (requestThreadId === threadId ? currentTurnId : null),
+      });
       try {
-        resolved = await requestRemoteInteraction(interaction.request);
+        const resolved = await requestRemoteInteraction(interaction.request, pending.signal);
+        if (pending.signal.aborted) return CODEX_SERVER_REQUEST_CLOSED;
+        await markInteractionApplied(resolved);
+        return pending.signal.aborted ? CODEX_SERVER_REQUEST_CLOSED : interaction.reply(resolved);
       } catch (error) {
+        if (pending.signal.aborted) return CODEX_SERVER_REQUEST_CLOSED;
         if (method === "item/tool/requestUserInput") return { answers: {} };
         throw error;
+      } finally {
+        pending.finish();
       }
-      await markInteractionApplied(resolved);
-      return interaction.reply(resolved);
     }
 
     // Dynamic tools execute in the app-server client, not in the Codex
@@ -1136,6 +1168,10 @@ export async function runCodexAppServerSession(rawArgs) {
   });
 
   client.onEvent((rawEvent) => {
+    if (rawEvent.type === "codex.notification" && rawEvent.method === "serverRequest/resolved") {
+      serverRequests.resolve(rawEvent.params?.requestId);
+      return;
+    }
     if (rawEvent.type === "codex.stderr" && rawEvent.data) {
       codexStderrTail = (codexStderrTail + String(rawEvent.data)).slice(-4096);
     }
@@ -1168,14 +1204,7 @@ export async function runCodexAppServerSession(rawArgs) {
         rawEvent.params?.status,
         { ignoreThreadIds: [...ignoredSideThreadIds, ...(sideThreadId ? [sideThreadId] : [])] },
       );
-      if (observed.changed) {
-        void agentEventQueue.enqueue({
-          type: "agent.turn.state",
-          provider: "codex",
-          state: observed.state,
-          source: "codex_thread_status",
-        });
-      }
+      publishThreadStatus(observed);
       if (threadId && notifiedThreadId && notifiedThreadId !== threadId) return;
     }
     if (rawEvent.type === "codex.notification"
@@ -1183,14 +1212,7 @@ export async function runCodexAppServerSession(rawArgs) {
       const notifiedThreadId = rawEvent.params?.threadId || rawEvent.params?.thread?.id || null;
       if (notifiedThreadId && notifiedThreadId !== threadId && notifiedThreadId !== sideThreadId) {
         const observed = threadStatusTracker.clearChild(notifiedThreadId);
-        if (observed.changed) {
-          void agentEventQueue.enqueue({
-            type: "agent.turn.state",
-            provider: "codex",
-            state: observed.state,
-            source: "codex_thread_status",
-          });
-        }
+        publishThreadStatus(observed);
         return;
       }
     }
@@ -1222,7 +1244,14 @@ export async function runCodexAppServerSession(rawArgs) {
       return;
     }
     if (rawEvent.type === "task_complete" || rawEvent.type === "turn_aborted") {
-      const endingTurn = currentTurnId;
+      const endingTurn = rawEvent.turn_id || currentTurnId;
+      const all = !threadStatusTracker.hasActiveChildren();
+      if (all || rawEvent.type === "turn_aborted") {
+        finishServerRequests({
+          threadId, turnId: endingTurn, all,
+          reason: rawEvent.type === "turn_aborted" ? "turn_aborted" : "turn_ended",
+        });
+      }
       enqueueOutputSample(endingTurn, outputSampler.flush(endingTurn));
       outputSampler.reset();
       currentTurnId = null;
@@ -1238,7 +1267,7 @@ export async function runCodexAppServerSession(rawArgs) {
       }
     }
     for (let event of mapCodexAppServerEvent(rawEvent)) {
-      if (event.type === "agent.task.complete" && !event.isError && threadStatusTracker.hasActiveChildren()) {
+      if (["agent.task.complete", "agent.task.aborted"].includes(event.type) && threadStatusTracker.hasActiveChildren()) {
         // Main thread paused while spawned subagent child threads are still active.
         event = { ...event, fullyIdle: false, backgroundActive: true };
       }
@@ -2287,6 +2316,9 @@ export async function runCodexAppServerSession(rawArgs) {
       if (detailedMessage && error instanceof Error && detailedMessage !== error.message) {
         error.message = detailedMessage;
       }
+      deviceToolApproval.close();
+      await serverRequests.finishTurn({ all: true, reason: "session_error" });
+      await interactions.cancelAll("session_error");
       const stampedError = turnTracker.stampEvent({
         type: "session.error",
         message: detailedMessage,

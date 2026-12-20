@@ -1,3 +1,4 @@
+import { isAuthoritativeTurnIdle, isDeviceToolInteractionId } from "../runtime/pendingInteractionRegistry.js";
 import { usageEventTokens } from "../usage/usageTypes.js";
 import { randomUUID } from "node:crypto";
 import { defaultConversationTitle, looksLikePlaceholderTitle } from "../agent/agentTitleSource.js";
@@ -559,9 +560,9 @@ export class ExternalAgentRegistry {
         (group) => group === "remote_env" || group === "scheduled",
       ) : existing?.injectionToolGroups,
       customInstructionsTokens: Number(payload?.customInstructionsTokens) || 0,
-      contextMetadata: conversationChanged ? null : existing?.contextMetadata,
-      contextMcpStatus: conversationChanged ? null : existing?.contextMcpStatus,
-      contextRuntimeVersion: conversationChanged ? null : existing?.contextRuntimeVersion,
+      contextMetadata: null,
+      contextMcpStatus: null,
+      contextRuntimeVersion: null,
       pid: Number(payload?.pid) || null,
       startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || "app-remote",
       managed: true,
@@ -1206,6 +1207,15 @@ export class ExternalAgentRegistry {
       session.pendingInteractions.delete(interactionId);
       session.pendingInteractionRequests.delete(interactionId);
       session.pendingInteractionKinds.delete(interactionId);
+    }
+    const eventTurnSeq = normalizeTurnSeq(event?.turn_seq ?? event?.turnSeq);
+    if (event && isAuthoritativeTurnIdle(event) && (!eventTurnSeq || eventTurnSeq >= normalizeTurnSeq(session.turnSeq))) {
+      for (const id of session.pendingInteractions) {
+        if (isDeviceToolInteractionId(id)) continue;
+        session.pendingInteractions.delete(id);
+        session.pendingInteractionRequests.delete(id);
+        session.pendingInteractionKinds.delete(id);
+      }
     }
     if (event?.type === "agent.mode.status") {
       session.mode = safeText(event?.mode, 32) || session.mode;

@@ -136,7 +136,8 @@ import {
   extractOriginRouterOptions,
   handleRemoteEvent,
   normalizePtyInteraction,
-  permissionDecision,
+  publishStructuredAgentEvent,
+  registerPtyInteraction,
 } from "./agentSessionPrimitives.js";
 import {
   COMMAND_KIND_SLASH,
@@ -987,7 +988,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       return false;
     }
   };
-  const registeredInteractions = new Set();
+  const registeredInteractions = new Map();
   const deviceToolApproval = agent === 'agy' ? createDeviceToolApprovalHandler({
     sessionId, provider: agent, runtime: requestedRuntime,
     revision: () => permissionState.revision,
@@ -1005,68 +1006,44 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   }) : null;
   const registerInteraction = (event) => {
     const request = normalizePtyInteraction(event, sessionId);
-    if (registeredInteractions.has(request.interactionId)) return;
-    registeredInteractions.add(request.interactionId);
     const reviewPolicyAtRequest = aiReviewPolicy;
     const profileAtRequest = autonomyProfile;
-    const resolve = autonomySupported
-      ? resolveWithAutonomy({
-          request,
-          profile: autonomyProfile,
-          allowedScopes: autonomyAllowedScopes,
-          approvalPolicy,
-          workspaceApprovalPolicy,
-          workspaceRoot: cwd,
-          stateDir,
-          aiReviewer: aiApprovalReviewer,
-          aiReviewPolicy,
-          isCurrent: () => profileAtRequest === autonomyProfile && reviewPolicyAtRequest === aiReviewPolicy,
-          runtime: requestedRuntime || `${agent}-pty`,
-          requestInteraction: (item) => interactions.request(item),
-        })
-      : interactions.request(request);
-    void resolve
-      .then(async (resolved) => {
-        const applied = await adapter.resolvePermission({
-          callId: resolved.interactionId,
-          interactionId: resolved.interactionId,
-          decision: permissionDecision(resolved),
-          reason: resolved.action,
-          action: resolved.action,
-          response: resolved.response,
-          decisionSource: resolved.decisionSource,
-        });
-        if (resolved.autoResolved) {
-          await sendTransientEvent({
-            type: "agent.interaction.auto_resolved",
-            provider: agent,
-            interactionId: request.interactionId,
-            kind: request.kind,
-            title: request.title,
-            autonomyProfile,
-            autonomyScope: resolved.scope,
-            reason: applied === false ? "native_interaction_not_pending" : resolved.reason,
-            status: applied === false ? "failed" : "applied",
-            decision: resolved.action,
-            decisionSource: resolved.decisionSource || "autonomy_policy",
-            aiReview: resolved.aiReview || null,
-            policyEvaluation: resolved.policyEvaluation || null,
-          });
-        } else {
-          await interactions.markResult(
-            resolved.interactionId,
-            applied === false ? "failed" : "applied",
-            {
-              responseId: resolved.responseId,
-              reason: applied === false ? "native_interaction_not_pending" : "",
-            },
-          );
-        }
-        registeredInteractions.delete(resolved.interactionId);
-      })
-      .catch(() => {
-        registeredInteractions.delete(request.interactionId);
-      });
+    void registerPtyInteraction(request, {
+      adapter,
+      interactions,
+      registeredInteractions,
+      resolveRequest: (requestInteraction) => autonomySupported
+        ? resolveWithAutonomy({
+            request,
+            profile: autonomyProfile,
+            allowedScopes: autonomyAllowedScopes,
+            approvalPolicy,
+            workspaceApprovalPolicy,
+            workspaceRoot: cwd,
+            stateDir,
+            aiReviewer: aiApprovalReviewer,
+            aiReviewPolicy,
+            isCurrent: () => profileAtRequest === autonomyProfile && reviewPolicyAtRequest === aiReviewPolicy,
+            runtime: requestedRuntime || `${agent}-pty`,
+            requestInteraction,
+          })
+        : requestInteraction(request),
+      publishAutoResolved: (resolved, applied) => sendTransientEvent({
+        type: "agent.interaction.auto_resolved",
+        provider: agent,
+        interactionId: request.interactionId,
+        kind: request.kind,
+        title: request.title,
+        autonomyProfile,
+        autonomyScope: resolved.scope,
+        reason: applied === false ? "native_interaction_not_pending" : resolved.reason,
+        status: applied === false ? "failed" : "applied",
+        decision: resolved.action,
+        decisionSource: resolved.decisionSource || "autonomy_policy",
+        aiReview: resolved.aiReview || null,
+        policyEvaluation: resolved.policyEvaluation || null,
+      }),
+    }).catch(() => {});
   };
   let structuredScanTail = Promise.resolve();
   let queuedScan = null;
@@ -1155,24 +1132,14 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           registerInteraction(event);
           continue;
         }
-        if (event.type === "agent.permission.resolved") {
-          const interactionId = event.callId || event.interactionId;
-          if (interactionId && registeredInteractions.has(interactionId)) {
-            const expired = /timeout|expired/i.test(String(event.reason || ""));
-            await interactions.markResult(
-              interactionId,
-              expired ? "expired" : "canceled",
-              { reason: event.reason || "native_interaction_resolved" },
-            );
-            registeredInteractions.delete(interactionId);
-          }
-        }
         if (acpOutputSampler && ['agent.task.complete', 'agent.task.aborted', 'agent.task.failed'].includes(event.type)) {
           observeOutput(event.supervisorTurnId, acpOutputSampler.flush(event.supervisorTurnId));
           acpOutputSampler.reset();
           await observationTail;
         }
-        await sendTransientEvent(displayEvent);
+        await publishStructuredAgentEvent(displayEvent, {
+          interactions, registeredInteractions, publish: sendTransientEvent,
+        });
         if (acpOutputSampler) {
           if (event.type === 'agent.task.started') acpOutputSampler.reset(event.supervisorTurnId);
           if (event.type === 'agent.text.delta') {
@@ -1285,7 +1252,12 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       nativeCatalog.finishSession(sessionId, { status: terminalStatus,
         exitCode: code, exitSignal: signal });
     }
-    if (agent === 'agy' && !handoverStarted) await drainStructuredEvents().catch(() => {});
+    if (agent === 'agy') {
+      if (!handoverStarted) await drainStructuredEvents().catch(() => {});
+      registeredInteractions.clear();
+      deviceToolApproval?.close();
+      await interactions.cancelAll("session_stopped");
+    }
     nativeCatalog?.close();
     nativeCatalog = null;
     if (agent === 'agy' && localAgentBridge) {
@@ -1328,8 +1300,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       new Promise((resolve) => setTimeout(resolve, 1200)),
     ]).catch(() => ({ ok: false }));
 
-    await drainStructuredEvents().catch(() => {});
-    await interactions.cancelAll("session_stopped");
+    if (agent !== 'agy') {
+      await drainStructuredEvents().catch(() => {});
+      registeredInteractions.clear();
+      await interactions.cancelAll("session_stopped");
+    }
     cleanup();
     turnTracker.terminate();
     const reportExitPromise = Promise.race([

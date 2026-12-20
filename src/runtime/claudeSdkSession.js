@@ -112,7 +112,7 @@ import {
 } from "./claudeConversationHistory.js";
 import { mapClaudeSdkMessage } from "./claudeSdkEvents.js";
 import { withClaudePermissionSafety } from "../adapters/claude/hookSettings.js";
-import { PendingInteractionRegistry } from "./pendingInteractionRegistry.js";
+import { isDeviceToolInteractionId, PendingInteractionRegistry } from "./pendingInteractionRegistry.js";
 import { isCollaborationSessionPayload } from "./agentSessionKind.js";
 import { protectOriginrouterCodingEnv } from "./originrouterCodingAuthProxy.js";
 import { prepareManagedLaunchProvider } from "../config/managedAgentProvider.js";
@@ -2498,12 +2498,17 @@ export async function runClaudeSdkSession(rawArgs) {
         // or unidentifiable abort cannot authorize a continuation.
         let event = streamTurnId && ["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(mapped.type)
           ? {...mapped, supervisorTurnId:streamTurnId} : mapped;
-        if (message.type === "result" && event.type === "agent.task.completed" && !message.is_error
-            && !String(message.terminal_reason || "").startsWith("aborted_")
-            && activeBackgroundTasks.size > 0) {
-          // A foreground turn ended while background tasks/subagents are still
-          // running and will wake this session. Keep turn state running.
-          event = { ...event, fullyIdle: false, backgroundActive: true };
+        if (message.type === "result" &&
+            ["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+          if (activeBackgroundTasks.size > 0 && !String(message.terminal_reason || "").startsWith("aborted_")) {
+            event = { ...event, fullyIdle: false, backgroundActive: true };
+          }
+          if (event.fullyIdle !== false && event.backgroundActive !== true) {
+            await interactions.cancelMatching(
+              (_entry, id) => !isDeviceToolInteractionId(id),
+              event.type === "agent.task.aborted" ? "turn_aborted" : "turn_ended",
+            );
+          }
         }
         if (mapped.activity === "context_compacted" && mapped.commandName === "compact" && compactRequest) {
           if (Date.now() - compactRequest.at < 300_000) event = { ...event, commandRequestId: compactRequest.id };
@@ -2566,7 +2571,12 @@ export async function runClaudeSdkSession(rawArgs) {
     if (!stopped) await stopSession(null);
   } catch (error) {
     if (stopped) return;
+    stopped = true;
+    stopHeartbeat();
     deviceToolApproval.close();
+    abortController.abort();
+    messageQueue.close();
+    await interactions.cancelAll("session_error");
     const rawMessage = String(error?.message || error?.code || "claude_sdk_failed");
     const stderrDetail = typeof sdkStderrTail === "string" ? sdkStderrTail.trim() : "";
     let detailedMessage = stderrDetail && !rawMessage.includes(stderrDetail.slice(0, 80))
@@ -2607,17 +2617,12 @@ export async function runClaudeSdkSession(rawArgs) {
       turn_state: stampedError.turn_state,
       turn_seq: stampedError.turn_seq,
     });
-    stopped = true;
-    stopHeartbeat();
-    abortController.abort();
-    messageQueue.close();
     if (typeof queryRef?.return === "function") {
       await Promise.race([
         queryRef.return().catch(() => {}),
         new Promise((resolve) => setTimeout(resolve, 500)),
       ]);
     }
-    await interactions.cancelAll("session_error");
     await localAgentBridge?.sendEvent({
       type: "session.exited",
       provider: "claude",

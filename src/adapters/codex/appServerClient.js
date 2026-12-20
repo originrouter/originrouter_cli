@@ -25,6 +25,7 @@ const CODEX_MIN_MINOR = 100;
 const CODEX_RPC_TIMEOUT_MS = 30_000;
 export const REMOTE_INTERACTION_DECISION_TIMEOUT_MS = 300_000;
 export const CODEX_APPROVAL_TIMEOUT_MS = 315_000;
+export const CODEX_SERVER_REQUEST_CLOSED = Symbol("codex_server_request_closed");
 const CODEX_ROLLOUT_RUST_LOG = "codex_core::rollout::list=off";
 
 // Stage 8.4: SIGTERM → SIGKILL escalation window. After this many
@@ -696,7 +697,7 @@ export class CodexAppServerClient {
   async handleServerRequest(id, method, params) {
     if (this.serverRequestHandler) {
       const result = await this.serverRequestHandler({ id, method, params });
-      this.respond(id, result ?? {});
+      if (result !== CODEX_SERVER_REQUEST_CLOSED) this.respond(id, result ?? {});
       return;
     }
     if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {

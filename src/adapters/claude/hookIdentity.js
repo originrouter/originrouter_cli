@@ -55,6 +55,19 @@ function digest(value) {
   return createHash("sha256").update(value).digest("hex").slice(0, 32);
 }
 
+function normalizeToolInputForIdentity(toolName, rawInput) {
+  const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+    ? rawInput
+    : {};
+  if (toolName === "AskUserQuestion") {
+    return { questions: Array.isArray(input.questions) ? input.questions : [] };
+  }
+  if (toolName === "ExitPlanMode" || toolName === "exit_plan_mode") {
+    return { plan: typeof input.plan === "string" ? input.plan : "" };
+  }
+  return rawInput ?? {};
+}
+
 /**
  * Stable identity for one permission ask, or null when the payload does not
  * carry enough to tell one ask from another.
@@ -64,8 +77,16 @@ export function permissionRequestIdentity(payload) {
   const promptId = text(payload?.prompt_id) || text(payload?.promptId);
   const toolName = text(payload?.tool_name) || text(payload?.toolName);
   if (!sessionId || !promptId || !toolName) return null;
-  const input = payload?.tool_input ?? payload?.toolInput ?? {};
+  const input = normalizeToolInputForIdentity(toolName, payload?.tool_input ?? payload?.toolInput);
   return `ask:${sessionId}:${promptId}:${toolName}:${digest(canonicalize(input))}`;
+}
+
+export function permissionRequestToolDigest(payload) {
+  const sessionId = text(payload?.session_id) || text(payload?.sessionId);
+  const toolName = text(payload?.tool_name) || text(payload?.toolName);
+  if (!sessionId || !toolName) return null;
+  const input = normalizeToolInputForIdentity(toolName, payload?.tool_input ?? payload?.toolInput);
+  return `tool:${sessionId}:${toolName}:${digest(canonicalize(input))}`;
 }
 
 /**

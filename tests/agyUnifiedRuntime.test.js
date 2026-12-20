@@ -983,3 +983,43 @@ test('multi-chunk PTY repaints and tilde/wrapped file paths do not burn OriginRo
     assert.equal(diffPanel.filePath, '');
   } finally { a.cleanup(); rmSync(home, { recursive: true, force: true }); }
 });
+
+test('AGY preserves blocked inputs while background work is active and cleans them before a fully idle Stop', async () => {
+  const adapter = new AgyAdapter();
+  adapter.sessionId = 'agy-stop-test';
+  adapter.nativeSessionId = 'root';
+  adapter.timeoutMs = 3000;
+  await adapter.openBroker();
+  try {
+    const post = fetch(adapter.hookServer.env.ORIGINROUTER_AGY_HOOK_URL, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + adapter.hookServer.env.ORIGINROUTER_AGY_HOOK_TOKEN },
+      body: JSON.stringify({
+        hookEventName: 'PreToolUse', conversationId: 'root',
+        toolCall: { id: 'read', name: 'read_file' },
+      }),
+    }).then(response => response.json());
+    assert.ok(await adapter.waitFor(() => adapter.hookServer.pending.has('root:read')));
+    adapter.questions.set('question', { id: 'question' });
+    adapter.nativeConfirmation = { id: 'confirmation' };
+    adapter.pendingEvents.length = 0;
+    adapter.onHook({ hookEventName: 'Stop', conversationId: 'root', fullyIdle: false });
+
+    assert.equal(adapter.hookServer.pending.size, 1);
+    assert.equal(adapter.questions.size, 1);
+    assert.equal(adapter.nativeConfirmation.id, 'confirmation');
+    assert.equal(adapter.pendingEvents.some(event => event.type === 'agent.task.complete'), false);
+
+    adapter.onHook({ hookEventName: 'Stop', conversationId: 'root', fullyIdle: true });
+    assert.equal((await post).decision, 'deny');
+    assert.equal(adapter.hookServer.pending.size, 0);
+    assert.equal(adapter.pendingHookTools.size, 0);
+    assert.equal(adapter.questions.size, 0);
+    assert.equal(adapter.nativeConfirmation, null);
+    const settledIds = adapter.pendingEvents
+      .filter(event => event.type === 'agent.permission.resolved')
+      .map(event => event.callId);
+    assert.deepEqual(settledIds, ['confirmation', 'question', 'root:read']);
+    assert.equal(adapter.pendingEvents.at(-1).type, 'agent.task.complete');
+  } finally { adapter.cleanup(); }
+});
