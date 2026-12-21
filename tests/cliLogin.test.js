@@ -117,7 +117,7 @@ test("reconcileServiceAfterLogin auto-installs on interactive TTY when service m
   });
   assert.equal(interactive.action, "installed_and_started");
   assert.deepEqual(interactiveCalls, ["install", "start"]);
-  assert.ok(interactiveLogs.some((line) => /waiting for E2EE approval/.test(line)));
+  assert.ok(interactiveLogs.some((line) => /waiting for device approval .*finish encryption setup/.test(line)));
 
   const nonTtyCalls = [];
   const nonTtyLogs = [];

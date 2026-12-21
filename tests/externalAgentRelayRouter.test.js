@@ -921,3 +921,42 @@ test("encrypted history body replies keep the request ID and requesting device s
     assert.equal(sent[1].options.replySessionId, "pair");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("history navigation replies keep request IDs and device routing on the existing history channel", async t => {
+  const { tmpdir } = await import("node:os");
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "relay-history-navigation-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const transcriptPath = path.join(dir, "native.jsonl");
+  const registry = new ExternalAgentRegistry();
+  const sent = [];
+  const router = new ExternalAgentRelayRouter({
+    registry, relayClient: { send: async (type, payload, options) => sent.push({ type, payload, options }) },
+  });
+  registry.register({ sessionId: "live", agent: "claude", transcriptPath });
+  const request = (requestId, extra) => router.handle({
+    type: "agent.history.request", historyVersion: 2, sessionId: "live", requestId,
+    __originrouterSourceDeviceId: "phone", __originrouterE2eeSessionId: "pair", ...extra,
+  });
+  await request("outline-empty", { outline: {} });
+  assert.equal(sent[0].type, "agent.history.page");
+  assert.equal(sent[0].payload.outline.totalTurns, 0);
+  await fs.writeFile(transcriptPath, [1, 2].map(i => JSON.stringify({
+    type: "user", uuid: "turn-" + i, message: { content: "question " + i },
+  })).join("\n"));
+  await Promise.all([
+    request("outline-1", { outline: {} }),
+    request("jump-1", { aroundMessageId: "claude_turn-1_user_0", aroundIndex: 0, limit: 1 }),
+    request("newer-1", { afterCursor: "1" }),
+  ]);
+  const replies = new Map(sent.map(reply => [reply.payload.requestId, reply]));
+  for (const reply of replies.values()) {
+    assert.equal(reply.type, "agent.history.page");
+    assert.equal(reply.options.replySessionId, "pair");
+    assert.equal(reply.payload.targetDeviceId, "phone");
+  }
+  assert.equal(replies.get("outline-1").payload.outline.totalTurns, 2);
+  assert.equal(replies.get("jump-1").payload.anchorFound, true);
+  assert.equal(replies.get("jump-1").payload.afterCursor, "1");
+  assert.equal(replies.get("newer-1").payload.hasNewer, false);
+  assert.equal(replies.get("newer-1").payload.messages[0].messageId, "claude_turn-2_user_0");
+});

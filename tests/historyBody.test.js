@@ -9,7 +9,8 @@ import { AgyAdapter } from '../src/adapters/agyAdapter.js';
 import { agyTranscriptPath, readAgyConversationHistory } from '../src/adapters/agy/history.js';
 import { readClaudeConversationHistory } from '../src/runtime/claudeConversationHistory.js';
 import { readCodexConversationHistory } from '../src/adapters/codex/jsonlScanner.js';
-import { historyPageBytes, versionedHistory } from '../src/agent/historyBody.js';
+import { buildAnchoredHistoryWindow, buildForwardHistoryPage, buildHistoryOutline,
+  historyItemsBytes, historyPageBytes, isOutlineUserItem, versionedHistory } from '../src/agent/historyBody.js';
 
 function temporary(t) {
   const dir = mkdtempSync(join(tmpdir(), 'history-body-'));
@@ -54,6 +55,130 @@ for (const [name, read, row] of transcriptReaders) {
     }
   });
 }
+
+test('outline filters out items that are not visible user turns and preserves stable entry indices', () => {
+  const user = { role: 'user', text: 'hello' };
+  for (const change of [
+    { event: {} }, { role: 'assistant' }, { commandOutput: true },
+    { text: '  [ Request interrupted by user ] ' }, { text: '  ' },
+  ]) {
+    assert.equal(isOutlineUserItem({ ...user, ...change }), false);
+  }
+  const rows = [
+    { ...user, messageId: 'first', text: '  中文\n 问题 ' },
+    { role: 'event', messageId: 'event' },
+    { ...user, messageId: 'attachment', text: '', attachments: [{ name: 'report.pdf' }] },
+    { ...user, messageId: 'omitted', text: '', omission: {} },
+    { ...user, messageId: 'ref', text: '', bodyRef: {} },
+    { ...user, messageId: 'emoji', text: '中'.repeat(119) + '😀' },
+  ];
+  const resolved = [];
+  const { outline } = buildHistoryOutline(rows, { offset: 1 }, item => {
+    resolved.push(item.messageId);
+    return { ...item, text: 'recovered text' };
+  });
+  assert.equal(outline.totalTurns, 5);
+  assert.deepEqual(outline.items.map(item => [item.turnIndex, item.entryIndex, item.preview]), [
+    [2, 2, ''], [3, 3, 'recovered text'], [4, 4, ''], [5, 5, '中'.repeat(119)],
+  ]);
+  assert.equal(outline.items[0].firstAttachmentName, 'report.pdf');
+  assert.deepEqual(resolved, ['omitted']);
+  assert.equal(buildHistoryOutline(rows, { limit: 1 }).outline.items[0].preview, '中文 问题');
+});
+
+test('outline pages obey the 92 KiB budget and resume at the next turn', () => {
+  const rows = Array.from({ length: 250 }, (_, index) => ({
+    role: 'user', messageId: String(index), text: '中'.repeat(120),
+  }));
+  const first = buildHistoryOutline(rows, {}).outline;
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextOffset, first.items.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.items)) <= historyItemsBytes);
+  const second = buildHistoryOutline(rows, { offset: first.nextOffset }).outline;
+  assert.equal(second.hasMore, false);
+  assert.equal(second.items[0].turnIndex, first.nextOffset + 1);
+  assert.equal(first.items.length + second.items.length, rows.length);
+});
+
+test('anchored and newer pages stay contiguous, prioritize the anchor, and reach live mode', () => {
+  const rows = Array.from({ length: 60 }, (_, index) => ({
+    role: 'user', messageId: String(index), text: 'turn ' + index,
+  }));
+  const around = (aroundMessageId, aroundIndex, limit = 10) =>
+    buildAnchoredHistoryWindow(rows, { aroundMessageId, aroundIndex, limit });
+  const first = around('0', 0);
+  assert.deepEqual(first.messages, rows.slice(0, 10));
+  assert.equal(first.nextCursor, null);
+  assert.equal(first.afterCursor, '10');
+  const middle = around('29', 3);
+  assert.deepEqual(middle.messages, rows.slice(27, 37));
+  assert.equal(middle.anchorMessageId, '29');
+  assert.equal(middle.nextCursor, '27');
+  assert.deepEqual(around('29', 29, 1).messages, rows.slice(29, 30));
+  assert.equal(around('59', 59).windowMode, 'live');
+  assert.equal(middle.anchorFound, true);
+  for (const index of [3, 100]) {
+    assert.deepEqual(around('deleted', index), {
+      historyVersion: 2, anchorFound: false, anchorMessageId: 'deleted', messages: [],
+    });
+  }
+  assert.deepEqual(around(null, 100).messages, rows.slice(-10));
+  let afterCursor = middle.afterCursor;
+  const append = [];
+  while (afterCursor != null) {
+    const page = buildForwardHistoryPage(rows, { afterCursor, limit: 10 });
+    append.push(...page.messages);
+    afterCursor = page.afterCursor;
+    assert.equal(page.hasNewer, afterCursor != null);
+    assert.equal(page.windowMode, afterCursor == null ? 'live' : 'anchored');
+  }
+  assert.deepEqual(append, rows.slice(37));
+  const large = [{ role: 'user', messageId: 'huge', text: '中'.repeat(92000) }, ...rows];
+  const tight = buildAnchoredHistoryWindow(large, { aroundIndex: 0, limit: 10 });
+  assert.equal(tight.messages[0].bodyRef.messageId, 'huge');
+  assert.ok(Buffer.byteLength(JSON.stringify(tight.messages)) <= historyItemsBytes);
+});
+
+for (const [name, read, row] of [
+  ['Claude', readClaudeConversationHistory, text => ({ uuid: 'u', type: 'user', message: { role: 'user', content: text } })],
+  ['Codex', readCodexConversationHistory, text => ({ type: 'event_msg', payload: { type: 'user_message', message: text } })],
+  ['AGY', readAgyConversationHistory, text => ({ step_index: 1, type: 'USER_INPUT', status: 'DONE', content: text })],
+]) {
+  test(name + ' serves outline and regular history for the same transcript snapshot', async t => {
+    const file = join(temporary(t), 'transcript.jsonl');
+    writeFileSync(file, JSON.stringify(row('find me')));
+    const options = { historyVersion: 2 };
+    const [page, { outline }] = await Promise.all([
+      Promise.resolve().then(() => read(file, options)),
+      Promise.resolve().then(() => read(file, { ...options, outline: {} })),
+    ]);
+    const [anchor] = outline.items;
+    assert.equal(anchor.preview, 'find me');
+    assert.equal(anchor.messageId, page.messages[0].messageId);
+    assert.deepEqual(read(file, { ...options, aroundMessageId: anchor.messageId }).messages, page.messages);
+  });
+}
+
+test('AGY outline reads the matching full USER_INPUT record before taking the preview', t => {
+  const home = temporary(t), path = agyTranscriptPath('huge-user', home);
+  mkdirSync(dirname(path), { recursive: true });
+  const fullPath = join(dirname(path), 'transcript_full.jsonl');
+  const row = { step_index: 1, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-12T03:15:23Z' };
+  const head = '<USER_REQUEST>短';
+  const middle = '问😀'.repeat(28000);
+  const tail = '末</USER_REQUEST>';
+  writeFileSync(path, JSON.stringify({ ...row, truncated_fields: ['content'],
+    content: head + '\n<truncated ' + Buffer.byteLength(middle) + ' bytes>\n' + tail }));
+  const read = () => readAgyConversationHistory(path, { historyVersion: 2, outline: {} }).outline.items[0];
+  assert.match(read().preview, /<truncated /);
+  writeFileSync(fullPath, JSON.stringify({ ...row, type: 'PLANNER_RESPONSE', content: head + middle + tail }));
+  assert.match(read().preview, /<truncated /);
+  writeFileSync(fullPath, JSON.stringify({ ...row, content: head + middle + tail }));
+  assert.equal(read().preview, ('短' + middle).slice(0, 120).toWellFormed().replace(/\uFFFD$/, ''));
+  const page = readAgyConversationHistory(path, { historyVersion: 2 });
+  assert.equal(page.messages[0].bodyRef.messageId, read().messageId);
+  assert.match(readAgyConversationHistory(path).messages[0].text, /<truncated /);
+});
 
 test('thumbnails give way to their attachment refs and pages keep a contiguous cursor', () => {
   const item = { messageId: 'a', role: 'assistant', text: 'hello', attachments: [

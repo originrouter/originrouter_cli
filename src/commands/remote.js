@@ -15,7 +15,7 @@ function printRemoteShareStatus(value) {
   console.log(`  port: ${value.port || "-"}`);
   console.log(`  providers: ${(value.providers || []).join(", ") || "none"}`);
   console.log(`  shared models: ${(value.catalog || []).length}`);
-  console.log(`  transport: ${value.e2eePolicy === "required" ? "trusted-device E2EE required" : "not configured"}`);
+  console.log(`  transport: ${value.e2eePolicy === "required" ? "encryption required between trusted devices" : "not configured"}`);
 }
 
 function formatWorkspaceReadinessStatus(status) {

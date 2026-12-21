@@ -31,6 +31,7 @@ import {
   readCodexThreadResumeInfo,
 } from "../adapters/codex/jsonlScanner.js";
 import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
+import { isInitialHistoryRead } from "../agent/historyBody.js";
 import {
   acquireThreadLock,
   releaseThreadLock,
@@ -1852,15 +1853,19 @@ export async function runCodexAppServerSession(rawArgs) {
       const history = readCodexConversationHistory(transcriptPath, {
         beforeCursor: payload.beforeCursor,
         limit: payload.limit,
+        historyVersion: payload.historyVersion,
+        body: payload.body,
+        outline: payload.outline,
+        aroundMessageId: payload.aroundMessageId,
+        aroundIndex: payload.aroundIndex,
+        afterCursor: payload.afterCursor,
       });
-      const transcriptPending = !payload.beforeCursor
+      const transcriptPending = isInitialHistoryRead(payload)
         && !history.hasMore
         && !hasRenderableHistoryMessages(history.messages);
       await send("agent.history.page", {
         requestId: payload.requestId,
-        messages: history.messages,
-        nextCursor: history.nextCursor,
-        hasMore: history.hasMore,
+        ...history,
         ...(transcriptPending ? { transcriptPending: true } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,

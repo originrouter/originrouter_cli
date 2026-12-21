@@ -6,6 +6,7 @@ import { redactAgentActivityText } from "../agent/bridgeProjections.js";
 import { agentUserTurnAt, epochSeconds } from "../agent/agentRailClocks.js";
 import { normalizeAgentWorkspacePath } from "../agent/agentRailKeys.js";
 import { workspaceDisplayPath } from "../persistence/agentCatalog.js";
+import { emptyHistory, isInitialHistoryRead } from "../agent/historyBody.js";
 
 import { readClaudeConversationHistory } from "../runtime/claudeConversationHistory.js";
 import { readCodexConversationHistory } from "../adapters/codex/jsonlScanner.js";
@@ -1487,7 +1488,7 @@ export class ExternalAgentRegistry {
             store: this.attachmentStore, conversationKey: session.conversationId, cwd: session.cwd,
           } } : {}),
         })
-      : { messages: [], nextCursor: null, hasMore: false };
+      : emptyHistory(options);
   }
 
   attachmentConversation(sessionId, { scanTranscript = false } = {}) {
@@ -1523,6 +1524,7 @@ export class ExternalAgentRegistry {
       if (!history.bodyChunk) throw new Error("History body unavailable");
       return history;
     }
+    if (options?.historyVersion === 2 && options.outline) return history;
     // An empty first page is two different facts the App must not confuse:
     // "the transcript exists and holds nothing" (a live session the user has
     // not spoken to yet) and "the transcript is not written yet" (a session
@@ -1532,7 +1534,7 @@ export class ExternalAgentRegistry {
     // for was being written. A live session with an empty page answers
     // "pending" instead, and only a first page: paging back through a
     // conversation that exists is never pending.
-    const initialRead = !options?.beforeCursor;
+    const initialRead = isInitialHistoryRead(options);
     const status = this.publicStatus(session);
     const live = LIVE_STATUSES.has(status) && session.attached !== false;
     const transcriptPending = initialRead

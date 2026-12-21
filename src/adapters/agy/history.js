@@ -1,5 +1,5 @@
-import { versionedHistory } from "../../agent/historyBody.js";
-import { plannerOmission, plannerTextReader } from './plannerText.js';
+import { emptyHistory, versionedHistory } from "../../agent/historyBody.js";
+import { plannerOmission, plannerTextReader, userInputOmission } from './plannerText.js';
 import { agyNativeAttachmentPaths, collectTranscriptAttachments, transcriptAttachmentCacheKey } from "../../attachments/transcriptAttachments.js";
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -13,6 +13,10 @@ export function isAgyCompactInput(text) {
 }
 
 const compactOperationId = (nativeId, step) => `${nativeId}:agy-compact-${step}`;
+
+function userInput(content) {
+  return content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/)?.[1] ?? content;
+}
 
 function compactionStatePath(stateDir, nativeId) {
   return join(stateDir, 'agy-compactions', createHash('sha256').update(nativeId).digest('hex') + '.json');
@@ -85,7 +89,7 @@ export function agyTranscriptRows(text) {
   return rows;
 }
 
-export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '', attachmentContext, transcriptPath, localAttachments } = {}) {
+export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessionId = '', attachmentContext, transcriptPath, localAttachments, includeUserOmissions = false } = {}) {
   const nativeDir = transcriptPath ? join(dirname(dirname(dirname(transcriptPath))), '.user_uploaded') : null;
   const rows = agyTranscriptRows(text);
   const sortedRows = [...rows.values()].sort((a, b) => a.step_index - b.step_index);
@@ -158,8 +162,7 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
     const eventItem = (suffix, event) => items.push({ ...base, id: `${base.id}${suffix}`, role: 'event', event });
     if (row.type === 'USER_INPUT') {
       const content = String(row.content || '');
-      const match = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-      const input = match ? match[1] : content;
+      const input = userInput(content);
       compactStep = isAgyCompactInput(input) ? row.step_index : null;
       if (compactStep !== null) {
         eventItem('', contextCompactionEvent('agy', 'submitted', {
@@ -170,7 +173,9 @@ export function agyTranscriptItems(text, { includeToolStarts = true, nativeSessi
           context: attachmentContext, text: input, messageId: `${nativeSessionId}:${base.id}`, local: localAttachments,
           nativeDir, nativeFiles: attachmentContext ? agyNativeAttachmentPaths(nativeDir, content, row.created_at) : [],
         });
-        items.push({ ...base, role: 'user', text: input, ...(attachments.length ? { attachments } : {}) });
+        const omission = includeUserOmissions ? userInputOmission(row) : null;
+        items.push({ ...base, role: 'user', text: input,
+          ...(attachments.length ? { attachments } : {}), ...(omission ? { omission } : {}) });
       }
     } else if (row.type === 'CHECKPOINT' && row.status === 'DONE' && row.source === 'SYSTEM'
         && String(row.content || '').startsWith('# Resuming from a compaction')) {
@@ -297,7 +302,7 @@ function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs, attachmentConte
   }
   const nativeId = basename(dirname(dirname(dirname(transcriptPath))));
   const items = agyTranscriptItems(readFileSync(transcriptPath, 'utf8'), {
-    nativeSessionId: nativeId, transcriptPath, attachmentContext, localAttachments,
+    nativeSessionId: nativeId, transcriptPath, attachmentContext, localAttachments, includeUserOmissions: true,
   }).map((item, sequence) => compactAgyHistoryItem({
     ...item,
     sequence,
@@ -308,8 +313,8 @@ function parsedAgyHistoryItemsFor(transcriptPath, size, mtimeMs, attachmentConte
   return items;
 }
 
-export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50, historyVersion, body, historyBudget, stateDir, attachmentContext, localAttachments } = {}) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return { messages: [], nextCursor: null, hasMore: false };
+export function readAgyConversationHistory(transcriptPath, { beforeCursor = null, limit = 50, historyVersion, historyBudget, stateDir, attachmentContext, localAttachments, ...options } = {}) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return emptyHistory({ historyVersion, limit, ...options });
   const stat = statSync(transcriptPath);
   if (stat.size > 32 * 1024 * 1024) throw new Error('Antigravity transcript exceeds the local history size limit');
   const all = parsedAgyHistoryItemsFor(transcriptPath, stat.size, stat.mtimeMs, attachmentContext, localAttachments);
@@ -325,6 +330,11 @@ export function readAgyConversationHistory(transcriptPath, { beforeCursor = null
   function resolve(item) {
     if (item.omission) {
       const { omission, ...visible } = item;
+      if (item.role === 'user') {
+        if (historyVersion !== 2) return visible;
+        const raw = reader.read(item.nativeStep, omission);
+        return raw === null ? { ...visible, sourceIncomplete: true } : { ...visible, text: userInput(raw) };
+      }
       const text = reader.read(item.nativeStep, omission);
       return text === null ? { ...visible, sourceIncomplete: true } : { ...visible, text };
     }
@@ -337,7 +347,7 @@ export function readAgyConversationHistory(transcriptPath, { beforeCursor = null
     return item;
   }
   try {
-    if (historyVersion === 2) return versionedHistory(all, end, Math.min(100, Math.max(1, Number(limit) || 50)), body, resolve, historyBudget);
+    if (historyVersion === 2) return versionedHistory(all, end, Math.min(100, Math.max(1, Number(limit) || 50)), options, resolve, historyBudget);
     const minimum = Math.max(0, end - Math.min(100, Math.max(1, Number(limit) || 50)));
     const messages = [];
     let bytes = 0, start = end;

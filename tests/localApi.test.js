@@ -1784,11 +1784,28 @@ try {
     const pageRoute = "/agent/local/sessions/external-claude-1/history?historyVersion=2";
     const v2 = (await getJson(pageRoute)).body;
     assert.equal(v2.historyVersion, 2);
+    for (const params of ["&after=&aroundIndex=", "&after=%20&aroundIndex=%20"]) {
+      const empty = await getJson(pageRoute + params);
+      assert.equal(empty.status, 200);
+      assert.deepEqual(empty.body, v2);
+    }
     const message = v2.messages[1];
     const range = new URLSearchParams({ bodyMessageId: message.messageId, bodyOffset: "0" });
     const chunk = (await getJson(pageRoute + "&" + range)).body.bodyChunk;
     assert.equal(Buffer.from(chunk.data, "base64").toString(), message.text);
     assert.equal(chunk.messageId, message.messageId);
+    const outline = (await getJson(pageRoute + "&outline=true&outlineOffset=0&outlineLimit=1")).body;
+    assert.equal(outline.outline.totalTurns, 1);
+    assert.equal(outline.outline.items[0].preview, "hello from terminal");
+    const anchor = new URLSearchParams({
+      aroundMessageId: outline.outline.items[0].messageId, aroundIndex: "0", limit: "1",
+    });
+    const anchored = (await getJson(pageRoute + "&" + anchor)).body;
+    assert.equal(anchored.anchorFound, true);
+    assert.equal(anchored.hasNewer, true);
+    const newer = (await getJson(pageRoute + "&after=" + anchored.afterCursor)).body;
+    assert.equal(newer.hasNewer, false);
+    assert.deepEqual(newer.messages, [message]);
 
     const localAudit = new LocalAuditStore({ stateDir: home });
     localAudit.appendEvent(

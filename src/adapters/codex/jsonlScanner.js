@@ -1,4 +1,4 @@
-import { versionedHistory } from "../../agent/historyBody.js";
+import { emptyHistory, versionedHistory } from "../../agent/historyBody.js";
 import { collectTranscriptAttachments, transcriptAttachmentCacheKey } from "../../attachments/transcriptAttachments.js";
 import { completeJsonlChunk } from "../../utils/jsonl.js";
 import Database from "better-sqlite3";
@@ -699,8 +699,8 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, loca
   return all;
 }
 
-export function readCodexConversationHistory(path, { beforeCursor, limit = 50, historyVersion, body, historyBudget, attachmentContext, localAttachments } = {}) {
-  if (!path || !existsSync(path)) return { messages: [], nextCursor: null, hasMore: false };
+export function readCodexConversationHistory(path, { beforeCursor, limit = 50, historyVersion, historyBudget, attachmentContext, localAttachments, ...options } = {}) {
+  if (!path || !existsSync(path)) return emptyHistory({ historyVersion, limit, ...options });
   const stat = statSync(path);
   if (stat.size > MAX_HISTORY_TRANSCRIPT_BYTES) {
     throw new Error("Codex transcript exceeds the local history size limit");
@@ -710,7 +710,7 @@ export function readCodexConversationHistory(path, { beforeCursor, limit = 50, h
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
   const pageSize = Math.max(1, Math.min(Number(limit) || 50, 100));
-  if (historyVersion === 2) return versionedHistory(all, end, pageSize, body, undefined, historyBudget);
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, options, undefined, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;

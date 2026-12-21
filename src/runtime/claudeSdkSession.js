@@ -61,6 +61,7 @@ import {
 } from "../local/threadLock.js";
 import { TurnStateTracker, isSessionActivityEvent } from "../local/turnStateTracker.js";
 import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
+import { isInitialHistoryRead } from "../agent/historyBody.js";
 import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import {
@@ -1887,6 +1888,12 @@ export async function runClaudeSdkSession(rawArgs) {
         history = readClaudeConversationHistory(transcriptPath, {
           beforeCursor: payload.beforeCursor,
           limit: payload.limit,
+          historyVersion: payload.historyVersion,
+          body: payload.body,
+          outline: payload.outline,
+          aroundMessageId: payload.aroundMessageId,
+          aroundIndex: payload.aroundIndex,
+          afterCursor: payload.afterCursor,
         });
       } catch (error) {
         await sendAgentEvent({
@@ -1896,14 +1903,12 @@ export async function runClaudeSdkSession(rawArgs) {
           message: error.message,
         });
       }
-      const transcriptPending = !payload.beforeCursor
+      const transcriptPending = isInitialHistoryRead(payload)
         && !history.hasMore
         && !hasRenderableHistoryMessages(history.messages);
       await send("agent.history.page", {
         requestId: payload.requestId,
-        messages: history.messages,
-        nextCursor: history.nextCursor,
-        hasMore: history.hasMore,
+        ...history,
         ...(transcriptPending ? { transcriptPending: true } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,

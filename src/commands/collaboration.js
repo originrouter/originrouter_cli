@@ -318,7 +318,7 @@ export async function deviceDirectory(
           local: false,
           cachedCapabilities,
           unavailableReason: device.trustStatus !== "trusted"
-            ? "E2EE device identity is not trusted"
+            ? "Device encryption identity is not trusted"
             : compatibilityIssue
               ? `${compatibilityIssue}; update the CLI on this device`
               : !device.online && !cachedCapabilities
@@ -685,7 +685,7 @@ export async function interactiveCreatePayload({
                 description: item.local
                   ? "this device"
                   : item.online
-                    ? "online · trusted E2EE device"
+                    ? "online · trusted for encrypted connections"
                     : `offline · will wait for this device · cached ${item.cachedCapabilities?.captured_at || "previously"}`,
                 disabledReason: item.unavailableReason,
                 device: item,

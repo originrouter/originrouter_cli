@@ -1,4 +1,4 @@
-import { versionedHistory } from "../agent/historyBody.js";
+import { emptyHistory, versionedHistory } from "../agent/historyBody.js";
 import { transcriptAttachmentCacheKey } from "../attachments/transcriptAttachments.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -139,10 +139,10 @@ export function claudeTranscriptPathForSession(cwd, sessionId) {
 
 export function readClaudeConversationHistory(
   transcriptPath,
-  { beforeCursor = null, limit = DEFAULT_LIMIT, historyVersion, body, historyBudget, attachmentContext, localAttachments } = {},
+  { beforeCursor = null, limit = DEFAULT_LIMIT, historyVersion, historyBudget, attachmentContext, localAttachments, ...options } = {},
 ) {
   if (!transcriptPath || !existsSync(transcriptPath)) {
-    return { messages: [], nextCursor: null, hasMore: false };
+    return emptyHistory({ historyVersion, limit, ...options });
   }
   const stat = statSync(transcriptPath);
   const size = stat.size;
@@ -154,7 +154,7 @@ export function readClaudeConversationHistory(
   const all = parsedMessagesFor(transcriptPath, size, stat.mtimeMs, attachmentContext, localAttachments);
   const end = cursorIndex(beforeCursor, all.length);
   const pageSize = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || DEFAULT_LIMIT));
-  if (historyVersion === 2) return versionedHistory(all, end, pageSize, body, undefined, historyBudget);
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, options, undefined, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;

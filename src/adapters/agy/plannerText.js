@@ -24,14 +24,23 @@ function remember(omission, text, size, source) {
 }
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-export function plannerOmission(row) {
-  if (row.type !== 'PLANNER_RESPONSE' || row.status !== 'DONE' ||
+function contentOmission(row, type) {
+  if (row.type !== type || row.status !== 'DONE' ||
       !Array.isArray(row.truncated_fields) || !row.truncated_fields.includes('content') ||
       typeof row.content !== 'string') return null;
   const match = /\n<truncated ([1-9]\d{0,8}) bytes>\n/.exec(row.content);
   if (!match) return null;
   return { createdAt: row.created_at, head: row.content.slice(0, match.index), tail: row.content.slice(match.index + match[0].length),
     missing: Number(match[1]) };
+}
+
+export function plannerOmission(row) {
+  return contentOmission(row, 'PLANNER_RESPONSE');
+}
+
+export function userInputOmission(row) {
+  const omission = contentOmission(row, 'USER_INPUT');
+  return omission && { ...omission, type: 'USER_INPUT' };
 }
 
 // Index byte ranges, not the full log or its private tool/thinking fields.
@@ -49,7 +58,7 @@ function fullPlannerIndex(fd, path, stat) {
         const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
         const row = JSON.parse(utf8.decode(line));
         if (Number.isSafeInteger(row.step_index)) {
-          if (row.type === 'PLANNER_RESPONSE' && row.status === 'DONE' &&
+          if (['PLANNER_RESPONSE', 'USER_INPUT'].includes(row.type) && row.status === 'DONE' &&
               !row.truncated_fields?.includes('content')) {
             positions.set(row.step_index, { start, length });
           } else {
@@ -133,7 +142,7 @@ export function plannerTextReader(transcriptPath, nativeId) {
     const line = Buffer.allocUnsafe(range.length);
     if (readSync(fullFd, line, 0, range.length, range.start) !== range.length) return null;
     const row = JSON.parse(utf8.decode(line));
-    if (row.step_index !== step || row.type !== 'PLANNER_RESPONSE' || row.status !== 'DONE' ||
+    if (row.step_index !== step || row.type !== (omission.type ?? 'PLANNER_RESPONSE') || row.status !== 'DONE' ||
         row.truncated_fields?.includes('content') || (omission.createdAt && row.created_at !== omission.createdAt) ||
         typeof row.content !== 'string' || !row.content.isWellFormed()) return null;
     return row.content;
@@ -164,6 +173,7 @@ export function plannerTextReader(transcriptPath, nativeId) {
           return text;
         }
       } catch { /* Missing, concurrently written, or unreadable full transcript. */ }
+      if (omission.type === 'USER_INPUT') return null;
       try {
         const cached = restored.get(omission);
         if (cached?.source === 'sqlite') return cached.text;

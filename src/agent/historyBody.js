@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { stripAttachmentPromptMarkers } from '../attachments/transcriptAttachments.js';
 
 export const historyPageBytes = 96 * 1024;
 // Leave room for the session fields, request correlation and supervisor annotations.
@@ -8,6 +9,151 @@ const encodedSize = item => Buffer.byteLength(JSON.stringify(item));
 const visibleBody = item => ['user', 'assistant'].includes(item.role) &&
   !item.commandOutput && !item.commandName && typeof item.text === 'string';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const messageIdOf = item => item?.messageId ?? item?.id;
+
+function isInterruptMarker(text) {
+  return /^\[\s*request interrupted by user\s*\]$/i.test(text.trim());
+}
+
+export function isOutlineUserItem(item) {
+  const text = String(item?.text ?? '');
+  return item?.role === 'user' && !item.event && !item.commandOutput &&
+    !isInterruptMarker(text) && Boolean(text.trim() || item.attachments?.length || item.omission || item.bodyRef);
+}
+
+function formatOutlinePreview(text) {
+  const trimmed = stripAttachmentPromptMarkers(String(text ?? '')).trim().replace(/\s+/g, ' ');
+  return trimmed.slice(0, 120).replace(/[\uD800-\uDBFF]$/, '').toWellFormed();
+}
+
+export function buildHistoryOutline(all, options, resolve = item => item, budget = historyItemsBytes) {
+  const indices = [];
+  for (const [index, item] of all.entries()) {
+    if (isOutlineUserItem(item) && messageIdOf(item)) indices.push(index);
+  }
+  const offset = Math.max(0, Math.min(indices.length, Math.trunc(Number(options.offset) || 0)));
+  const limit = Math.max(1, Math.min(250, Math.trunc(Number(options.limit) || 250)));
+  const items = [];
+  let used = 2;
+  for (let index = offset; index < indices.length && items.length < limit; index++) {
+    const entryIndex = indices[index];
+    const item = all[entryIndex];
+    const resolved = item.omission ? resolve(item) : item;
+    const attachments = item.attachments ?? [];
+    const anchor = {
+      turnIndex: index + 1,
+      messageId: messageIdOf(item),
+      entryIndex,
+      createdAt: item.createdAt ?? null,
+      preview: formatOutlinePreview(resolved.sourceIncomplete ? item.text : resolved.text),
+      hasAttachments: attachments.length > 0,
+      attachmentCount: attachments.length,
+      firstAttachmentName: attachments[0]?.filename ?? attachments[0]?.name ?? null,
+    };
+    const size = encodedSize(anchor) + (items.length ? 1 : 0);
+    if (used + size > budget) {
+      if (!items.length) throw new Error('History outline record exceeds the page budget');
+      break;
+    }
+    items.push(anchor);
+    used += size;
+  }
+  const next = offset + items.length;
+  const hasMore = next < indices.length;
+  return {
+    historyVersion: 2,
+    outline: { totalTurns: indices.length, offset, hasMore, nextOffset: hasMore ? next : null, items },
+  };
+}
+
+function isAroundRequest(options) {
+  return Boolean(options?.aroundMessageId || options?.aroundIndex != null);
+}
+
+export function isInitialHistoryRead(options) {
+  return !options?.beforeCursor && (options?.historyVersion !== 2 ||
+    (options.afterCursor == null && !options.outline && !options.body && !isAroundRequest(options)));
+}
+
+function navigationPage(all, start, end, messages) {
+  const hasNewer = end < all.length;
+  return {
+    historyVersion: 2,
+    windowMode: hasNewer ? 'anchored' : 'live',
+    messages,
+    nextCursor: start > 0 ? String(start) : null,
+    hasMore: start > 0,
+    afterCursor: hasNewer ? String(end) : null,
+    hasNewer,
+  };
+}
+
+export function buildForwardHistoryPage(all, { afterCursor, limit = 50 }, resolve = item => item, budget = historyItemsBytes) {
+  const cursor = Number(afterCursor);
+  if (!Number.isSafeInteger(cursor) || afterCursor === '') throw new Error('Invalid history after cursor');
+  const start = Math.min(all.length, Math.max(0, cursor));
+  const pageSize = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+  const messages = [];
+  let end = start, used = 2;
+  while (end < all.length && messages.length < pageSize) {
+    const item = projectHistoryItem(resolve(all[end]), budget - 2);
+    const size = encodedSize(item) + (messages.length ? 1 : 0);
+    if (used + size > budget) break;
+    messages.push(item);
+    end++;
+    used += size;
+  }
+  return navigationPage(all, start, end, messages);
+}
+
+export function buildAnchoredHistoryWindow(all, { aroundMessageId, aroundIndex, limit = 50 }, resolve = item => item, budget = historyItemsBytes) {
+  const pageSize = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+  const index = Number.isSafeInteger(aroundIndex) && aroundIndex >= 0 && aroundIndex < all.length
+    ? aroundIndex : -1;
+  const anchor = !aroundMessageId || (index >= 0 && messageIdOf(all[index]) === aroundMessageId)
+    ? index : all.findIndex(item => messageIdOf(item) === aroundMessageId);
+  if (anchor < 0) {
+    if (aroundMessageId) {
+      return { historyVersion: 2, anchorFound: false, anchorMessageId: aroundMessageId, messages: [] };
+    }
+    const page = versionedHistory(all, all.length, pageSize, null, resolve, budget);
+    return { ...page, windowMode: 'live', afterCursor: null, hasNewer: false };
+  }
+
+  const target = projectHistoryItem(resolve(all[anchor]), budget - 2);
+  const messages = [target];
+  let start = anchor, end = anchor + 1, used = encodedSize(target) + 2;
+  function extend(after, quota, maximumBytes) {
+    let bytes = 0;
+    while (quota > 0 && messages.length < pageSize && (after ? end < all.length : start > 0)) {
+      const item = projectHistoryItem(resolve(all[after ? end : start - 1]), budget - 2);
+      const size = encodedSize(item) + 1;
+      if (used + size > budget || bytes + size > maximumBytes) break;
+      if (after) {
+        messages.push(item);
+        end++;
+      } else {
+        messages.unshift(item);
+        start--;
+      }
+      bytes += size;
+      used += size;
+      quota--;
+    }
+  }
+
+  extend(true, Math.ceil(pageSize * 0.65), budget * 0.7);
+  extend(false, pageSize - messages.length, budget);
+  if (start === 0) extend(true, pageSize - messages.length, budget);
+  return { ...navigationPage(all, start, end, messages), anchorFound: true, anchorMessageId: messageIdOf(target) };
+}
+
+export function emptyHistory(options) {
+  if (options?.historyVersion === 2 && (options.outline || isAroundRequest(options) || options.afterCursor != null)) {
+    return versionedHistory([], 0, options.limit ?? 50, options);
+  }
+  return { messages: [], nextCursor: null, hasMore: false };
+}
 
 let cachedBody;
 function bodyBytes(item) {
@@ -47,11 +193,16 @@ export function projectHistoryItem(item, budget = historyItemsBytes) {
   throw new Error('History record metadata exceeds the page budget');
 }
 
-export function versionedHistory(all, end, limit, body, resolve = item => item, budget = historyItemsBytes) {
+export function versionedHistory(all, end, limit, bodyOrOptions, resolve = item => item, budget = historyItemsBytes) {
+  const options = bodyOrOptions?.messageId ? { body: bodyOrOptions } : bodyOrOptions ?? {};
+  const { body, outline, afterCursor } = options;
   if (body) {
     const item = all.find(item => item.messageId === body.messageId);
     return historyBodyChunk(item && resolve(item), body);
   }
+  if (outline) return buildHistoryOutline(all, outline, resolve, budget);
+  if (isAroundRequest(options)) return buildAnchoredHistoryWindow(all, { ...options, limit }, resolve, budget);
+  if (afterCursor != null) return buildForwardHistoryPage(all, { afterCursor, limit }, resolve, budget);
   const messages = [];
   let start = Math.trunc(end), used = 0;
   while (start > 0 && messages.length < limit) {

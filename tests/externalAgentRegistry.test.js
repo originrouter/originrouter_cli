@@ -31,6 +31,10 @@ registry.register({
   deviceId: "device-local",
   deviceName: "MacBook",
 });
+assert.equal(registry.history("claude-local-1", { historyVersion: 2 }).transcriptPending, true);
+const emptyOutline = registry.history("claude-local-1", { historyVersion: 2, outline: {} });
+assert.equal(emptyOutline.transcriptPending, undefined);
+assert.equal(emptyOutline.outline.totalTurns, 0);
 
 const command = registry.enqueueCommand("claude-local-1", {
   type: "agent.message",

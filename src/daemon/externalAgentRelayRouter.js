@@ -280,7 +280,12 @@ export class ExternalAgentRelayRouter {
         history = this.registry.history(sessionId, {
           beforeCursor: payload.beforeCursor,
           limit: payload.limit,
-          historyVersion: payload.historyVersion, body: payload.body,
+          historyVersion: payload.historyVersion,
+          body: payload.body,
+          outline: payload.outline,
+          aroundMessageId: payload.aroundMessageId,
+          aroundIndex: payload.aroundIndex,
+          afterCursor: payload.afterCursor,
         });
       } catch (error) {
         await reply("agent.history.delivery", {

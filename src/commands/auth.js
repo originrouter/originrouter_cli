@@ -189,8 +189,8 @@ export function formatLoginServiceHint({
 export function formatRelayOnlineSummary(relay, { registeredTrustStatus = null } = {}) {
   if (registeredTrustStatus === "pending") {
     return relay?.connected
-      ? "Service: running (connected; approve this device in the OriginRouter App to complete E2EE)"
-      : "Service: running (waiting for E2EE approval in the OriginRouter App)";
+      ? "Service: running (connected; approve this device in the OriginRouter App to finish encryption setup)"
+      : "Service: running (waiting for device approval in the OriginRouter App to finish encryption setup)";
   }
   if (relay?.connected) {
     return "Service: running (online — visible in the OriginRouter App)";
@@ -450,10 +450,10 @@ export async function handleLogin(args, {
     // identity — stays on bearer tokens, which is where it started.
     console.log(`Device:  ${credential.deviceId}`);
     console.log(`Session: ${credential.sessionId}`);
-    console.log(`E2EE key fingerprint: ${e2ee.public_identity.key_id}`);
+    console.log(`Encryption key fingerprint: ${e2ee.public_identity.key_id}`);
     const registrationDetail = registrationError?.message
       || (registrationError?.code ? String(registrationError.code).replaceAll("_", " ") : "server unavailable");
-    console.log(`E2EE:    ${registered
+    console.log(`Device encryption: ${registered
       ? registered.trust_status === "pending"
         ? "waiting for approval in the App"
         : "trusted"

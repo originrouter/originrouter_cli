@@ -1845,15 +1845,25 @@ async function dispatch(ctx, req, res) {
           );
         }
         if (req.method === "GET" && action === "history") {
+          const query = url.searchParams;
+          const after = query.get("after")?.trim();
+          const aroundIndex = query.get("aroundIndex")?.trim();
           return sendOk(
             res,
             ctx.externalAgentRegistry.history(sessionId, {
-              beforeCursor: url.searchParams.get("before"),
-              limit: url.searchParams.get("limit"),
-              historyVersion: Number(url.searchParams.get("historyVersion")),
-              body: url.searchParams.has("bodyMessageId") ? {
-                messageId: url.searchParams.get("bodyMessageId"),
-                sha256: url.searchParams.get("bodySha256"), offset: Number(url.searchParams.get("bodyOffset")),
+              beforeCursor: query.get("before"),
+              afterCursor: after || null,
+              limit: query.get("limit"),
+              historyVersion: Number(query.get("historyVersion")),
+              outline: ["1", "true"].includes(query.get("outline")) ? {
+                offset: Number(query.get("outlineOffset")) || 0,
+                limit: Number(query.get("outlineLimit")) || 250,
+              } : null,
+              aroundMessageId: query.get("aroundMessageId"),
+              aroundIndex: aroundIndex ? Number(aroundIndex) : null,
+              body: query.has("bodyMessageId") ? {
+                messageId: query.get("bodyMessageId"),
+                sha256: query.get("bodySha256"), offset: Number(query.get("bodyOffset")),
               } : null,
               localAttachments: true,
             }),

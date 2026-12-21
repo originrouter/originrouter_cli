@@ -315,7 +315,7 @@ export class CollaborationRuntime {
       );
       if (operation !== "remove" && proposedDeviceId !== this.deviceId && proposedDeviceId !== "local") {
         if (!this.relayClient?.currentPeer) {
-          const error = new Error("The proposed device cannot be verified against the trusted E2EE directory.");
+          const error = new Error("Could not verify the selected device's encryption identity.");
           error.code = "COLLABORATION_TEAM_DEVICE_UNVERIFIED";
           throw error;
         }
