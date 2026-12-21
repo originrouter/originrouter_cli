@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { analyzeRuntimeOperation } from "../runtime/operationRisk.js";
 
 const MAX_LINE_BYTES = 64 * 1024;
 const MAX_RECORDS_PER_READ = 20_000;
+const AUDIT_READ_CACHE_SIZE = 16;
 
 const DESTRUCTIVE_PATTERNS = [
   /(^|[;&|]\s*)rm\s+/i,
@@ -295,6 +297,8 @@ function mergeProjectedRecords(records) {
 }
 
 export class LocalAuditStore {
+  #readCache = new Map();
+
   constructor({
     stateDir = ensureStateDir(),
     now = () => Date.now(),
@@ -504,27 +508,50 @@ export class LocalAuditStore {
   list(sessionId, { category = "", beforeCursor = null, limit = 50 } = {}) {
     const file = this.filePath(sessionId);
     const requestedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
-    if (!existsSync(file)) return { records: [], nextCursor: null, hasMore: false };
     const before = beforeCursor == null || beforeCursor === "" ? Number.POSITIVE_INFINITY : Number(beforeCursor);
-    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
-    const raw = [];
-    for (const line of lines) {
-      try {
-        const record = JSON.parse(line);
-        if (category && record.category !== category) continue;
-        raw.push(record);
-      } catch {}
-    }
-    const projected = mergeProjectedRecords(raw)
+    const raw = this.#readRecords(file);
+    const projected = mergeProjectedRecords(category ? raw.filter((record) => record.category === category) : raw)
       .filter((record) => Number(record.sequence || 0) < before)
       .sort((a, b) => Number(b.sequence || 0) - Number(a.sequence || 0));
-    const records = projected.slice(0, requestedLimit);
+    const records = structuredClone(projected.slice(0, requestedLimit));
     const nextCursor = records.length > 0 ? String(records[records.length - 1].sequence) : null;
     return {
       records,
       nextCursor,
       hasMore: projected.length > records.length,
     };
+  }
+
+  #readRecords(file) {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    const cached = this.#readCache.get(file);
+    this.#readCache.delete(file);
+    if (!stat) return [];
+    if (cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === stat.ino) {
+      this.#readCache.set(file, cached);
+      return cached.records;
+    }
+
+    let text;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+    const records = [];
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line);
+        if (record && typeof record === "object") records.push(record);
+      } catch {}
+    }
+    this.#readCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, records });
+    if (this.#readCache.size > AUDIT_READ_CACHE_SIZE) {
+      this.#readCache.delete(this.#readCache.keys().next().value);
+    }
+    return records;
   }
 
   loadState(sessionId) {

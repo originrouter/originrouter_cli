@@ -132,6 +132,7 @@ export function generateClaudeHookSettings({
   port,
   registerPermissionRequest = true,
   registerElicitation = true,
+  registerHttpPreToolUse = false,
   // Transport override from buildClaudeSettingsOverride(). Written into the
   // same file because `--settings` is Claude Code's flagSettings layer, which
   // outranks every filesystem settings layer. Omitted under --native-config.
@@ -166,6 +167,13 @@ export function generateClaudeHookSettings({
       },
     ],
   };
+
+  if (registerHttpPreToolUse) {
+    hooks.PreToolUse = [{
+      matcher: "*",
+      hooks: [{ type: "http", url: `http://127.0.0.1:${port}/hook/pre-tool-use`, timeout: 5 }],
+    }];
+  }
 
   // Current Claude Code also invokes PermissionRequest while running in
   // `--print`/headless mode. Keep this opt-out only for tests or an explicitly

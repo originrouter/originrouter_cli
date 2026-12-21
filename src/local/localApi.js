@@ -1661,9 +1661,15 @@ async function dispatch(ctx, req, res) {
       } catch (error) { return sendError(res, 400, error.message || "Subagent unavailable"); }
     }
     if (req.method === "GET" && pathname === "/agent/local/events") {
+      const sessionId = url.searchParams.get("sessionId");
+      const after = url.searchParams.get("after");
       return sendOk(res, ctx.externalAgentRegistry.eventsAfter(
-        url.searchParams.get("after"),
-        { includeCollaboration: false },
+        after,
+        {
+          sessionIds: sessionId ? [sessionId] : null,
+          limit: sessionId && after == null ? url.searchParams.get("limit") : null,
+          includeCollaboration: false,
+        },
       ));
     }
     if (req.method === "POST" && pathname === "/agent/local/sessions/register") {
@@ -1855,6 +1861,7 @@ async function dispatch(ctx, req, res) {
               afterCursor: after || null,
               limit: query.get("limit"),
               historyVersion: Number(query.get("historyVersion")),
+              ensureDialogue: query.get("ensureDialogue") === "true",
               outline: ["1", "true"].includes(query.get("outline")) ? {
                 offset: Number(query.get("outlineOffset")) || 0,
                 limit: Number(query.get("outlineLimit")) || 250,

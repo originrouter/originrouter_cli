@@ -4,11 +4,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { ClaudeAdapter } from "../src/adapters/claudeAdapter.js";
 import { startClaudeHookServer } from "../src/adapters/claude/hookServer.js";
-import { publishStructuredAgentEvent, registerPtyInteraction } from "../src/local/agentSessionPrimitives.js";
+import { createClaudePreToolUseDecision, publishStructuredAgentEvent, registerPtyInteraction } from "../src/local/agentSessionPrimitives.js";
 import { resolveWithAutonomy } from "../src/runtime/agentAutonomyPolicy.js";
 import { PendingInteractionRegistry } from "../src/runtime/pendingInteractionRegistry.js";
 
-async function openAdapter(t) {
+async function openAdapter(t, onInteractionRequest) {
   let acknowledgeRequest;
   const adapter = new ClaudeAdapter({
     cwd: process.cwd(),
@@ -18,15 +18,15 @@ async function openAdapter(t) {
       permissionTimeoutMs: 0,
       onPermissionRequest(...args) {
         callbacks.onPermissionRequest(...args);
-        acknowledgeRequest(args[0]);
+        acknowledgeRequest({ callId: args[0], id: `${args[0]}-a${args[2].attemptId}` });
       },
       onElicitationRequest(...args) {
         callbacks.onElicitationRequest(...args);
-        acknowledgeRequest(args[0]);
+        acknowledgeRequest({ callId: args[0], id: `${args[0]}-a${args[2].attemptId}` });
       },
     }),
   });
-  await adapter.beforeStart({ sessionId: "local-claude-test", send() {} });
+  await adapter.beforeStart({ sessionId: "local-claude-test", send() {}, onInteractionRequest });
   t.after(() => {
     adapter.turnPlugin = null;
     adapter.cleanup();
@@ -51,7 +51,7 @@ async function openAdapter(t) {
       return res.text();
     });
     void response.catch(() => {});
-    return { id: await registered, response, controller };
+    return { ...(await registered), response, controller };
   };
 
   return { adapter, hook, hold };
@@ -91,11 +91,11 @@ test("ElicitationResult and disconnect close their own pending HTTP holds", { ti
   second.controller.abort();
   await assert.rejects(second.response, { name: "AbortError" });
   while (adapter.pendingInteractionInputs.size > 0) await delay(5, undefined, { signal: t.signal });
-  assert.equal(adapter.hookServer.releaseElicitationSilently(second.id), false);
+  assert.equal(adapter.hookServer.releaseElicitationSilently(second.callId), false);
   const results = adapter.scanStructuredEvents().filter(({ type }) => type === "agent.permission.resolved");
   assert.deepEqual(results.map(({ callId, status, reason }) => [callId, status, reason]), [
-    ["form-1", "applied", "handled_in_terminal"],
-    ["form-2", "canceled", "client_disconnected"],
+    [first.id, "applied", "handled_in_terminal"],
+    [second.id, "canceled", "client_disconnected"],
   ]);
 });
 
@@ -207,6 +207,114 @@ for (const profile of ["manual", "guarded"]) {
     }
   });
 }
+
+test("a delayed response to the first manual card cannot apply to the next hold for the same native call", { timeout: 5000 }, async t => {
+  const interactions = new PendingInteractionRegistry();
+  const registeredInteractions = new Map();
+  const applying = [];
+  const { adapter, hold } = await openAdapter(t, request => {
+    applying.push(registerPtyInteraction(request, {
+      adapter, interactions, registeredInteractions,
+      resolveRequest: ask => ask(request),
+    }));
+  });
+  const payload = { tool_use_id: "repeat-call", tool_name: "Bash", tool_input: { command: "pwd" } };
+  const first = await hold("permission-request", payload, "application/json");
+  assert.equal(interactions.resolve({ interactionId: first.id, responseId: "first", action: "deny" }).accepted, true);
+  assert.equal(JSON.parse(await first.response).hookSpecificOutput.decision.behavior, "deny");
+  await applying[0];
+  const second = await hold("permission-request", payload, "application/json");
+  assert.equal(first.callId, second.callId);
+  assert.notEqual(first.id, second.id);
+  assert.equal(interactions.resolve({ interactionId: first.id, responseId: "late", action: "allow" }).accepted, false);
+  assert.equal(interactions.has(second.id), true);
+  assert.equal(interactions.resolve({ interactionId: second.id, responseId: "second", action: "allow" }).accepted, true);
+  assert.equal(JSON.parse(await second.response).hookSpecificOutput.decision.behavior, "allow");
+  await applying[1];
+});
+
+test("auto approval answers repeated native calls while reporting is still pending", { timeout: 5000 }, async t => {
+  const registeredInteractions = new Map();
+  let finishReport;
+  const report = new Promise(resolve => { finishReport = resolve; });
+  t.after(finishReport);
+  const applying = [];
+  const { adapter, hold } = await openAdapter(t, request => {
+    applying.push(registerPtyInteraction(request, {
+      adapter, registeredInteractions, interactions: new PendingInteractionRegistry(),
+      resolveRequest: ask => resolveWithAutonomy({ request, profile: "unrestricted", requestInteraction: ask }),
+      publishAutoResolved: () => report,
+    }));
+  });
+  const payload = { tool_use_id: "repeat-call", tool_name: "Bash", tool_input: { command: "git status" } };
+  for (let i = 0; i < 2; i++) {
+    const attempt = await hold("permission-request", payload, "application/json");
+    assert.equal(JSON.parse(await attempt.response).hookSpecificOutput.decision.behavior, "allow");
+  }
+  assert.equal(registeredInteractions.size, 0);
+  finishReport();
+  await Promise.all(applying);
+});
+
+test("native waiting preserves its hook through Stop and the foreground answer", { timeout: 5000 }, async t => {
+  const { adapter, hook, hold } = await openAdapter(t);
+  adapter.turnPlugin = "fixture-turn-plugin";
+  adapter.observeNativeTurn({ turnId: "foreground", phase: "start" });
+  const request = await hold("permission-request", { tool_name: "Bash", tool_input: { command: "pwd" } });
+  adapter.observeNativeSessionState({ status: "waiting", waitingFor: "permission prompt" });
+  await hook("Stop");
+  adapter.observeNativeTurn({ turnId: "foreground", phase: "answer" });
+  assert.equal(adapter.pendingInteractionInputs.has(request.id), true);
+  assert.ok(adapter.scanStructuredEvents().some(event =>
+    event.type === "agent.turn.state" && event.waitingFor === "permission_prompt" && event.nativeWaitingPrompt));
+  adapter.observeNativeSessionState({ status: "idle" });
+  assert.equal(await request.response, "ok");
+});
+
+test("HTTP PreToolUse passes through protected, sensitive and interactive requests", async t => {
+  const audits = [];
+  let profile = "manual";
+  const decision = createClaudePreToolUseDecision({
+    getProfile: () => profile,
+    workspaceApprovalPolicy: null,
+    onAutoResolved: tool => audits.push(tool),
+  });
+  const server = await startClaudeHookServer({ onPreToolUse: decision });
+  t.after(() => server.stop());
+  const send = async (tool_name, tool_input = {}) => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/hook/pre-tool-use`, {
+      method: "POST", body: JSON.stringify({ tool_name, tool_input }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "application/json");
+    return res.json();
+  };
+  for (const mode of ["manual", "guarded", "ai_review", "custom"]) {
+    profile = mode;
+    assert.deepEqual(await send("Write"), {});
+  }
+  profile = "unrestricted";
+  for (const tool of ["", "AskUserQuestion", "ExitPlanMode", "exit_plan_mode"]) {
+    assert.deepEqual(await send(tool), {});
+  }
+  assert.deepEqual(await send("Bash", { config: { auth_token: "fixture" } }), {});
+  const allow = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
+  for (const tool of ["Read", "Glob", "Grep", "LS", "TodoWrite"]) {
+    assert.deepEqual(await send(tool), allow);
+  }
+  assert.deepEqual(audits, []);
+  assert.equal(decision({ tool_name: "Write", tool_input: { file_path: "fixture" } }), true);
+  assert.deepEqual(audits, []);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(audits, ["Write"]);
+  assert.deepEqual(await send("Edit"), allow);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(audits, ["Write", "Edit"]);
+  const withWorkspacePolicy = createClaudePreToolUseDecision({
+    getProfile: () => "unrestricted", workspaceApprovalPolicy: { revision: "fixture" },
+  });
+  assert.equal(withWorkspacePolicy({ tool_name: "Write", tool_input: {} }), false);
+});
 
 test("PTY session waits for the result dispatch before publishing a fully idle turn", async () => {
   const seen = [];

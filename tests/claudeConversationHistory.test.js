@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,40 @@ import { mapClaudeSdkMessage } from "../src/runtime/claudeSdkEvents.js";
 
 const dir = mkdtempSync(join(tmpdir(), "originrouter-history-"));
 const transcript = join(dir, "session.jsonl");
+
+test("the live scanner handles split UTF-8, complete unframed records, truncation, and rotation", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "claude-byte-scan-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "session.jsonl");
+  const record = (text) => JSON.stringify({ type: "user", message: { content: text } });
+  const scanner = new ClaudeJsonlScanner({ transcriptPath: path });
+  const texts = () => scanner.scan().map(event => event.text);
+  const chinese = Buffer.from(record("中文😀"));
+  const split = chinese.indexOf(Buffer.from("中")) + 1;
+  writeFileSync(path, chinese.subarray(0, split));
+  assert.deepEqual(texts(), []);
+  appendFileSync(path, chinese.subarray(split));
+  assert.deepEqual(texts(), ["中文😀"]);
+  const read = t.mock.method(fs, "readSync");
+  const readFile = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(texts(), []);
+    assert.equal(read.mock.callCount(), 0);
+    assert.equal(readFile.mock.callCount(), 0);
+  } finally {
+    read.mock.restore();
+    readFile.mock.restore();
+    syncBuiltinESMExports();
+  }
+  appendFileSync(path, `\r\n${record("second")}\n`);
+  assert.deepEqual(texts(), ["second"]);
+  writeFileSync(path, `${record("truncated")}\n`);
+  assert.deepEqual(texts(), ["truncated"]);
+  renameSync(path, `${path}.old`);
+  writeFileSync(path, `${record("rotated transcript with a larger first record")}\n`);
+  assert.deepEqual(texts(), ["rotated transcript with a larger first record"]);
+});
 const rows = [
   { type: "user", uuid: "u1", timestamp: "2026-07-17T00:00:00Z", message: { content: "one" } },
   { type: "assistant", uuid: "a1", timestamp: "2026-07-17T00:00:01Z", message: { content: [{ type: "text", text: "two" }] } },

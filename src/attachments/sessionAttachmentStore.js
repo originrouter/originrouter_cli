@@ -44,21 +44,27 @@ function insideRealDirectory(directory, file) {
   try { return isWithin(realpathSync(directory), file); } catch { return false; }
 }
 
-export function resolveControlledWorkspacePath(filePath, { cwd, sessionDir, trustedNativeDir } = {}) {
+function resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNativeDir } = {}) {
   if (typeof filePath !== 'string' || !filePath || /[\u0000-\u001f\u007f]/u.test(filePath)) return null;
   try {
     const path = realpathSync(resolve(cwd || '.', filePath));
-    if ([cwd, sessionDir, trustedNativeDir].filter(Boolean).every(root => !insideRealDirectory(root, path))) return null;
-    if (sessionDir && insideRealDirectory(sessionDir, path) && !/^att_[a-zA-Z0-9_-]+_/.test(basename(path))) return null;
+    const inSession = Boolean(sessionDir && insideRealDirectory(sessionDir, path));
+    const inNative = Boolean(trustedNativeDir && insideRealDirectory(trustedNativeDir, path));
+    if (!inSession && !inNative && !(cwd && insideRealDirectory(cwd, path))) return null;
+    if (inSession && !/^att_[a-zA-Z0-9_-]+_/.test(basename(path))) return null;
     const components = path.toLowerCase().split(sep);
-    if (sessionDir && insideRealDirectory(resolve(sessionDir, '..'), path) && !insideRealDirectory(sessionDir, path)) return null;
+    if (sessionDir && !inSession && insideRealDirectory(resolve(sessionDir, '..'), path)) return null;
     if (components.some(part => ['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.git', '.gemini', '.claude', '.codex',
       '.originrouter', '.docker', '.pki', '.password-store', 'keychains'].includes(part))
-        && ![sessionDir, trustedNativeDir].filter(Boolean).some(root => insideRealDirectory(root, path))) return null;
+        && !inSession && !inNative) return null;
     if (/^(?:\.env(?:\.|$)|\.npmrc$|\.netrc$|id_(?:rsa|ed25519|ecdsa)(?:\.|$))/i.test(basename(path))) return null;
     const stat = statSync(path);
-    return stat.isFile() && stat.size <= MAX_ATTACHMENT_BYTES ? path : null;
+    return stat.isFile() && stat.size <= MAX_ATTACHMENT_BYTES ? { path, stat, inSession } : null;
   } catch { return null; }
+}
+
+export function resolveControlledWorkspacePath(filePath, scope) {
+  return resolveControlledWorkspaceFile(filePath, scope)?.path ?? null;
 }
 
 function privateDirectory(path) {
@@ -89,8 +95,12 @@ function safeRmSync(target, { recursive = false } = {}) {
 }
 
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
+const manifestCacheLimit = 32;
+const sourceKey = ({ path, mtimeMs, size }) => `${path}\0${mtimeMs}\0${size}`;
 
 export class SessionAttachmentStore {
+  #manifestCache = new Map();
+
   constructor(stateDir) {
     let directory = resolve(stateDir);
     try { directory = realpathSync(directory); } catch {}
@@ -109,15 +119,42 @@ export class SessionAttachmentStore {
   }
 
   #read(dir) {
+    const cached = this.#manifestCache.get(dir);
+    this.#manifestCache.delete(dir);
+    const manifestPath = join(dir, 'manifest.json');
     try {
-      if (!lstatSync(this.root).isDirectory() || !lstatSync(dir).isDirectory()) return {};
-      const fd = openSync(join(dir, 'manifest.json'), constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-      try { return JSON.parse(readFileSync(fd, 'utf8')).attachments || {}; }
-      finally { closeSync(fd); }
+      if (!lstatSync(this.root).isDirectory() || !lstatSync(dir).isDirectory()) return null;
+      const stat = lstatSync(manifestPath);
+      if (!stat.isFile()) throw new Error('invalid_attachment_manifest');
+      if (cached?.ino === stat.ino && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        this.#manifestCache.set(dir, cached);
+        return cached;
+      }
+      const fd = openSync(manifestPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      try {
+        const opened = fstatSync(fd);
+        const entries = JSON.parse(readFileSync(fd, 'utf8')).attachments || {};
+        return this.#rememberManifest(dir, opened, entries);
+      } finally { closeSync(fd); }
     } catch (error) {
-      if (error.code === 'ENOENT') return {};
+      if (error.code === 'ENOENT') return null;
       throw error;
     }
+  }
+
+  #rememberManifest(dir, { ino, mtimeMs, size }, entries) {
+    const byLocalPath = new Map();
+    const bySource = new Map();
+    for (const item of Object.values(entries)) {
+      byLocalPath.set(item.localPath, item);
+      if (item.source?.path) bySource.set(sourceKey(item.source), item);
+    }
+    const manifest = { ino, mtimeMs, size, entries, byLocalPath, bySource };
+    this.#manifestCache.set(dir, manifest);
+    if (this.#manifestCache.size > manifestCacheLimit) {
+      this.#manifestCache.delete(this.#manifestCache.keys().next().value);
+    }
+    return manifest;
   }
 
   #update(dir, mutate) {
@@ -136,10 +173,12 @@ export class SessionAttachmentStore {
     }
     const temp = join(dir, `.manifest-${randomUUID()}.tmp`);
     try {
-      const entries = this.#read(dir);
+      const entries = { ...this.#read(dir)?.entries };
       const result = mutate(entries);
       writeFileSync(temp, JSON.stringify({ version: 1, attachments: entries }), { flag: 'wx', mode: 0o600 });
+      const stat = lstatSync(temp);
       renameSync(temp, join(dir, 'manifest.json'));
+      this.#rememberManifest(dir, stat, entries);
       return result;
     } finally {
       rmSync(temp, { force: true });
@@ -169,15 +208,17 @@ export class SessionAttachmentStore {
     return this.#update(dir, entries => {
       const existing = entries[attachmentId];
       if (existing && existing.ref.sha256 !== ref.sha256) throw new Error('attachment_id_conflict');
-      if (existing) return existing;
+      const source = options.sourceFile;
+      if (existing) return source ? entries[attachmentId] = { ...existing, source } : existing;
+      const item = { ref, localPath, ...(source ? { source } : {}) };
       try {
         commit(localPath);
-        return entries[attachmentId] = { ref, localPath };
+        return entries[attachmentId] = item;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
         // A process can exit after staging the file and before publishing its manifest.
         if (!statSync(localPath).isFile() || sha256(readFileSync(localPath)) !== ref.sha256) throw error;
-        return entries[attachmentId] = { ref, localPath };
+        return entries[attachmentId] = item;
       }
     });
   }
@@ -233,36 +274,48 @@ export class SessionAttachmentStore {
     }
   }
 
-  registerLocalFile({ conversationKey, filePath, cwd, source = 'tui', messageId, mime, name, trustedNativeDir, skipHashes }) {
+  registerLocalFile({ conversationKey, filePath, cwd, source = 'tui', messageId, mime, resolveMime, name, trustedNativeDir, skipHashes }) {
     const sessionDir = this.sessionDir(conversationKey);
-    const path = resolveControlledWorkspacePath(filePath, { cwd, sessionDir, trustedNativeDir });
-    if (!path) return null;
-    const existing = this.listAttachments(conversationKey).find(item => item.localPath === path);
-    if (existing) return existing;
-    if (insideRealDirectory(sessionDir, path)) return null;
+    const file = resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNativeDir });
+    if (!file) return null;
+    const { path, stat, inSession } = file;
+    const manifest = this.#read(sessionDir);
+    const existing = manifest?.byLocalPath.get(path) ||
+      manifest?.bySource.get(sourceKey({ path, mtimeMs: stat.mtimeMs, size: stat.size }));
+    if (existing) return skipHashes?.has(existing.ref.sha256) ? null : existing;
+    if (inSession) return null;
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
     let bytes;
+    let sourceFile;
     try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_ATTACHMENT_BYTES) return null;
+      const before = fstatSync(fd);
+      if (!before.isFile() || before.size > MAX_ATTACHMENT_BYTES) return null;
       bytes = readFileSync(fd);
+      const after = fstatSync(fd);
+      if (bytes.length > MAX_ATTACHMENT_BYTES) return null;
+      if (before.mtimeMs === after.mtimeMs && before.size === after.size && after.size === bytes.length) {
+        sourceFile = { path, mtimeMs: after.mtimeMs, size: after.size };
+      }
     } finally { closeSync(fd); }
     const hash = sha256(bytes);
     if (skipHashes?.has(hash)) return null;
-    return this.stageBuffer({
-      conversationKey, source, messageId, name: name || basename(path), mime, buffer: bytes,
+    const dir = this.ensureSessionDir(conversationKey);
+    const mode = process.platform === 'win32' ? 0o600 : 0o400;
+    return this.#stage(dir, {
+      source, sourceFile, messageId, name: name || basename(path), mime: mime ?? resolveMime?.(path),
       attachmentId: `att_${sha256(`${messageId || ''}\0${hash}`).slice(0, 32)}`,
-    });
+    }, { header: bytes, size: bytes.length, hash },
+    target => writeFileSync(target, bytes, { flag: 'wx', mode }));
   }
 
   listAttachments(conversationKey) {
-    return Object.values(this.#read(this.sessionDir(conversationKey)));
+    return Object.values(this.#read(this.sessionDir(conversationKey))?.entries ?? {});
   }
 
   getAttachment(conversationKey, attachmentId) {
     if (!ATTACHMENT_ID.test(attachmentId)) return null;
     const dir = this.sessionDir(conversationKey);
-    const item = this.#read(dir)[attachmentId];
+    const item = this.#read(dir)?.entries[attachmentId];
     if (!item || resolveControlledWorkspacePath(item.localPath, { sessionDir: dir }) !== item.localPath) return null;
     try { const now = new Date(); utimesSync(dir, now, now); } catch {}
     return item;
@@ -276,8 +329,7 @@ export class SessionAttachmentStore {
     return this.#update(this.sessionDir(conversationKey), entries => {
       const item = entries[attachmentId];
       if (!item) throw new Error('attachment_not_found');
-      item.ref = { ...item.ref, transport: 'oss-e2ee', oss, encoding };
-      return item;
+      return entries[attachmentId] = { ...item, ref: { ...item.ref, transport: 'oss-e2ee', oss, encoding } };
     });
   }
 
@@ -285,13 +337,15 @@ export class SessionAttachmentStore {
     if (!messageId) return;
     this.#update(this.sessionDir(conversationKey), entries => {
       const item = entries[attachmentId];
-      if (item && !item.ref.messageId) item.ref.messageId = messageId;
+      if (item && !item.ref.messageId) entries[attachmentId] = { ...item, ref: { ...item.ref, messageId } };
     });
   }
 
   deleteConversationAttachments(conversationKey) {
     if (!conversationKey) return;
-    safeRmSync(this.sessionDir(conversationKey), { recursive: true });
+    const dir = this.sessionDir(conversationKey);
+    this.#manifestCache.delete(dir);
+    safeRmSync(dir, { recursive: true });
   }
 }
 

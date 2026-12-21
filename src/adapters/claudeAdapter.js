@@ -37,6 +37,7 @@ const CLAUDE_NATIVE_MODES = Object.freeze([
   { id: "dontAsk", label: "Don't ask" },
   { id: "bypassPermissions", label: "Bypass permissions" },
 ]);
+const CLAUDE_HTTP_PRE_TOOL_USE_VERSION = "2.1.296";
 
 // Claude Code exposes --permission-mode only at process start. Interactive
 // sessions can still cycle the modes through Shift+Tab. OriginRouter drives
@@ -157,6 +158,13 @@ function safeText(value, maxLength = 512) {
 // The terminal writes its words with cursor jumps between them, so the text
 // that reaches us has no spaces in it: "seteffortleveltomax". Every match
 // below is made against the squashed text.
+function claudeHookInteractionId(callId, attemptId) {
+  if (attemptId == null) return callId;
+  const suffix = `-a${attemptId}`;
+  const base = String(callId).replace(/[^A-Za-z0-9_-]/g, "_");
+  return base.slice(0, Math.min(170, 191 - suffix.length)) + suffix;
+}
+
 function squashTerminalText(value) {
   return cleanTerminalText(value).replace(/\s+/g, "");
 }
@@ -444,7 +452,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     // server and event mapper never see sessionId; we enrich here.
     this.sessionId = null;
     this.pendingInteractionInputs = new Map();
-    // Ask identity -> callId. `pendingInteractionInputs` is keyed by call id,
+    // Ask identity -> interactionId. `pendingInteractionInputs` is keyed by interaction id,
     // which is what the App sends back when a card is answered; this index is
     // what lets a `PostToolUse` / `PermissionDenied` find that same request
     // again. Claude Code only puts `tool_use_id` on the outcome events, never
@@ -959,7 +967,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     return args.includes("-p") || args.includes("--print");
   }
 
-  async beforeStart({ sessionId, send, onEventsReady, attachmentContext }) {
+  async beforeStart({ sessionId, send, onEventsReady, onInteractionRequest, onPreToolUse, attachmentContext }) {
     if (this.deviceMcpConfig) {
       const directory = join(getStateDir(), "tmp", "claude-mcp");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -973,10 +981,26 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.attachmentContext = attachmentContext;
     this.scanner.attachmentContext = attachmentContext;
     this.onEventsReady = onEventsReady;
+    const dispatchInteraction = (interaction, callId, attemptId) => {
+      const request = attemptId == null ? interaction : { ...interaction, callId, attemptId };
+      if (typeof onInteractionRequest === "function") {
+        onInteractionRequest(request);
+      } else {
+        this.pendingEvents.push(request);
+      }
+      this.onEventsReady?.();
+    };
     this.sessionId = sessionId ?? null;
+    const useTurnPlugin = onEventsReady && !this.isNonInteractive(this.args);
+    const version = useTurnPlugin || onPreToolUse ? await runCapture("claude", ["--version"]) : null;
+    const revision = version?.ok ? version.output?.split(/\s+/)[0] : null;
+    const registerHttpPreToolUse = typeof onPreToolUse === "function" && Boolean(revision) &&
+      [0, 1].includes(compareSemver(revision, CLAUDE_HTTP_PRE_TOOL_USE_VERSION));
     this.startedAt = Date.now();
     this.scanner = new ClaudeJsonlScanner({ transcriptPath: null, startedAt: this.startedAt });
+    this.scanner.attachmentContext = attachmentContext;
     this.hookServer = await this.hookServerFactory({
+      onPreToolUse: registerHttpPreToolUse ? onPreToolUse : undefined,
       // How long the hook server may hold a permission open before answering
       // Claude Code with a timeout. Derived from the same config value that
       // stamps the interaction's own deadline, plus the grace in between, so
@@ -1017,14 +1041,16 @@ export class ClaudeAdapter extends TerminalAdapter {
         this.onEventsReady?.();
       },
       onPermissionRequest: (callId, event, meta = {}) => {
+        const interactionId = claudeHookInteractionId(callId, meta.attemptId);
         this.observeMode(event.permissionMode);
         // Stage 8.9: dual-emit. Legacy event first (the relay and
         // downstream consumers expect it); then the new
         // agent.interaction.requested envelope for the App card
         // model. The hook server itself never sees sessionId; the
         // adapter enriches from this.sessionId captured above.
-        this.pendingEvents.push(event);
-        this.pendingInteractionInputs.set(callId, {
+        this.pendingEvents.push({ ...event, callId: interactionId });
+        this.pendingInteractionInputs.set(interactionId, {
+          callId,
           kind: "permission",
           tool: event.tool,
           input: event.input && typeof event.input === "object" ? event.input : {},
@@ -1034,8 +1060,9 @@ export class ClaudeAdapter extends TerminalAdapter {
           identity: meta.identity || null,
           toolDigest: meta.toolDigest || null,
           promptId: meta.promptId || this.promptId || null,
+          attemptId: meta.attemptId,
         });
-        if (meta.identity) this.pendingInteractionIdsByIdentity.set(meta.identity, callId);
+        if (meta.identity) this.pendingInteractionIdsByIdentity.set(meta.identity, interactionId);
         if (this.sessionId == null) return;
         try {
           const interaction = event.tool === "AskUserQuestion"
@@ -1043,7 +1070,7 @@ export class ClaudeAdapter extends TerminalAdapter {
                 provider: "claude",
                 runtime: "claude-pty",
                 sessionId: this.sessionId,
-                interactionId: callId,
+                interactionId,
                 source: INTERACTION_SOURCES.HOOK,
                 kind: INTERACTION_KINDS.QUESTIONS,
                 title: "Claude has questions",
@@ -1056,7 +1083,7 @@ export class ClaudeAdapter extends TerminalAdapter {
                   provider: "claude",
                   runtime: "claude-pty",
                   sessionId: this.sessionId,
-                  interactionId: callId,
+                  interactionId,
                   source: INTERACTION_SOURCES.HOOK,
                   kind: INTERACTION_KINDS.CONFIRM,
                   title: "Implement this plan?",
@@ -1068,14 +1095,14 @@ export class ClaudeAdapter extends TerminalAdapter {
                   },
                   expiresAt: claudeInteractionExpiresAt(),
                 })
-              : permissionEventToInteraction(event, {
+              : permissionEventToInteraction({ ...event, callId: interactionId }, {
                   source: INTERACTION_SOURCES.HOOK,
                   runtime: "claude-pty",
                   sessionId: this.sessionId,
                   createdAt: Date.now(),
                   expiresAt: claudeInteractionExpiresAt(),
                 });
-          this.pendingEvents.push(interaction);
+          dispatchInteraction(interaction, callId, meta.attemptId);
         } catch (err) {
           // Defensive: the helper only throws on shape-invalid
           // input. Don't crash the session; legacy event is
@@ -1084,7 +1111,8 @@ export class ClaudeAdapter extends TerminalAdapter {
         }
       },
       onPermissionTimeout: (callId, event, meta = {}) => {
-        this.forgetPendingInteraction(callId);
+        const interactionId = claudeHookInteractionId(callId, meta.attemptId);
+        this.forgetPendingInteraction(interactionId);
         // The hook server's hold ended without a remote decision — either its
         // timer fired or every client waiting for the answer hung up. Tell the
         // front end explicitly so it can show why rather than waiting for an
@@ -1092,21 +1120,24 @@ export class ClaudeAdapter extends TerminalAdapter {
         this.pendingEvents.push({
           type: "agent.permission.resolved",
           provider: "claude",
-          callId,
+          callId: interactionId,
           decision: "denied",
           reason: meta.reason || "timeout",
           status: meta.reason === "client_disconnected" ? "canceled" : "expired",
         });
         this.onEventsReady?.();
       },
-      onElicitationRequest: (interactionId, event) => {
+      onElicitationRequest: (callId, event, meta = {}) => {
+        const interactionId = claudeHookInteractionId(callId, meta.attemptId);
         this.pendingInteractionInputs.set(interactionId, {
+          callId,
           kind: "elicitation",
           mode: event.mode,
           serverName: event.serverName || "",
           promptId: this.promptId || null,
+          attemptId: meta.attemptId,
         });
-        this.pendingEvents.push(buildInteractionRequest({
+        dispatchInteraction(buildInteractionRequest({
           provider: "claude",
           runtime: "claude-pty",
           sessionId: this.sessionId,
@@ -1120,9 +1151,10 @@ export class ClaudeAdapter extends TerminalAdapter {
             : { schema: event.requestedSchema, server_name: event.serverName },
           containsSecret: schemaContainsSecret(event.requestedSchema),
           expiresAt: claudeInteractionExpiresAt(),
-        }));
+        }), callId, meta.attemptId);
       },
-      onElicitationTimeout: (interactionId, _event, meta = {}) => {
+      onElicitationTimeout: (callId, _event, meta = {}) => {
+        const interactionId = claudeHookInteractionId(callId, meta.attemptId);
         this.forgetPendingInteraction(interactionId);
         this.pendingEvents.push({
           type: "agent.permission.resolved",
@@ -1130,7 +1162,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           callId: interactionId,
           decision: "denied",
           reason: meta.reason || "timeout",
-          status: meta.reason === "client_disconnected" ? "canceled" : "expired",
+          status: ["client_disconnected", "redelivered"].includes(meta.reason) ? "canceled" : "expired",
         });
         this.onEventsReady?.();
       },
@@ -1146,12 +1178,14 @@ export class ClaudeAdapter extends TerminalAdapter {
         ) {
           const interactionId = this.findTerminalPermission(payload);
           if (interactionId) {
+            const { callId = interactionId, attemptId } = this.pendingInteractionInputs.get(interactionId);
             const accepted = hookEvent !== "PermissionDenied";
             if (this.hookServer?.releasePermissionSilently) {
-              this.hookServer.releasePermissionSilently(interactionId);
+              this.hookServer.releasePermissionSilently(callId, { attemptId });
             } else {
               this.hookServer?.resolvePermission({
-                callId: interactionId,
+                callId,
+                ...(attemptId != null ? { attemptId } : {}),
                 decision: accepted ? "approved" : "denied",
                 reason: "handled_in_terminal",
               });
@@ -1163,10 +1197,12 @@ export class ClaudeAdapter extends TerminalAdapter {
           const serverName = safeText(payload.mcp_server_name || payload.serverName, 191);
           const interactionId = this.pendingInteractionInputs.get(rawId)?.kind === "elicitation"
             ? rawId
-            : this.findUniquePendingInteraction((entry) =>
+            : this.findUniquePendingInteraction((entry) => entry.kind === "elicitation" && entry.callId === rawId)
+              || this.findUniquePendingInteraction((entry) =>
                 entry.kind === "elicitation" && (!serverName || entry.serverName === serverName));
           if (interactionId) {
-            this.hookServer?.releaseElicitationSilently?.(interactionId);
+            const { callId = interactionId, attemptId } = this.pendingInteractionInputs.get(interactionId);
+            this.hookServer?.releaseElicitationSilently?.(callId, { attemptId });
             this.recordTerminalInteraction(interactionId, safeText(payload.action, 32).toLowerCase() === "accept");
           }
         }
@@ -1211,6 +1247,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.authoritativeTurnState = "running";
         } else if (hookEvent === "Stop") {
           if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
+          if (this.nativeSessionState === "waiting") return;
           const hasExplicitBg = Array.isArray(payload.background_tasks);
           // Match Claude Code's own `session.state` definition: background agents
           // and workflows keep the session active; background shells/monitors alone
@@ -1263,6 +1300,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       port: this.hookServer.port,
       registerPermissionRequest: true,
       registerElicitation: true,
+      registerHttpPreToolUse,
       settingsOverride: this.settingsOverride,
       allowDeviceToolsMcp: this.supportsDeviceTools,
       // Same value the hook server was started with above. Read again rather
@@ -1274,11 +1312,9 @@ export class ClaudeAdapter extends TerminalAdapter {
         agentInteractionTimeoutMsFromConfig(readConfig()),
       ),
     });
-    if (onEventsReady && !this.isNonInteractive(this.args)) {
+    if (useTurnPlugin) {
       this.screen = new NativeTerminalScreen(null, process.stdout.columns || 100, process.stdout.rows || 30);
-      const version = await runCapture("claude", ["--version"]);
-      const revision = version.output?.split(/\s+/)[0];
-      if (version.ok && [0, 1].includes(compareSemver(revision, "2.1.287"))) {
+      if (revision && [0, 1].includes(compareSemver(revision, "2.1.287"))) {
         // The TUI generates type files inside --plugin-dir. Installed npm
         // packages may be read-only and shared by multiple concurrent runs.
         let directory;
@@ -1322,7 +1358,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.childPid = pid;
   }
 
-  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false } = {}) {
+  publishAuthoritativeTurnState(nextState, source, { emitTaskStart = false, nativeWaitingPrompt = false } = {}) {
     if (!["running", "idle", "waiting_approval", "waiting_input"].includes(nextState)) return;
     if (nextState === this.authoritativeTurnState) return;
     this.authoritativeTurnState = nextState;
@@ -1331,6 +1367,10 @@ export class ClaudeAdapter extends TerminalAdapter {
     } else {
       this.pendingEvents.push({
         type: "agent.turn.state", provider: "claude", state: nextState, source,
+        ...(nativeWaitingPrompt ? {
+          waitingFor: "permission_prompt", nativeWaitingPrompt: true,
+          hasPendingInteraction: this.pendingInteractionInputs.size > 0,
+        } : {}),
         ...(nextState === "idle" ? { clearInteractions: true } : {}),
       });
     }
@@ -1359,7 +1399,9 @@ export class ClaudeAdapter extends TerminalAdapter {
       const target = safeText(waitingFor, 64).toLowerCase() === "permission prompt"
         ? "waiting_approval"
         : "waiting_input";
-      this.publishAuthoritativeTurnState(target, "claude_session_state");
+      this.publishAuthoritativeTurnState(target, "claude_session_state", {
+        nativeWaitingPrompt: target === "waiting_approval",
+      });
       return;
     }
     // `idle`: Claude Code itself confirms neither a turn nor a background agent is running.
@@ -1390,6 +1432,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     const type = { aborted: "agent.task.aborted", answer: "agent.task.complete",
       refusal: "agent.task.failed", error: "agent.task.failed" }[phase];
     if (typeof type !== "string") return;
+    if (phase === "answer" && this.nativeSessionState === "waiting") return;
     this.nativeTurnId = null;
     if (phase === "answer" && (this.activeBackgroundTasks > 0 || this.runningSubagents.size > 0)) {
       // The foreground answer paused while background subagents/tasks are still
@@ -1430,7 +1473,7 @@ export class ClaudeAdapter extends TerminalAdapter {
     if (!this.taskActive) return;
     // If Claude's own live `session.state` hook explicitly says `busy`, do not
     // let an older or asynchronous session file snapshot force idle.
-    if (this.nativeSessionState === "busy") return;
+    if (this.nativeSessionState === "busy" || this.nativeSessionState === "waiting") return;
     // Allow the native completion to report the outcome first. An older
     // idle snapshot (including the initial one) cannot close a newer turn.
     if (record.status !== "idle" ||
@@ -1491,6 +1534,9 @@ export class ClaudeAdapter extends TerminalAdapter {
   findTerminalPermission(payload) {
     const nativeId = safeText(payload.tool_use_id || payload.toolUseId, 191);
     if (this.pendingInteractionInputs.has(nativeId)) return nativeId;
+    const nativeMatch = nativeId && this.findUniquePendingInteraction((entry) =>
+      entry.kind === "permission" && entry.callId === nativeId);
+    if (nativeMatch) return nativeMatch;
     const exactId = this.pendingInteractionIdsByIdentity.get(permissionRequestIdentity(payload));
     if (exactId) return exactId;
     const tool = safeText(payload.tool_name || payload.toolName, 191);
@@ -1503,12 +1549,12 @@ export class ClaudeAdapter extends TerminalAdapter {
       entry.kind === "permission" && entry.tool === tool);
   }
 
-  recordTerminalInteraction(callId, accepted) {
-    this.forgetPendingInteraction(callId);
+  recordTerminalInteraction(interactionId, accepted) {
+    this.forgetPendingInteraction(interactionId);
     this.pendingEvents.push({
       type: "agent.permission.resolved",
       provider: "claude",
-      callId,
+      callId: interactionId,
       decision: accepted ? "approved" : "denied",
       status: accepted ? "applied" : "canceled",
       reason: "handled_in_terminal",
@@ -1520,19 +1566,24 @@ export class ClaudeAdapter extends TerminalAdapter {
   cancelPendingInteractions({ reason = "turn_ended", promptIdNotEqual = null } = {}) {
     const matchesPrompt = (promptId) => !promptIdNotEqual || (promptId && promptId !== promptIdNotEqual);
     const released = this.hookServer?.cancelAllSilently?.({
-      predicate: ({ callId, entry }) => matchesPrompt(this.pendingInteractionInputs.get(callId)?.promptId || entry.promptId),
+      reason,
+      predicate: ({ callId, entry }) => matchesPrompt(
+        this.pendingInteractionInputs.get(claudeHookInteractionId(callId, entry.attemptId))?.promptId || entry.promptId,
+      ),
     }) || [];
-    const releasedIds = new Set(released.map(({ callId }) => callId));
+    const releasedIds = new Set(released.map(({ callId, attemptId }) => claudeHookInteractionId(callId, attemptId)));
     let canceled = false;
-    for (const [callId, entry] of this.pendingInteractionInputs) {
-      if (!releasedIds.has(callId)) {
+    for (const [interactionId, entry] of this.pendingInteractionInputs) {
+      if (!releasedIds.has(interactionId)) {
         if (!matchesPrompt(entry.promptId)) continue;
-        if (entry.kind === "elicitation") this.hookServer?.releaseElicitationSilently?.(callId);
-        else this.hookServer?.releasePermissionSilently?.(callId);
+        const callId = entry.callId || interactionId;
+        const release = { attemptId: entry.attemptId, reason };
+        if (entry.kind === "elicitation") this.hookServer?.releaseElicitationSilently?.(callId, release);
+        else this.hookServer?.releasePermissionSilently?.(callId, release);
       }
-      this.forgetPendingInteraction(callId);
+      this.forgetPendingInteraction(interactionId);
       this.pendingEvents.push({
-        type: "agent.permission.resolved", provider: "claude", callId,
+        type: "agent.permission.resolved", provider: "claude", callId: interactionId,
         decision: "denied", status: "canceled", reason,
       });
       canceled = true;
@@ -1542,16 +1593,18 @@ export class ClaudeAdapter extends TerminalAdapter {
 
   // Both pending indexes have to move together, or a resolved call id would
   // leave a dangling identity that a later `PostToolUse` could resolve again.
-  forgetPendingInteraction(callId) {
-    const pending = this.pendingInteractionInputs.get(callId);
-    if (pending?.identity) this.pendingInteractionIdsByIdentity.delete(pending.identity);
-    this.pendingInteractionInputs.delete(callId);
+  forgetPendingInteraction(interactionId) {
+    const pending = this.pendingInteractionInputs.get(interactionId);
+    if (pending?.identity && this.pendingInteractionIdsByIdentity.get(pending.identity) === interactionId) {
+      this.pendingInteractionIdsByIdentity.delete(pending.identity);
+    }
+    this.pendingInteractionInputs.delete(interactionId);
   }
 
   resolvePermission(payload) {
     if (!this.hookServer) return false;
-    const callId = payload.callId || payload.interactionId || payload.id;
-    if (!callId) {
+    const id = payload.interactionId || payload.callId || payload.id;
+    if (!id) {
       this.pendingEvents.push({
         type: "agent.permission.resolve.error",
         provider: "claude",
@@ -1560,7 +1613,12 @@ export class ClaudeAdapter extends TerminalAdapter {
       return false;
     }
     const decision = payload.decision || "denied";
-    const pending = this.pendingInteractionInputs.get(callId);
+    const interactionId = this.pendingInteractionInputs.has(id) ? id
+      : !payload.interactionId && this.findUniquePendingInteraction((entry) => entry.callId === id) || id;
+    const pending = this.pendingInteractionInputs.get(interactionId);
+    if (payload.attemptId != null && pending?.attemptId !== payload.attemptId) return false;
+    const callId = pending?.callId || id;
+    const attempt = pending?.attemptId != null ? { attemptId: pending.attemptId } : {};
     if (pending?.kind === "elicitation") {
       const action = payload.action === "submit" || payload.action === "allow"
         ? "accept"
@@ -1569,15 +1627,17 @@ export class ClaudeAdapter extends TerminalAdapter {
           : "decline";
       const ok = this.hookServer.resolveElicitation({
         interactionId: callId,
+        ...attempt,
         action,
         content: payload.response?.values || payload.response || {},
       });
       if (!ok) return false;
-      this.forgetPendingInteraction(callId);
+      this.forgetPendingInteraction(interactionId);
       this.pendingEvents.push({
         type: "agent.permission.resolved",
         provider: "claude",
-        callId,
+        callId: interactionId,
+        origin: "adapter_reply",
         decision: action === "accept" ? "approved" : action === "cancel" ? "abort" : "denied",
         decisionSource: payload.decisionSource || undefined,
       });
@@ -1588,6 +1648,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       : undefined;
     const ok = this.hookServer.resolvePermission({
       callId,
+      ...attempt,
       decision,
       reason: payload.reason,
       updatedInput,
@@ -1596,16 +1657,17 @@ export class ClaudeAdapter extends TerminalAdapter {
       this.pendingEvents.push({
         type: "agent.permission.resolve.error",
         provider: "claude",
-        callId,
+        callId: interactionId,
         message: "No pending Claude hook permission for this callId.",
       });
       return false;
     }
-    this.forgetPendingInteraction(callId);
+    this.forgetPendingInteraction(interactionId);
     this.pendingEvents.push({
       type: "agent.permission.resolved",
       provider: "claude",
-      callId,
+      callId: interactionId,
+      origin: "adapter_reply",
       decision,
       decisionSource: payload.decisionSource || undefined,
       // Claude only supplies session-rule suggestions for some prompts.

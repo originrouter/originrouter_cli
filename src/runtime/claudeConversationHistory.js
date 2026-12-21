@@ -1,5 +1,5 @@
-import { emptyHistory, versionedHistory } from "../agent/historyBody.js";
-import { transcriptAttachmentCacheKey } from "../attachments/transcriptAttachments.js";
+import { createHistoryCache, emptyHistory, versionedHistory } from "../agent/historyBody.js";
+import { historyAttachmentResolver } from "../attachments/transcriptAttachments.js";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -74,9 +74,10 @@ function truncateUtf8Bytes(value, maxBytes) {
   return buffer.toString("utf8", 0, written);
 }
 
-function parseMessages(text, attachmentContext, localAttachments) {
+function parseMessages(text) {
   const messages = [];
   const commands = new Map();
+  const attachmentSources = new Map();
   let lineIndex = 0;
   for (const line of text.split("\n")) {
     lineIndex += 1;
@@ -87,7 +88,7 @@ function parseMessages(text, attachmentContext, localAttachments) {
     } catch {
       continue;
     }
-    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex, commands, attachmentContext, localAttachments })) {
+    for (const message of claudeConversationTimelineItemsFromRaw(raw, { lineIndex, commands, attachmentSources })) {
       messages.push(message.event
         ? { ...message, event: compactHistoryEvent(message.event), sequence: messages.length }
         : {
@@ -97,7 +98,7 @@ function parseMessages(text, attachmentContext, localAttachments) {
           });
     }
   }
-  return messages;
+  return { messages, attachmentSources };
 }
 
 function cursorIndex(cursor, length) {
@@ -107,27 +108,7 @@ function cursorIndex(cursor, length) {
   return Math.max(0, Math.min(length, parsed));
 }
 
-// A transcript is parsed whole on every request, and paging back through a long
-// conversation re-reads and re-parses the entire file once per page. The file
-// only changes when the Agent appends to it, so the parsed timeline is kept
-// against the (mtime, size) it was built from and reused until either moves.
-// One entry: reading is per-session and requests for a transcript arrive
-// together, so a larger cache would only hold timestamps nothing asks for.
-let cachedTranscript = null;
-
-function parsedMessagesFor(transcriptPath, size, mtimeMs, attachmentContext, localAttachments) {
-  const cacheKey = transcriptAttachmentCacheKey(attachmentContext, localAttachments);
-  if (cachedTranscript
-      && cachedTranscript.transcriptPath === transcriptPath
-      && cachedTranscript.cacheKey === cacheKey
-      && cachedTranscript.size === size
-      && cachedTranscript.mtimeMs === mtimeMs) {
-    return cachedTranscript.messages;
-  }
-  const messages = parseMessages(readFileSync(transcriptPath, "utf8"), attachmentContext, localAttachments);
-  cachedTranscript = { transcriptPath, size, mtimeMs, messages, cacheKey };
-  return messages;
-}
+const cachedHistory = createHistoryCache("claude");
 
 export function claudeTranscriptPathForSession(cwd, sessionId) {
   const normalizedSessionId = String(sessionId || "").trim();
@@ -139,7 +120,7 @@ export function claudeTranscriptPathForSession(cwd, sessionId) {
 
 export function readClaudeConversationHistory(
   transcriptPath,
-  { beforeCursor = null, limit = DEFAULT_LIMIT, historyVersion, historyBudget, attachmentContext, localAttachments, ...options } = {},
+  { beforeCursor = null, limit = DEFAULT_LIMIT, historyVersion, historyBudget, attachmentContext, localAttachments, attachmentMode, ...options } = {},
 ) {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return emptyHistory({ historyVersion, limit, ...options });
@@ -151,16 +132,21 @@ export function readClaudeConversationHistory(
     error.code = "TRANSCRIPT_TOO_LARGE";
     throw error;
   }
-  const all = parsedMessagesFor(transcriptPath, size, stat.mtimeMs, attachmentContext, localAttachments);
+  const { messages: all, attachmentSources } = cachedHistory(transcriptPath, stat,
+    () => parseMessages(readFileSync(transcriptPath, "utf8")));
+  const { resolve, outline } = historyAttachmentResolver(all, attachmentSources, {
+    context: attachmentContext, local: localAttachments, mode: attachmentMode,
+    outline: options.outline, body: options.body,
+  });
   const end = cursorIndex(beforeCursor, all.length);
   const pageSize = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || DEFAULT_LIMIT));
-  if (historyVersion === 2) return versionedHistory(all, end, pageSize, options, undefined, historyBudget);
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, { ...options, beforeCursor, outline }, resolve, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;
   let encodedBytes = 0;
   for (let index = end - 1; index >= minimumStart; index -= 1) {
-    const raw = all[index];
+    const raw = resolve(all[index]);
     const item = raw.event ? raw : { ...raw, text: truncateUtf8Bytes(raw.text, MAX_MESSAGE_BYTES) };
     const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
     if (messages.length > 0 && encodedBytes + itemBytes > MAX_PAGE_BYTES) break;

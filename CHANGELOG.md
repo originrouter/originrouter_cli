@@ -68,6 +68,10 @@ uses Semantic Versioning and follows the Keep a Changelog structure.
 - **Runtime task switch.** The runtime task supervisor can be turned off
   and on; disabling it cancels pending timers, loop recovery and recovery
   attempts without losing stored state.
+- Compatible Claude Code versions can use a native HTTP hook to approve
+  non-sensitive tool calls in the Unrestricted profile when no workspace
+  approval policy applies. The CLI reports when Claude is waiting for a
+  native terminal confirmation so compatible Apps can show a notice.
 
 ### Changed
 
@@ -87,6 +91,12 @@ uses Semantic Versioning and follows the Keep a Changelog structure.
   not accept the new rail fields retry without them on HTTP 422.
 - Command messages in `auth`, `remote` and `collaboration` describe
   encrypted transport in plain language instead of "E2EE" jargon.
+- Claude Code, Codex and Antigravity history loads attachments for the
+  requested page. Turn outlines use attachment metadata, and the attachments
+  panel still scans the full conversation. Recent transcripts share a cache.
+- The initial history request can include the nearest dialogue in a
+  tool-heavy transcript within the page budget. Local clients can request
+  recent events for a single session.
 
 ### Fixed
 
@@ -104,6 +114,11 @@ uses Semantic Versioning and follows the Keep a Changelog structure.
   sleep/wait history, parses string function-call arguments and namespaced
   tool calls, and Antigravity emits authoritative turn state when a
   previously busy session goes idle.
+- Slow event reporting no longer holds up Claude permission handling. Repeat
+  tool calls receive separate approval IDs so a late response to an older
+  card cannot answer a newer request.
+- Live Claude and Codex transcript scans handle UTF-8 records split across
+  writes and recover after a transcript is truncated or replaced.
 
 ## 0.8.0 - 2026-12-15
 

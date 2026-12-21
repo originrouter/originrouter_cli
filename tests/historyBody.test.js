@@ -24,6 +24,32 @@ const transcriptReaders = [
   ['AGY', readAgyConversationHistory, text => ({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: text })],
 ];
 
+test('initial dialogue backfill resumes from the actual page boundary', () => {
+  const messages = [
+    { messageId: 'older', role: 'assistant', text: 'previous answer' },
+    { messageId: 'context', role: 'user', text: 'question' },
+    { messageId: 'stop', role: 'user', text: '[Request interrupted by user and no further input requested]' },
+    { messageId: 'command', role: 'assistant', text: 'status', commandOutput: true },
+    ...Array.from({ length: 52 }, (_, index) => ({ messageId: `tool-${index}`, role: 'event' })),
+  ];
+  const page = versionedHistory(messages, messages.length, 50, { ensureDialogue: true });
+  assert.deepEqual(page.messages, messages.slice(1));
+  assert.equal(page.nextCursor, '1');
+  assert.equal(page.hasMore, true);
+  const older = versionedHistory(messages, Number(page.nextCursor), 50, { beforeCursor: page.nextCursor });
+  assert.deepEqual(older.messages, messages.slice(0, 1));
+  assert.equal(older.hasMore, false);
+
+  const tools = Array.from({ length: 300 }, (_, index) => ({ messageId: index, role: 'event', text: 'x'.repeat(100) }));
+  const bounded = versionedHistory(tools, tools.length, 50, { ensureDialogue: true });
+  assert.equal(bounded.messages.length, 200);
+  assert.equal(bounded.nextCursor, '100');
+  const budget = 1024;
+  const limited = versionedHistory(tools, tools.length, 50, { ensureDialogue: true }, undefined, budget);
+  assert.ok(Buffer.byteLength(JSON.stringify(limited.messages)) <= budget);
+  assert.equal(limited.nextCursor, String(tools.length - limited.messages.length));
+});
+
 for (const [name, read, row] of transcriptReaders) {
   test(name + ' negotiates full inline text and revision-scoped chunks', t => {
     const file = join(temporary(t), 'transcript.jsonl');

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import crypto from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, mock } from 'node:test';
@@ -24,6 +26,53 @@ function fixture(t) {
   t.after(() => rmSync(root, { force: true, recursive: true }));
   return root;
 }
+
+test('workspace attachment hits skip file reads, hashes and manifest writes', t => {
+  const root = fixture(t);
+  const store = new SessionAttachmentStore(root);
+  const file = join(root, 'notes.md');
+  const options = { cwd: root, conversationKey: 'conv', messageId: 'one', filePath: file };
+  writeFileSync(file, 'original');
+  const first = store.registerLocalFile(options);
+  const read = t.mock.method(fs, 'readFileSync');
+  const write = t.mock.method(fs, 'writeFileSync');
+  const hash = t.mock.method(crypto, 'createHash');
+  syncBuiltinESMExports();
+  try {
+    assert.equal(store.registerLocalFile({ ...options, messageId: 'two' }).ref.attachmentId, first.ref.attachmentId);
+    assert.equal(read.mock.callCount(), 0);
+    assert.equal(write.mock.callCount(), 0);
+    assert.equal(hash.mock.callCount(), 0);
+  } finally {
+    read.mock.restore();
+    write.mock.restore();
+    hash.mock.restore();
+    syncBuiltinESMExports();
+  }
+  writeFileSync(file, 'changed content');
+  assert.notEqual(store.registerLocalFile(options).ref.attachmentId, first.ref.attachmentId);
+});
+
+test('outline uses attachment metadata and the panel scans beyond the latest page', t => {
+  const root = fixture(t);
+  const store = new SessionAttachmentStore(root);
+  const path = join(root, 'claude.jsonl');
+  for (const name of ['older.txt', 'latest.txt']) writeFileSync(join(root, name), name);
+  writeFileSync(path, ['older.txt', 'latest.txt'].map(name => JSON.stringify({
+    type: 'user', uuid: name, message: { content: `Summarize @${name}` },
+  })).join('\n'));
+  const registry = new ExternalAgentRegistry({ attachmentStore: store });
+  registry.register({ sessionId: 'run', conversationId: 'conv', agent: 'claude', cwd: root, transcriptPath: path });
+  const options = { historyVersion: 2, limit: 1 };
+  const { outline } = registry.history('run', { ...options, outline: {} });
+  assert.deepEqual(outline.items.map(item => item.firstAttachmentName), ['older.txt', 'latest.txt']);
+  assert.deepEqual(store.listAttachments('conv'), []);
+  const page = registry.history('run', options);
+  assert.equal(page.messages[0].attachments[0].name, 'latest.txt');
+  assert.deepEqual(store.listAttachments('conv').map(item => item.ref.name), ['latest.txt']);
+  registry.attachmentConversation('run', { scanTranscript: true });
+  assert.deepEqual(store.listAttachments('conv').map(item => item.ref.name).sort(), ['latest.txt', 'older.txt']);
+});
 
 function decrypt(ciphertext, vector, options) {
   return decryptAttachmentBytes(ciphertext, {

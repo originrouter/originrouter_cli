@@ -1327,6 +1327,7 @@ export class ExternalAgentRegistry {
     if (event?.type === "agent.side.closed") {
       session.sideOpen = false;
     }
+    const previousTurnSeq = normalizeTurnSeq(session.turnSeq);
     if (!applyAuthoritativeTurnState(session, event)) {
       const previousTurn = session.turnState || "idle";
       const nextTurn = turnStateForEvent(event, previousTurn);
@@ -1334,6 +1335,10 @@ export class ExternalAgentRegistry {
       if (nextTurn !== previousTurn && normalizeTurnSeq(session.turnSeq) > 0) {
         session.turnSeq = normalizeTurnSeq(session.turnSeq) + 1;
       }
+    }
+    if (session.turnState !== "waiting_approval") session.nativeWaitingPrompt = false;
+    else if (event.type === "agent.turn.state" && normalizeTurnSeq(event.turn_seq ?? event.turnSeq) >= previousTurnSeq) {
+      session.nativeWaitingPrompt = event.nativeWaitingPrompt === true && event.waitingFor === "permission_prompt";
     }
     const resolvedSeq = normalizeTurnSeq(session.turnSeq);
     if (resolvedSeq > 0) {
@@ -1358,19 +1363,19 @@ export class ExternalAgentRegistry {
     return session.eventSequence;
   }
 
-  eventsAfter(after = 0, { sessionIds = null, includeCollaboration = true } = {}) {
+  eventsAfter(after = 0, { sessionIds = null, includeCollaboration = true, limit = null } = {}) {
     const wanted =
       Array.isArray(sessionIds) && sessionIds.length > 0
         ? new Set(sessionIds.map(String))
         : null;
     const events = [];
     let cursor = Number(after) || 0;
-    for (const session of this.sessions.values()) {
+    const sessions = wanted ? Array.from(wanted, (id) => this.sessions.get(id)).filter(Boolean) : this.sessions.values();
+    for (const session of sessions) {
       if (this.catalog?.isDeletedIdentity?.(session)) {
         this.sessions.delete(session.sessionId);
         continue;
       }
-      if (wanted && !wanted.has(session.sessionId)) continue;
       for (const event of session.events) {
         const eventCursor = Number(event.localCursor || 0);
         if (
@@ -1385,8 +1390,11 @@ export class ExternalAgentRegistry {
     events.sort(
       (a, b) => Number(a.localCursor || 0) - Number(b.localCursor || 0),
     );
+    const requestedLimit = Number(limit);
     return {
-      events,
+      events: Number.isInteger(requestedLimit) && requestedLimit > 0
+        ? events.slice(-requestedLimit)
+        : events,
       cursor,
       latestCursor: this.eventCursor,
       streamId: this.eventStreamId,
@@ -1511,7 +1519,7 @@ export class ExternalAgentRegistry {
       throw Object.assign(new Error("collaboration_session_only"), { code: "collaboration_session_only" });
     }
     if (scanTranscript) {
-      try { this.#readSessionTranscript(session, { limit: 1 }); }
+      try { this.#readSessionTranscript(session, { limit: 1, attachmentMode: "all" }); }
       catch { /* Staged attachments remain available if the native transcript cannot be reopened. */ }
     }
     return session.conversationId;
@@ -1594,6 +1602,7 @@ export class ExternalAgentRegistry {
       // alternated between them on every refresh.
       turn_state: projected.turn_state,
       turn_seq: projected.turn_seq,
+      nativeWaitingPrompt: projected.nativeWaitingPrompt,
       event_cursor: this.eventCursor,
       stream_id: this.eventStreamId,
       mode: session.mode,
@@ -1706,6 +1715,7 @@ export class ExternalAgentRegistry {
       status,
       turn_state: turnState,
       turn_seq: normalizeTurnSeq(session.turnSeq),
+      nativeWaitingPrompt: turnState === "waiting_approval" && session.nativeWaitingPrompt === true,
       device_id: session.deviceId,
       device_name: session.deviceName,
       pid: session.pid || null,

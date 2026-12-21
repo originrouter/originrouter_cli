@@ -142,6 +142,7 @@ export function startClaudeHookServer({
   onSessionStart,
   onPermissionRequest,
   onPermissionTimeout,
+  onPreToolUse,
   onElicitationRequest,
   onElicitationTimeout,
   onHookEvent,
@@ -154,6 +155,14 @@ export function startClaudeHookServer({
     // repeats would mint separate ids and become separate permissions.
     const pendingPermissionsByIdentity = new Map();
     const pendingElicitations = new Map();
+    let attemptSequence = 0;
+    const logRelease = (callId, reason) => {
+      if (process.env.ORIGINROUTER_CLAUDE_HOOK_DEBUG === "1") {
+        console.error("[claude hook] released", {
+          callId, reason, pendingCount: pendingPermissions.size + pendingElicitations.size,
+        });
+      }
+    };
 
     // `0` — and any non-positive value — means "hold until someone answers".
     // armHold() then returns null and every `clearTimeout(entry.timer)` below
@@ -174,9 +183,9 @@ export function startClaudeHookServer({
       }
     };
 
-    const resolvePermission = ({ callId, decision, reason, updatedInput }) => {
+    const resolvePermission = ({ callId, attemptId, decision, reason, updatedInput }) => {
       const pending = pendingPermissions.get(callId);
-      if (!pending) return false;
+      if (!pending || (attemptId != null && pending.attemptId !== attemptId)) return false;
       releasePermission(pending);
       clearTimeout(pending.timer);
       // Stage 8.0A: thread the original request's permission_suggestions
@@ -193,9 +202,9 @@ export function startClaudeHookServer({
       return true;
     };
 
-    const resolveElicitation = ({ interactionId, action, content }) => {
+    const resolveElicitation = ({ interactionId, attemptId, action, content }) => {
       const pending = pendingElicitations.get(interactionId);
-      if (!pending) return false;
+      if (!pending || (attemptId != null && pending.attemptId !== attemptId)) return false;
       pendingElicitations.delete(interactionId);
       clearTimeout(pending.timer);
       pending.responseBody = JSON.stringify(decisionToElicitationHookJson(action, { content }));
@@ -203,33 +212,35 @@ export function startClaudeHookServer({
       return true;
     };
 
-    const releasePermissionSilently = (callId) => {
+    const releasePermissionSilently = (callId, { attemptId, reason = "handled_in_terminal" } = {}) => {
       const entry = pendingPermissions.get(callId);
-      if (!entry) return false;
+      if (!entry || (attemptId != null && entry.attemptId !== attemptId)) return false;
       releasePermission(entry);
       clearTimeout(entry.timer);
       entry.respondSilently();
+      logRelease(callId, reason);
       return true;
     };
 
-    const releaseElicitationSilently = (interactionId) => {
+    const releaseElicitationSilently = (interactionId, { attemptId, reason = "handled_in_terminal" } = {}) => {
       const entry = pendingElicitations.get(interactionId);
-      if (!entry) return false;
+      if (!entry || (attemptId != null && entry.attemptId !== attemptId)) return false;
       pendingElicitations.delete(interactionId);
       clearTimeout(entry.timer);
       entry.respondSilently();
+      logRelease(interactionId, reason);
       return true;
     };
 
-    const cancelAllSilently = ({ predicate } = {}) => {
+    const cancelAllSilently = ({ predicate, reason = "cancel_all" } = {}) => {
       const released = [];
       for (const [kind, entries, release] of [
         ["permission", pendingPermissions, releasePermissionSilently],
         ["elicitation", pendingElicitations, releaseElicitationSilently],
       ]) {
         for (const [callId, entry] of [...entries]) {
-          if ((!predicate || predicate({ callId, kind, entry })) && release(callId)) {
-            released.push({ callId, kind });
+          if ((!predicate || predicate({ callId, kind, entry })) && release(callId, { attemptId: entry.attemptId, reason })) {
+            released.push({ callId, attemptId: entry.attemptId, kind });
           }
         }
       }
@@ -250,6 +261,18 @@ export function startClaudeHookServer({
         try {
           payload = JSON.parse(raw);
         } catch {}
+
+        if (request.url === "/hook/pre-tool-use" && typeof onPreToolUse === "function") {
+          let allowed = false;
+          try {
+            allowed = onPreToolUse(payload) === true;
+          } catch { /* Leave the native permission flow in control. */ }
+          const body = allowed ? {
+            hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
+          } : {};
+          response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+          return;
+        }
 
         if (request.url === "/hook/session-start") {
           const sessionId = payload.session_id || payload.sessionId;
@@ -295,7 +318,7 @@ export function startClaudeHookServer({
               releasePermission(held);
               if (typeof onPermissionTimeout === "function") {
                 try {
-                  onPermissionTimeout(held.callId, held.event, { reason: "client_disconnected" });
+                  onPermissionTimeout(held.callId, held.event, { reason: "client_disconnected", attemptId: held.attemptId });
                 } catch {}
               }
             });
@@ -319,6 +342,7 @@ export function startClaudeHookServer({
           // resolvePermission can pass them to decisionToHookJson.
           const entry = {
             callId,
+            attemptId: ++attemptSequence,
             identity,
             promptId,
             settled: false,
@@ -353,7 +377,7 @@ export function startClaudeHookServer({
               entry.responseBody = JSON.stringify(decisionToHookJson("timeout", { permissionSuggestions: entry.permissionSuggestions }));
               entry.respond();
               if (typeof onPermissionTimeout === "function") {
-                try { onPermissionTimeout(callId, event); } catch {}
+                try { onPermissionTimeout(callId, event, { attemptId: entry.attemptId }); } catch {}
               }
             }
           });
@@ -364,7 +388,7 @@ export function startClaudeHookServer({
 
           if (typeof onPermissionRequest === "function") {
             try {
-              onPermissionRequest(callId, event, { identity, toolDigest, promptId });
+              onPermissionRequest(callId, event, { identity, toolDigest, promptId, attemptId: entry.attemptId });
             } catch (error) {
               // If the adapter throws synchronously, don't leave the request
               // hanging. Resolve as deny so Claude Code gets a clean answer.
@@ -393,9 +417,13 @@ export function startClaudeHookServer({
             || `claude-elicit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
           const event = buildElicitationRequestEvent(interactionId, payload);
           // A redelivery with the same id replaces the previous transport.
-          releaseElicitationSilently(interactionId);
+          const previous = pendingElicitations.get(interactionId);
+          if (previous && releaseElicitationSilently(interactionId, { attemptId: previous.attemptId, reason: "redelivered" })) {
+            try { onElicitationTimeout?.(interactionId, event, { reason: "redelivered", attemptId: previous.attemptId }); } catch {}
+          }
           const entry = {
             interactionId,
+            attemptId: ++attemptSequence,
             serverName: event.serverName,
             promptId: payload.prompt_id || payload.promptId || null,
             settled: false,
@@ -421,7 +449,7 @@ export function startClaudeHookServer({
             entry.settled = true;
             pendingElicitations.delete(interactionId);
             try {
-              onElicitationTimeout?.(interactionId, event, { reason: "client_disconnected" });
+              onElicitationTimeout?.(interactionId, event, { reason: "client_disconnected", attemptId: entry.attemptId });
             } catch {}
           });
           entry.timer = armHold(() => {
@@ -429,13 +457,13 @@ export function startClaudeHookServer({
             pendingElicitations.delete(interactionId);
             entry.respond();
             try {
-              onElicitationTimeout?.(interactionId, event, { reason: "timeout" });
+              onElicitationTimeout?.(interactionId, event, { reason: "timeout", attemptId: entry.attemptId });
             } catch {}
           });
           pendingElicitations.set(interactionId, entry);
           if (typeof onElicitationRequest === "function") {
             try {
-              onElicitationRequest(interactionId, event);
+              onElicitationRequest(interactionId, event, { attemptId: entry.attemptId });
             } catch {
               pendingElicitations.delete(interactionId);
               clearTimeout(entry.timer);

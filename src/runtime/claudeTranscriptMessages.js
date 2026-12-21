@@ -97,17 +97,22 @@ function claudeTextMessage(raw, text, blockIndex, { role, lineIndex, commands, i
   return { ...message, role: "assistant", text: rendered, commandName, commandOutput: true };
 }
 
-function withUserAttachments(messages, raw, { attachmentContext, localAttachments, lineIndex }) {
-  if (!attachmentContext || raw.type !== "user" || raw.isMeta || raw.isSidechain) return messages;
+function withUserAttachments(messages, raw, { attachmentContext, localAttachments, lineIndex, attachmentSources }) {
+  if ((!attachmentContext && !attachmentSources) || raw.type !== "user" || raw.isMeta || raw.isSidechain) return messages;
   const first = messages.find(message => message.role === "user");
   const content = raw.message?.content;
   const inline = Array.isArray(content) ? content
     .filter(block => ["image", "document"].includes(block?.type) && block.source?.type === "base64")
     .map(block => ({ mime: block.source.media_type, data: block.source.data, name: block.name || block.title })) : [];
   const messageId = first?.messageId || stableMessageId(raw, lineIndex, "user", 0, "attachments");
+  const text = messages.filter(message => message.role === "user").map(message => message.text).join("\n");
+  if (attachmentSources) {
+    if (!first && !inline.length) return messages;
+    attachmentSources.set(messageId, { inline, text });
+    return first ? messages : [...messages, { messageId, role: "user", text: "", createdAt: raw.timestamp || null }];
+  }
   const attachments = collectTranscriptAttachments({
-    context: attachmentContext, messageId, inline, local: localAttachments,
-    text: messages.filter(message => message.role === "user").map(message => message.text).join("\n"),
+    context: attachmentContext, messageId, inline, local: localAttachments, text,
   });
   if (!attachments.length) return messages;
   return first ? messages.map(message => message === first ? { ...message, attachments } : message)

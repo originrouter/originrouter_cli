@@ -50,6 +50,15 @@ for (const [eventName, entries] of Object.entries(hooksOnly.hooks)) {
   assert.equal(hook.command, process.execPath, `${eventName} should use exec form`);
   assert.deepEqual(hook.args, sessionStartHook.args, `${eventName} args`);
 }
+assert.equal(hooksOnly.hooks.PreToolUse, undefined);
+const withHttpPath = generateClaudeHookSettings({ port: 43210, registerHttpPreToolUse: true });
+const withHttp = JSON.parse(readFileSync(withHttpPath, "utf8"));
+assert.deepEqual(withHttp.hooks.PreToolUse, [{
+  matcher: "*",
+  hooks: [{ type: "http", url: "http://127.0.0.1:43210/hook/pre-tool-use", timeout: 5 }],
+}]);
+assert.equal(withHttp.hooks.PermissionRequest[0].hooks[0].type, "command");
+assert.equal(withHttp.permissions.defaultMode, "default");
 
 // Hooks-only file: no env block when there is no override (native config, or
 // no OriginRouter route).

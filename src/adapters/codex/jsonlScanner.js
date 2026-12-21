@@ -1,6 +1,6 @@
-import { emptyHistory, versionedHistory } from "../../agent/historyBody.js";
-import { collectTranscriptAttachments, transcriptAttachmentCacheKey } from "../../attachments/transcriptAttachments.js";
-import { completeJsonlChunk } from "../../utils/jsonl.js";
+import { createHistoryCache, emptyHistory, versionedHistory } from "../../agent/historyBody.js";
+import { collectTranscriptAttachments, historyAttachmentResolver } from "../../attachments/transcriptAttachments.js";
+import { readJsonlAppend } from "../../utils/jsonl.js";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -112,9 +112,11 @@ export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
       const text = String(item ? itemText() : payload.message || "").trim();
       const messageId = eventId(raw, lineIndex, "user");
       const { paths, inline } = codexMessageAttachmentInputs(payload, item);
-      const attachments = collectTranscriptAttachments({
-        context: attachmentOptions.context, local: attachmentOptions.local, messageId,
-        text, paths, inline: [...inline, ...(attachmentOptions.inline || [])],
+      const source = { text, paths, inline: [...inline, ...(attachmentOptions.inline || [])] };
+      const sources = attachmentOptions.sources;
+      if (sources && (text || paths.length || source.inline.length)) sources.set(messageId, source);
+      const attachments = sources ? [] : collectTranscriptAttachments({
+        ...source, context: attachmentOptions.context, local: attachmentOptions.local, messageId,
       });
       return [{ ...base, type: "user.text", text, eventId: messageId,
         ...(attachments.length ? { attachments } : {}) }];
@@ -532,7 +534,7 @@ function compactCodexHistoryEvent(event) {
   return event;
 }
 
-let cachedCodexTranscript = null;
+const cachedCodexHistory = createHistoryCache("codex");
 
 // A rollout can store both the context replacement and a completed native
 // item. Prefer the item identity so the live app-server copy dedupes with it.
@@ -556,7 +558,7 @@ function codexAttachmentRecord(line) {
 }
 
 function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd = false, attachmentOptions = {}) {
-  const records = attachmentOptions.context ? lines.map(codexAttachmentRecord) : [];
+  const records = attachmentOptions.context || attachmentOptions.sources ? lines.map(codexAttachmentRecord) : [];
   const consumed = new Set();
   for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue;
@@ -623,19 +625,12 @@ function* codexRolloutEvents(lines, state, accept = () => true, flushAtTurnEnd =
   }
 }
 
-function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, local) {
-  const cacheKey = transcriptAttachmentCacheKey(context, local);
-  if (cachedCodexTranscript
-      && cachedCodexTranscript.transcriptPath === transcriptPath
-      && cachedCodexTranscript.cacheKey === cacheKey
-      && cachedCodexTranscript.size === size
-      && cachedCodexTranscript.mtimeMs === mtimeMs) {
-    return cachedCodexTranscript.items;
-  }
+function parseCodexHistory(transcriptPath) {
   const lines = readFileSync(transcriptPath, "utf8").split("\n");
   const all = [];
   const state = { lineIndex: 0 };
-  const events = [...codexRolloutEvents(lines, state, undefined, false, { context, local })];
+  const attachmentSources = new Map();
+  const events = [...codexRolloutEvents(lines, state, undefined, false, { sources: attachmentSources })];
   if (state.pendingCompaction) events.push(state.pendingCompaction);
   const waitIds = new Set(events.filter(event => event.callId &&
     (event.tool === "wait" || event.tool === "clock.sleep")).map(event => event.callId));
@@ -664,13 +659,12 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, loca
       waitEvents.set(id, null);
     }
     if (!event) continue;
-    if ((event.type === "user.text" || event.type === "agent.text") && (event.attachments?.length || String(event.text || "").trim())) {
+    if ((event.type === "user.text" || event.type === "agent.text") && (attachmentSources.has(id) || String(event.text || "").trim())) {
       all.push({
         messageId: event.eventId,
         role: event.type === "user.text" ? "user" : "assistant",
         text: String(event.text).trim(),
         createdAt: event.createdAt,
-        ...(event.attachments?.length ? { attachments: event.attachments } : {}),
         sequence: all.length,
       });
       continue;
@@ -695,28 +689,31 @@ function parsedCodexHistoryItemsFor(transcriptPath, size, mtimeMs, context, loca
       });
     }
   }
-  cachedCodexTranscript = { transcriptPath, size, mtimeMs, items: all, cacheKey };
-  return all;
+  return { all, attachmentSources };
 }
 
-export function readCodexConversationHistory(path, { beforeCursor, limit = 50, historyVersion, historyBudget, attachmentContext, localAttachments, ...options } = {}) {
+export function readCodexConversationHistory(path, { beforeCursor, limit = 50, historyVersion, historyBudget, attachmentContext, localAttachments, attachmentMode, ...options } = {}) {
   if (!path || !existsSync(path)) return emptyHistory({ historyVersion, limit, ...options });
   const stat = statSync(path);
   if (stat.size > MAX_HISTORY_TRANSCRIPT_BYTES) {
     throw new Error("Codex transcript exceeds the local history size limit");
   }
-  const all = parsedCodexHistoryItemsFor(path, stat.size, stat.mtimeMs, attachmentContext, localAttachments);
+  const { all, attachmentSources } = cachedCodexHistory(path, stat, () => parseCodexHistory(path));
+  const { resolve, outline } = historyAttachmentResolver(all, attachmentSources, {
+    context: attachmentContext, local: localAttachments, mode: attachmentMode,
+    outline: options.outline, body: options.body,
+  });
   const end = beforeCursor != null && beforeCursor !== "" && Number.isFinite(Number(beforeCursor))
     ? Math.max(0, Math.min(all.length, Number(beforeCursor)))
     : all.length;
   const pageSize = Math.max(1, Math.min(Number(limit) || 50, 100));
-  if (historyVersion === 2) return versionedHistory(all, end, pageSize, options, undefined, historyBudget);
+  if (historyVersion === 2) return versionedHistory(all, end, pageSize, { ...options, beforeCursor, outline }, resolve, historyBudget);
   const minimumStart = Math.max(0, end - pageSize);
   const messages = [];
   let start = end;
   let encodedBytes = 0;
   for (let index = end - 1; index >= minimumStart; index -= 1) {
-    const raw = all[index];
+    const raw = resolve(all[index]);
     const item = raw.event ? raw : { ...raw, text: sliceWellFormed(raw.text, MAX_HISTORY_TEXT_CHARS) };
     const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
     if (messages.length > 0 && encodedBytes + itemBytes > MAX_HISTORY_PAGE_BYTES) break;
@@ -736,7 +733,7 @@ export class CodexJsonlScanner {
     this.cwd = cwd;
     this.startedAt = startedAt;
     this.transcriptPath = null;
-    this.fileOffset = 0;
+    this.position = {};
     this.rollout = { lineIndex: 0 };
     this.now = now;
   }
@@ -745,17 +742,15 @@ export class CodexJsonlScanner {
     if (!this.transcriptPath) {
       this.transcriptPath = findCodexTranscript({ cwd: this.cwd, startedAt: this.startedAt });
     }
-    if (!this.transcriptPath || !existsSync(this.transcriptPath)) return [];
-    const text = readFileSync(this.transcriptPath, "utf8");
-    const chunk = text.length > this.fileOffset ? completeJsonlChunk(text, this.fileOffset) : "";
-    this.fileOffset += chunk.length;
+    const { chunk, reset } = readJsonlAppend(this.transcriptPath, this.position);
+    if (reset) this.rollout = { lineIndex: 0 };
     const previousFallback = this.rollout.pendingCompaction;
-    const events = [...codexRolloutEvents(chunk.split("\n"), this.rollout, (event) => {
+    const events = chunk ? [...codexRolloutEvents(chunk.split("\n"), this.rollout, (event) => {
         // Metadata identifies the live thread even when a resumed transcript is old.
         if (event.type === "agent.session.start") return true;
         const timestamp = Date.parse(event.createdAt || "");
         return !Number.isFinite(timestamp) || timestamp >= this.startedAt - 1000;
-    }, true, { context: this.attachmentContext?.() })];
+    }, true, { context: this.attachmentContext?.() })] : [];
     const pending = this.rollout.pendingCompaction;
     if (pending && pending !== previousFallback) this.fallbackReadyAt = this.now() + 1000;
     if (pending && this.now() >= this.fallbackReadyAt) {

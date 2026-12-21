@@ -1,5 +1,4 @@
-import { completeJsonlChunk } from "../../utils/jsonl.js";
-import { existsSync, readFileSync } from "node:fs";
+import { readJsonlAppend } from "../../utils/jsonl.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { claudeCompactionFromRecord, claudeConversationMessagesFromRaw } from "../../runtime/claudeTranscriptMessages.js";
@@ -155,7 +154,7 @@ export class ClaudeJsonlScanner {
   constructor({ transcriptPath, startedAt }) {
     this.transcriptPath = transcriptPath || null;
     this.startedAt = typeof startedAt === "number" ? startedAt : null;
-    this.fileOffset = 0;
+    this.position = {};
     this.emittedSessionIds = new Set();
     this.commands = new Map();
     this.lineIndex = 0;
@@ -166,23 +165,22 @@ export class ClaudeJsonlScanner {
     if (typeof startedAt === "number") this.startedAt = startedAt;
     // New transcript → reset offset so we start at the beginning of the file.
     // The timestamp filter then drops anything from before wrapper start.
-    this.fileOffset = 0;
+    this.position = {};
     this.emittedSessionIds.clear();
     this.commands.clear();
     this.lineIndex = 0;
   }
 
   scan() {
-    if (!this.transcriptPath || !existsSync(this.transcriptPath)) return [];
-    const text = readFileSync(this.transcriptPath, "utf8");
-    const previous = this.fileOffset;
-    if (text.length <= previous) return [];
-
-    const newContent = completeJsonlChunk(text, previous);
-    this.fileOffset += newContent.length;
-
+    const { chunk, reset } = readJsonlAppend(this.transcriptPath, this.position);
+    if (reset) {
+      this.emittedSessionIds.clear();
+      this.commands.clear();
+      this.lineIndex = 0;
+    }
+    if (!chunk) return [];
     const events = [];
-    const lines = newContent.split("\n");
+    const lines = chunk.split("\n");
     if (lines.at(-1) === "") lines.pop();
     for (const line of lines) {
       this.lineIndex++;

@@ -1,10 +1,10 @@
 import { readdirSync, realpathSync, lstatSync } from 'node:fs';
-import { dirname, extname, isAbsolute, join } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ATTACHMENT_PROMPT_LINE, ATTACHMENT_IMAGE_HINT } from './attachmentDelivery.js';
 import { probeImageDimensions, sha256 } from './attachmentCrypto.js';
 import {
-  ATTACHMENT_ID, attachmentRefForClient, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, resolveControlledWorkspacePath,
+  ATTACHMENT_ID, attachmentRefForClient, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, sanitizeAttachmentName,
 } from './sessionAttachmentStore.js';
 
 const mimeByExtension = {
@@ -13,6 +13,7 @@ const mimeByExtension = {
   '.yaml': 'text/yaml', '.yml': 'text/yaml', '.zip': 'application/zip', '.js': 'text/javascript',
   '.py': 'text/x-python', '.ts': 'text/plain', '.html': 'text/html', '.css': 'text/css',
 };
+const workspaceAttachmentMime = path => mimeByExtension[extname(path).toLowerCase()];
 
 function workspaceReferences(text) {
   const candidates = [];
@@ -43,8 +44,57 @@ export function stripAttachmentPromptMarkers(text) {
     .split('\n').filter(line => line !== ATTACHMENT_IMAGE_HINT).join('\n').trimEnd();
 }
 
+function inlineAttachmentName(block) {
+  return block.name || (block.mime?.startsWith('image/') ? `image.${block.mime.slice(6)}`
+    : block.mime === 'application/pdf' ? 'document.pdf' : 'attachment');
+}
+
+export function inspectTranscriptAttachmentSummary({ text = '', inline = [], paths = [] }) {
+  const markers = [...String(text).matchAll(ATTACHMENT_PROMPT_LINE)].map(marker => sanitizeAttachmentName(marker[1]));
+  const inlineNames = inline.map(raw => typeof raw === 'string' ? attachmentDataUrl(raw) : raw)
+    .filter(block => typeof block?.data === 'string' && block.data.length)
+    .map(block => sanitizeAttachmentName(inlineAttachmentName(block)));
+  const referenced = new Set([...paths.filter(path => isAbsolute(String(path))),
+    ...workspaceReferences(stripAttachmentPromptMarkers(String(text)))]);
+  const names = [...markers, ...inlineNames, ...[...referenced].map(sanitizeAttachmentName)];
+  return { count: Math.min(names.length, MAX_ATTACHMENTS), firstName: names[0] ?? null };
+}
+
+export function historyAttachmentResolver(items, sources, { context, local, mode = 'page', outline, body }) {
+  const resolved = new Map();
+  const nativeEntries = new Map();
+  const stagedPaths = new Map();
+  function resolve(item) {
+    const id = item.messageId;
+    const source = sources.get(id);
+    if (!source || !context || mode === 'metadata_only' || outline || body) return item;
+    if (resolved.has(id)) return resolved.get(id);
+    const nativeDir = source.nativeDir;
+    if (nativeDir && !nativeEntries.has(nativeDir)) nativeEntries.set(nativeDir, readAgyNativeEntries(nativeDir));
+    const attachments = collectTranscriptAttachments({
+      ...source, context, local, messageId: id,
+      stagedPaths,
+      nativeFiles: nativeDir ? agyNativeAttachmentPaths(nativeDir, source.nativeText, item.createdAt, nativeEntries.get(nativeDir)) : [],
+    });
+    const value = attachments.length ? { ...item, attachments } : item;
+    resolved.set(id, value);
+    return value;
+  }
+  if (mode === 'all' && context) for (const item of items) resolve(item);
+  return {
+    resolve,
+    outline: outline ? {
+      ...outline,
+      attachmentSummary: item => {
+        const source = sources.get(item.messageId);
+        return source ? inspectTranscriptAttachmentSummary(source) : null;
+      },
+    } : outline,
+  };
+}
+
 export function collectTranscriptAttachments({
-  context, text = '', inline = [], paths = [], messageId, local = false, nativeDir, nativeFiles = [],
+  context, text = '', inline = [], paths = [], messageId, local = false, nativeDir, nativeFiles = [], stagedPaths,
 }) {
   if (!context?.store || !messageId) return [];
   const { store, conversationKey, cwd } = context;
@@ -69,13 +119,19 @@ export function collectTranscriptAttachments({
     } catch {}
   }
   const stagePath = (filePath, trustedNativeDir) => {
-    const path = resolveControlledWorkspacePath(filePath, { cwd, sessionDir: store.sessionDir(conversationKey), trustedNativeDir });
-    if (!path) return;
+    if (typeof filePath !== 'string') return;
+    const key = stagedPaths && `${trustedNativeDir || ''}\0${resolvePath(cwd || '.', filePath)}`;
+    if (stagedPaths?.has(key)) {
+      add(stagedPaths.get(key));
+      return;
+    }
     try {
-      add(store.registerLocalFile({
-        conversationKey, cwd, filePath: path, source: 'tui', messageId, trustedNativeDir, skipHashes: seen,
-        mime: mimeByExtension[extname(path).toLowerCase()],
-      }));
+      const item = store.registerLocalFile({
+        conversationKey, cwd, filePath, source: 'tui', messageId, trustedNativeDir, skipHashes: seen,
+        resolveMime: workspaceAttachmentMime,
+      });
+      if (item) stagedPaths?.set(key, item);
+      add(item);
     } catch {}
   };
   for (const path of paths.slice(0, MAX_ATTACHMENTS)) if (isAbsolute(String(path))) stagePath(path);
@@ -90,8 +146,7 @@ export function collectTranscriptAttachments({
       if (seen.has(hash)) continue;
       add(store.stageBuffer({
         conversationKey, source: 'tui', messageId, buffer, mime: block.mime,
-        name: block.name || (block.mime?.startsWith('image/') ? `image.${block.mime.slice(6)}`
-          : block.mime === 'application/pdf' ? 'document.pdf' : 'attachment'),
+        name: inlineAttachmentName(block),
         attachmentId: `att_${sha256(`${messageId}\0${hash}`).slice(0, 32)}`,
       }));
     } catch {}
@@ -106,18 +161,17 @@ export function collectTranscriptAttachments({
   return refs;
 }
 
-export function transcriptAttachmentCacheKey(context, local) {
-  return context?.store ? [context.store.root, context.conversationKey, context.cwd, local].join('\0') : '';
-}
-
-export function agyNativeAttachmentPaths(nativeDir, text, createdAt) {
+export function readAgyNativeEntries(nativeDir) {
   if (!nativeDir) return [];
   try {
     if (!lstatSync(nativeDir).isDirectory() || dirname(realpathSync(nativeDir)) !== realpathSync(dirname(nativeDir))) return [];
-    const timestamp = Date.parse(createdAt || '');
-    return readdirSync(nativeDir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
-      .filter(entry => String(text).includes(entry.name) || (Number.isFinite(timestamp)
-        && Math.abs(timestamp - Number(/(?:^|_)(\d{13})(?:\D|$)/.exec(entry.name)?.[1])) <= 30000))
-      .map(entry => join(entry.parentPath, entry.name)).slice(0, MAX_ATTACHMENTS);
+    return readdirSync(nativeDir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
   } catch { return []; }
+}
+
+export function agyNativeAttachmentPaths(nativeDir, text, createdAt, entries = readAgyNativeEntries(nativeDir)) {
+  const timestamp = Date.parse(createdAt || '');
+  return entries.filter(entry => String(text).includes(entry.name) || (Number.isFinite(timestamp)
+      && Math.abs(timestamp - Number(/(?:^|_)(\d{13})(?:\D|$)/.exec(entry.name)?.[1])) <= 30000))
+    .slice(0, MAX_ATTACHMENTS).map(entry => join(entry.parentPath, entry.name));
 }

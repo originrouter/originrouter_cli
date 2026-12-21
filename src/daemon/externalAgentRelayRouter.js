@@ -281,6 +281,7 @@ export class ExternalAgentRelayRouter {
           beforeCursor: payload.beforeCursor,
           limit: payload.limit,
           historyVersion: payload.historyVersion,
+          ensureDialogue: payload.ensureDialogue === true,
           body: payload.body,
           outline: payload.outline,
           aroundMessageId: payload.aroundMessageId,

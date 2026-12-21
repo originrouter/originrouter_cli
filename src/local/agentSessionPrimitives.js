@@ -22,6 +22,26 @@ const CODEX_AVAILABLE_MODES = Object.freeze([
   "safe-yolo",
   "yolo",
 ]);
+const claudeInteractiveTools = new Set(["askuserquestion", "exitplanmode", "exit_plan_mode"]);
+const claudePreToolUseAuditExclusions = new Set(["read", "glob", "grep", "ls", "todowrite"]);
+
+export function createClaudePreToolUseDecision({ getProfile, workspaceApprovalPolicy, onAutoResolved }) {
+  return (payload) => {
+    if (getProfile() !== "unrestricted" || workspaceApprovalPolicy != null) return false;
+    const rawTool = payload?.tool_name ?? payload?.toolName;
+    const tool = typeof rawTool === "string" ? rawTool.trim() : "";
+    const toolName = tool.toLowerCase();
+    if (!tool || claudeInteractiveTools.has(toolName) ||
+        toolInputContainsSecret(payload?.tool_input ?? payload?.toolInput)) return false;
+
+    if (onAutoResolved && !claudePreToolUseAuditExclusions.has(toolName)) {
+      setImmediate(() => {
+        void Promise.resolve().then(() => onAutoResolved(tool)).catch(() => {});
+      });
+    }
+    return true;
+  };
+}
 
 // Build an agent.mode.status event payload. Pure helper; exported
 // for tests via runLocalAgentSession's exports below.
@@ -400,8 +420,9 @@ export async function registerPtyInteraction(request, {
   adapter, interactions, registeredInteractions, resolveRequest, publishAutoResolved,
 }) {
   const id = request.interactionId;
+  const attemptId = request.attemptId;
   if (registeredInteractions.has(id)) return;
-  const entry = { request, resolving: false };
+  const entry = { request, attemptId, resolving: false };
   registeredInteractions.set(id, entry);
   const isRegistered = () => registeredInteractions.get(id) === entry;
   const requestInteraction = (item) => isRegistered()
@@ -414,8 +435,9 @@ export async function registerPtyInteraction(request, {
     // The adapter can queue its acknowledgement before its call returns.
     entry.resolving = true;
     const applied = await adapter.resolvePermission({
-      callId: resolved.interactionId,
+      callId: request.callId || resolved.interactionId,
       interactionId: resolved.interactionId,
+      ...(attemptId != null ? { attemptId } : {}),
       decision: permissionDecision(resolved),
       reason: resolved.action,
       action: resolved.action,
@@ -423,6 +445,7 @@ export async function registerPtyInteraction(request, {
       decisionSource: resolved.decisionSource,
     });
     if (!isRegistered()) return;
+    if (attemptId) registeredInteractions.delete(id);
     if (resolved.autoResolved) {
       await publishAutoResolved(resolved, applied);
     } else {
@@ -436,11 +459,13 @@ export async function registerPtyInteraction(request, {
   }
 }
 
-export async function publishStructuredAgentEvent(event, { interactions, registeredInteractions, publish }) {
-  if (event.type === "agent.permission.resolved") {
-    const id = event.callId || event.interactionId;
+export async function publishStructuredAgentEvent(event, {
+  interactions, registeredInteractions, publish, cancelInteractionsOnIdle = true,
+}) {
+  if (event.type === "agent.permission.resolved" && event.origin !== "adapter_reply") {
+    const id = event.interactionId || event.callId;
     const entry = registeredInteractions.get(id);
-    if (entry && !entry.resolving) {
+    if (entry && !entry.resolving && (!event.attemptId || entry.attemptId === event.attemptId)) {
       registeredInteractions.delete(id);
       const explicitStatus = ["applied", "canceled", "expired", "failed"].includes(event.status)
         ? event.status
@@ -453,7 +478,7 @@ export async function publishStructuredAgentEvent(event, { interactions, registe
       });
     }
   }
-  if (isAuthoritativeTurnIdle(event)) {
+  if (cancelInteractionsOnIdle && isAuthoritativeTurnIdle(event)) {
     // Retire requests still in policy review before they can open a card.
     for (const id of registeredInteractions.keys()) {
       if (!isDeviceToolInteractionId(id)) registeredInteractions.delete(id);

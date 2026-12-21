@@ -5,16 +5,37 @@ export const historyPageBytes = 96 * 1024;
 // Leave room for the session fields, request correlation and supervisor annotations.
 export const historyItemsBytes = historyPageBytes - 4096;
 const chunkBytes = 48 * 1024;
+const maxInitialDialogueBackfill = 150;
 const encodedSize = item => Buffer.byteLength(JSON.stringify(item));
 const visibleBody = item => ['user', 'assistant'].includes(item.role) &&
   !item.commandOutput && !item.commandName && typeof item.text === 'string';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const messageIdOf = item => item?.messageId ?? item?.id;
+const parsedHistoryCache = new Map();
 
-function isInterruptMarker(text) {
-  return /^\[\s*request interrupted by user\s*\]$/i.test(text.trim());
+export function createHistoryCache(runtime) {
+  return (path, { size, mtimeMs, ino }, parse) => {
+    const key = `${runtime}\0${path}`;
+    const existing = parsedHistoryCache.get(key);
+    parsedHistoryCache.delete(key);
+    const entry = existing?.size === size && existing.mtimeMs === mtimeMs && existing.ino === ino
+      ? existing
+      : { size, mtimeMs, ino, value: parse() };
+    parsedHistoryCache.set(key, entry);
+    if (parsedHistoryCache.size > 16) parsedHistoryCache.delete(parsedHistoryCache.keys().next().value);
+    return entry.value;
+  };
 }
 
+function isInterruptMarker(text) {
+  return /^\[\s*request interrupted by user(?: and no further input requested)?\s*\]$/i.test(text.trim());
+}
+
+function isVisibleDialogue(item) {
+  const text = String(item.text ?? '').trim();
+  return ['user', 'assistant'].includes(item.role) && !item.event && !item.commandOutput &&
+    !isInterruptMarker(text) && Boolean(text || item.attachments?.length);
+}
 export function isOutlineUserItem(item) {
   const text = String(item?.text ?? '');
   return item?.role === 'user' && !item.event && !item.commandOutput &&
@@ -27,28 +48,35 @@ function formatOutlinePreview(text) {
 }
 
 export function buildHistoryOutline(all, options, resolve = item => item, budget = historyItemsBytes) {
-  const indices = [];
+  const turns = [];
   for (const [index, item] of all.entries()) {
-    if (isOutlineUserItem(item) && messageIdOf(item)) indices.push(index);
+    if (item.role !== 'user' || !messageIdOf(item)) continue;
+    const attachments = item.attachments ?? [];
+    const summary = options.attachmentSummary?.(item) ?? {
+      count: attachments.length,
+      firstName: attachments[0]?.filename ?? attachments[0]?.name ?? null,
+    };
+    if (isOutlineUserItem(item) || (summary.count && isOutlineUserItem({ ...item, attachments: [{}] }))) {
+      turns.push({ index, summary });
+    }
   }
-  const offset = Math.max(0, Math.min(indices.length, Math.trunc(Number(options.offset) || 0)));
+  const offset = Math.max(0, Math.min(turns.length, Math.trunc(Number(options.offset) || 0)));
   const limit = Math.max(1, Math.min(250, Math.trunc(Number(options.limit) || 250)));
   const items = [];
   let used = 2;
-  for (let index = offset; index < indices.length && items.length < limit; index++) {
-    const entryIndex = indices[index];
+  for (let index = offset; index < turns.length && items.length < limit; index++) {
+    const { index: entryIndex, summary } = turns[index];
     const item = all[entryIndex];
     const resolved = item.omission ? resolve(item) : item;
-    const attachments = item.attachments ?? [];
     const anchor = {
       turnIndex: index + 1,
       messageId: messageIdOf(item),
       entryIndex,
       createdAt: item.createdAt ?? null,
       preview: formatOutlinePreview(resolved.sourceIncomplete ? item.text : resolved.text),
-      hasAttachments: attachments.length > 0,
-      attachmentCount: attachments.length,
-      firstAttachmentName: attachments[0]?.filename ?? attachments[0]?.name ?? null,
+      hasAttachments: summary.count > 0,
+      attachmentCount: summary.count,
+      firstAttachmentName: summary.firstName,
     };
     const size = encodedSize(anchor) + (items.length ? 1 : 0);
     if (used + size > budget) {
@@ -59,10 +87,10 @@ export function buildHistoryOutline(all, options, resolve = item => item, budget
     used += size;
   }
   const next = offset + items.length;
-  const hasMore = next < indices.length;
+  const hasMore = next < turns.length;
   return {
     historyVersion: 2,
-    outline: { totalTurns: indices.length, offset, hasMore, nextOffset: hasMore ? next : null, items },
+    outline: { totalTurns: turns.length, offset, hasMore, nextOffset: hasMore ? next : null, items },
   };
 }
 
@@ -195,7 +223,7 @@ export function projectHistoryItem(item, budget = historyItemsBytes) {
 
 export function versionedHistory(all, end, limit, bodyOrOptions, resolve = item => item, budget = historyItemsBytes) {
   const options = bodyOrOptions?.messageId ? { body: bodyOrOptions } : bodyOrOptions ?? {};
-  const { body, outline, afterCursor } = options;
+  const { body, outline, afterCursor, beforeCursor } = options;
   if (body) {
     const item = all.find(item => item.messageId === body.messageId);
     return historyBodyChunk(item && resolve(item), body);
@@ -204,14 +232,18 @@ export function versionedHistory(all, end, limit, bodyOrOptions, resolve = item 
   if (isAroundRequest(options)) return buildAnchoredHistoryWindow(all, { ...options, limit }, resolve, budget);
   if (afterCursor != null) return buildForwardHistoryPage(all, { afterCursor, limit }, resolve, budget);
   const messages = [];
-  let start = Math.trunc(end), used = 0;
-  while (start > 0 && messages.length < limit) {
-    const item = projectHistoryItem(resolve(all[start - 1]), budget);
-    const size = encodedSize(item) + 1;
-    if (messages.length && used + size > budget) break;
+  let start = Math.trunc(end), used = 2, hasDialogue = false;
+  const backfill = options.ensureDialogue === true && beforeCursor == null && start === all.length;
+  const maxItems = backfill ? limit + maxInitialDialogueBackfill : limit;
+  while (start > 0 && messages.length < maxItems) {
+    if (messages.length >= limit && hasDialogue) break;
+    const item = projectHistoryItem(resolve(all[start - 1]), budget - 2);
+    const size = encodedSize(item) + (messages.length ? 1 : 0);
+    if (used + size > budget) break;
     messages.unshift(item);
     start--;
     used += size;
+    if (backfill && !hasDialogue) hasDialogue = isVisibleDialogue(item);
   }
   return { historyVersion: 2, messages, nextCursor: start ? String(start) : null, hasMore: start > 0 };
 }

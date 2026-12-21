@@ -158,12 +158,20 @@ await offlineBridge.sendEvent({
   tool: "exec",
   input: { command: "python3 migrate_production.py" },
 });
+await offlineBridge.close();
 const offlinePage = new LocalAuditStore({ stateDir }).list("offline-session", {
   category: "change",
 });
 assert.equal(offlinePage.records.length, 1);
 assert.equal(offlinePage.records[0].outcome, "started");
-await offlineBridge.close();
+const reader = new LocalAuditStore({ stateDir });
+const writer = new LocalAuditStore({ stateDir });
+assert.equal(reader.list("offline-session").records.length, 1);
+writer.appendEvent({ ...session, sessionId: "offline-session" }, {
+  type: "agent.interaction.requested", interactionId: "new-approval", kind: "permission",
+});
+assert.equal(reader.list("offline-session", { category: "approval" }).records.length, 1);
+assert.equal(reader.list("offline-session", { category: "change" }).records.length, 1);
 if (previousHome == null) delete process.env.ORIGINROUTER_HOME;
 else process.env.ORIGINROUTER_HOME = previousHome;
 

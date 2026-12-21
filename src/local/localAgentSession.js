@@ -137,6 +137,7 @@ import {
   CLAUDE_AVAILABLE_MODES,
   CODEX_AVAILABLE_MODES,
   buildModeStatusEvent,
+  createClaudePreToolUseDecision,
   extractOriginRouterOptions,
   handleRemoteEvent,
   normalizePtyInteraction,
@@ -762,6 +763,22 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   let idleTimeoutStop = false;
   let catalogSyncTail = Promise.resolve({ ok: true, skipped: true });
   let syncCatalog = () => Promise.resolve({ ok: false, skipped: true });
+  const startupInteractionEvents = [];
+  const sendInteractionToDaemon = (event) => {
+    if (controlReady) void localAgentBridge?.sendEvent(event).catch(() => {});
+    else startupInteractionEvents.push(event);
+  };
+  const finishDaemonBridge = async (bridge, event, status) => {
+    let timer;
+    const deadline = new Promise((resolve) => { timer = setTimeout(resolve, 1200); });
+    try {
+      await Promise.race([bridge.sendEvent(event).catch(() => {}), deadline]);
+      // Closing journals events still in the outbox before its network cleanup.
+      await Promise.race([bridge.close(status).catch(() => {}), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const sendTransientEvent = async (event) => {
     event = applyConfiguredPricing(event, {
       source: providerSource,
@@ -798,45 +815,39 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       || (transientEvent.type === "agent.model.status" && transientEvent.accepted === true)
       ? syncCatalog("running")
       : Promise.resolve();
+    void catalogSync.catch(() => {});
     if (!controlReady) {
-      await catalogSync;
+      if (transientEvent.type === "agent.interaction.auto_resolved") sendInteractionToDaemon(transientEvent);
       return;
     }
-    await Promise.all([
-      send("agent.stream.event", { event: transientEvent }),
-      report("agent.event", { event: transientEvent }),
-      localAgentBridge?.sendEvent(transientEvent),
-      catalogSync,
-    ]);
+    void send("agent.stream.event", { event: transientEvent }).catch(() => {});
+    void report("agent.event", { event: transientEvent }).catch(() => {});
+    void localAgentBridge?.sendEvent(transientEvent).catch(() => {});
   };
   const interactions = new PendingInteractionRegistry({
     onRequested: async (request) => {
       adapter.onInteractionRegistered?.(request);
       const stampedRequest = turnTracker.stampEvent(request);
-      await Promise.all([
-        send("agent.interaction.requested", stampedRequest),
-        report("agent.event", { event: stampedRequest }),
-        localAgentBridge?.sendEvent(stampedRequest),
-      ]);
+      void send("agent.interaction.requested", stampedRequest).catch(() => {});
+      void report("agent.event", { event: stampedRequest }).catch(() => {});
+      sendInteractionToDaemon(stampedRequest);
     },
     onResult: async (result) => {
       const event = turnTracker.stampEvent({
         type: "agent.interaction.result",
         ...result,
       });
-      await Promise.all([
-        send("agent.interaction.result", event),
-        localAgentBridge?.sendEvent(event),
-        report("agent.event", {
-          event: {
-            type: `agent.interaction.${result.status}`,
-            interactionId: result.interactionId,
-            reason: result.reason,
-            turn_state: event.turn_state,
-            turn_seq: event.turn_seq,
-          },
-        }),
-      ]);
+      void send("agent.interaction.result", event).catch(() => {});
+      sendInteractionToDaemon(event);
+      void report("agent.event", {
+        event: {
+          type: `agent.interaction.${result.status}`,
+          interactionId: result.interactionId,
+          reason: result.reason,
+          turn_state: event.turn_state,
+          turn_seq: event.turn_seq,
+        },
+      }).catch(() => {});
     },
   });
   const permissionState = createAgentPermissionStateTracker({
@@ -1047,7 +1058,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     interactionId: request.interactionId,
     kind: request.kind,
     title: request.title,
-    autonomyProfile,
+    autonomyProfile: resolved.autonomyProfile ?? autonomyProfile,
     autonomyScope: resolved.scope,
     reason: applied ? resolved.reason : "native_interaction_not_pending",
     status: applied ? "applied" : "failed",
@@ -1162,6 +1173,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         }
         await publishStructuredAgentEvent(displayEvent, {
           interactions, registeredInteractions, publish: sendTransientEvent,
+          cancelInteractionsOnIdle: agent !== "claude",
         });
         if (acpOutputSampler) {
           if (event.type === 'agent.task.started') acpOutputSampler.reset(event.supervisorTurnId);
@@ -1285,11 +1297,10 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     nativeCatalog = null;
     if (agent === 'agy' && localAgentBridge) {
       const bridge = localAgentBridge;
-      await bridge.sendEvent({ type: 'session.exited', provider: agent,
+      await finishDaemonBridge(bridge, { type: 'session.exited', provider: agent,
         runtime: requestedRuntime || 'agy-pty', sessionId, code: code ?? null, signal: signal ?? null,
         ...(idleTimeoutStop ? { reason: 'idle_timeout', preserveActivityAt: true } : {}),
-        ...(handover ? { handover } : {}) });
-      await bridge.close(terminalStatus);
+        ...(handover ? { handover } : {}) }, terminalStatus);
       localAgentBridge = null;
     }
     // Publish the terminal conversation status FIRST, before the cleanup
@@ -1330,12 +1341,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     }
     cleanup();
     turnTracker.terminate();
+    void report("session.exited", {
+      code,
+      signal,
+      ...(idleTimeoutStop ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
+    }).catch(() => {});
     const reportExitPromise = Promise.race([
-      report("session.exited", {
-        code,
-        signal,
-        ...(idleTimeoutStop ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
-      }),
+      runtimeReporter.flush(),
       new Promise((resolve) => setTimeout(resolve, 1200)),
     ]).catch(() => ({ ok: false }));
     // The process's own end, told to the device's event tail.
@@ -1351,7 +1363,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     // It has to go out before the bridge closes: `close()` flushes what is
     // pending and unregisters the session, and a closed bridge delivers
     // nothing.
-    await localAgentBridge?.sendEvent({
+    if (localAgentBridge) await finishDaemonBridge(localAgentBridge, {
       type: "session.exited",
       provider: agent,
       runtime: metadata?.runtime ?? null,
@@ -1360,8 +1372,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       signal: signal ?? null,
       ...(idleTimeoutStop ? { reason: "idle_timeout", preserveActivityAt: true } : {}),
       ...(handover ? { handover } : {}),
-    });
-    await localAgentBridge?.close(terminalStatus);
+    }, terminalStatus);
     localAgentBridge = null;
     recordSessionExit();
     send("session.exited", { code, signal });
@@ -1537,10 +1548,21 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   }
   if (typeof adapter.beforeStart === "function") {
     try {
+      const onPreToolUse = agent === "claude" ? createClaudePreToolUseDecision({
+        getProfile: () => autonomyProfile,
+        workspaceApprovalPolicy,
+        onAutoResolved: (tool) => publishAutoResolved({
+          interactionId: `claude-pretool-${randomUUID()}`, kind: "permission", title: tool.slice(0, 191),
+        }, {
+          action: "allow", autonomyProfile: "unrestricted", reason: "unrestricted_profile",
+        }),
+      }) : undefined;
       await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, attachmentContext, relayClient: null, send,
         onEventsReady: () => {
           if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
         },
+        onInteractionRequest: registerInteraction,
+        onPreToolUse,
         interactions, resolveInteraction: payload => interactions.resolve(payload),
         resolveCodexInteraction: (request, { signal, onManualFallback }) =>
           resolveWithCurrentAutonomy(request, signal, onManualFallback),
@@ -2076,6 +2098,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // names the conversation and not the attempt.
   adoptResolvedConversation();
   controlReady = true;
+  for (const event of startupInteractionEvents.splice(0)) sendInteractionToDaemon(event);
   await adapter.onRegistered?.();
   void syncCatalog("running");
   stopSessionHeartbeat = startAgentSessionHeartbeat({
