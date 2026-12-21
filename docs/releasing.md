@@ -37,7 +37,9 @@ access. Recheck immediately before the first publish because availability can ch
 
 ## Every release
 
-1. Update `package.json` and `src/constants.js` to the same SemVer version.
+1. Update `package.json` and `package-lock.json` (both the top-level `version`
+   and `packages[""].version`) to the same SemVer version. `src/constants.js`
+   derives `VERSION` from `package.json` at runtime.
 2. Update release notes and user-facing migration notes.
 3. Run `npm test`, `npm run release:check`, and `npm pack --dry-run`.
    Confirm the Windows smoke job also passes, including both generated command

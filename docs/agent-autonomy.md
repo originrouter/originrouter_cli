@@ -22,8 +22,14 @@ Start a session with a profile:
 ```bash
 originrouter claude --originrouter-autonomy guarded
 originrouter claude-terminal --originrouter-autonomy unrestricted
+originrouter codex --originrouter-autonomy guarded
 originrouter codex-terminal --originrouter-autonomy guarded
 ```
+
+`originrouter codex` applies the profile through its native bridge on compatible
+interactive launches. Older Codex versions and local-only launch options use the
+pure PTY path, where Codex owns approvals and sessions report
+`autonomyControl=unsupported`.
 
 `--originrouter-auto-approve` is an alias for guarded mode.
 
@@ -92,9 +98,12 @@ interactive even if every scope is selected.
   automatic only in full mode.
 - `item/tool/requestUserInput` questions and MCP elicitation remain
   interactive.
-- The native Codex TUI shares manual approvals on compatible launches and
-  retains its native permission policy. It reports `autonomyControl=unsupported`; use
-  `originrouter codex-terminal` when unattended approval control is required.
+- The native Codex TUI shares command/file/permission approvals and questions
+  through the native bridge on compatible launches, and applies the selected
+  OriginRouter policy. Explicit `approval_policy="untrusted"` is rejected on
+  startup with exit code 64. Older versions and local-only launch options fall
+  back to pure PTY mode, where Codex owns approvals and sessions report
+  `autonomyControl=unsupported`.
 
 ## Wire events
 

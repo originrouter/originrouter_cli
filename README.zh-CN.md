@@ -82,23 +82,23 @@ Claude/Codex 网关模式由 OriginRouter 网关切换实际模型，原生模�
 | 执行中追问 / 侧对话 | 受 TUI 输入与面板限制；不提供结构化侧对话控制 | 支持运行时接入的消息与 `/btw` 侧对话 |
 | App `/` 命令 | 整理后的命令注入；原生面板操作不等于结构化 App 控制 | 已接入的 SDK / app-server 命令与结果 |
 | App 图片/文件内容块 | 当前未开放 | 当前未开放 |
-| OriginRouter 设备工具 / 自动恢复 | 不开放完整 managed 能力 | 已接入会话绑定的设备工具与运行监督 |
+| OriginRouter 设备工具 / 自动恢复 | 支持会话绑定的设备工具与自定义指令（传入原生 `--strict-mcp-config` / `--system-prompt` 时停用）；不开放自动恢复 | 已接入会话绑定的设备工具、自定义指令与运行监督 |
 | 打断、停止、恢复对话 | 支持；通过原生进程与对话恢复 | 支持；通过 SDK 及会话生命周期 |
 
 ### Codex
 
 | 能力 | 终端 `originrouter codex` + App 跟进 | App 后台新建 Codex |
 | --- | --- | --- |
-| 底层 / 本地界面 | 官方 TUI 与 PTY；有原生终端 | 官方 app-server；没有原生 TUI |
+| 底层 / 本地界面 | 官方 TUI 与 PTY；兼容启动通过本机 app-server 桥接 | 官方 app-server；没有原生 TUI |
 | 消息、历史、工具与活动 | 支持；PTY 输入与 rollout 日志 | 支持；结构化请求与事件 |
-| App 结构化审批 / 问答 / MCP 表单 | 未接入该原生 TUI 的阻塞控制通道，需在终端处理 | 支持官方 app-server 暴露的审批、用户输入和 elicitation |
-| 原生配置下 App 切模型 / 思考深度 | 未提供该 TUI 的原生 setter；设置不可用 | 支持官方模型目录、配置及确认 |
-| App 切执行模式 / 自主权限配置 | 原生 TUI 不开放结构化控制 | 支持运行时报告的模式和权限控制 |
+| App 结构化审批 / 问答 / MCP 表单 | 兼容启动时通过原生桥接与终端共享命令/文件/权限审批和问答；纯 PTY 回退仍需在终端处理 | 支持官方 app-server 暴露的审批、用户输入和 elicitation |
+| App 切模型 / 思考深度 | 路由会话通过网关别名切换上游模型；`--native-config` 使用官方目录并确认切换；桥接支持当前模型支持的思考深度 | 支持官方模型目录、配置及确认 |
+| App 切执行模式 / 自主权限配置 | 桥接支持 Default/Plan 模式与 OriginRouter 自主执行策略；纯 PTY 回退不可用 | 支持运行时报告的模式和权限控制 |
 | 计划、压缩、用量与历史镜像 | 读取原生日志中已暴露的事件 | 读取正式 app-server 事件与结果 |
 | 侧对话、后台终端管理 | 本地原生功能；不提供对应结构化 App 控制 | 支持已接入的 fork 侧对话及后台终端命令 |
 | App `/` 命令 | 整理后的命令注入；原生面板操作不等于结构化 App 控制 | 已接入的 SDK / app-server 命令与结果 |
 | App 图片/文件内容块 | 当前未开放 | 当前未开放 |
-| OriginRouter 设备工具 / 自动恢复 | 不开放完整 managed 能力 | 已接入会话绑定的设备工具与运行监督 |
+| OriginRouter 设备工具 / 自动恢复 | 兼容桥接启动提供会话绑定的设备工具与自定义指令；不开放自动恢复 | 已接入会话绑定的设备工具、自定义指令与运行监督 |
 | 打断、停止、恢复对话 | 支持；通过原生进程与对话恢复 | 支持；通过 app-server 及会话生命周期 |
 
 若希望在终端显式选择受管运行时，可使用 `originrouter claude-terminal` 或
@@ -268,6 +268,7 @@ originrouter --mode plan-build-verify "准备并验证这次迁移"
 | 运行 Codex | `originrouter codex` |
 | 检查安装和连接状态 | `originrouter doctor` |
 | 初始化或修复本机环境 | `originrouter setup` |
+| 配置 CLI 更新方式 | `originrouter config set updates.mode auto\|manual\|off` / `originrouter config set updates.channel stable\|beta` |
 | 登录或退出账户 | `originrouter login` / `originrouter logout` |
 | 管理模型服务 | `originrouter provider` |
 | 查看路由 | `originrouter route list` |

@@ -3,6 +3,108 @@
 All notable changes to OriginRouter CLI will be documented here. The project
 uses Semantic Versioning and follows the Keep a Changelog structure.
 
+## 0.8.1 - 2026-12-21
+
+### Added
+
+- **Update channels and staged updates.** `originrouter config set
+  updates.mode auto|manual|off` and `updates.channel stable|beta` choose how
+  the CLI updates; `config unset` restores the defaults and a legacy
+  `prompt` mode becomes `manual`. In `auto` mode the daemon checks on its
+  schedule, stages a matching release while sessions are running and
+  activates it once the device has been idle for three minutes.
+- **Remote update controls.** The App can read update status and check,
+  install or roll back through the Local API and Relay (`GET
+  /updates/status`, `PUT /updates/config`, `POST
+  /updates/check|install|rollback`). Operations are idempotent, and a
+  refused action returns `409` with the counts of sessions, managed agents
+  and collaboration runs in the way.
+- **Session context inspection.** `GET /agent/local/sessions/:id/context`,
+  `GET /agent/local/context/file` and `POST
+  /agent/local/context/wire-snapshot` show the context assembled for a
+  session — MCP servers, skills, rules, hooks, slash commands, custom
+  instructions and device tool groups — alongside token estimates and
+  redacted previews of the outgoing proxy request.
+- **Device tool and instruction controls.** The `agent.injections`
+  configuration chooses whether the `remote_env` and `scheduled` device
+  tool groups are exposed and manages up to 32 custom instructions targeted
+  at Claude Code, Codex or both, through `GET`/`PUT
+  /agent/local/injections`. Antigravity's device MCP configuration stays in
+  sync. Native `originrouter claude` receives them through a private
+  `--mcp-config` entry and `--append-system-prompt` (suppressed when
+  `--strict-mcp-config` or `--system-prompt` is passed), and native Codex
+  receives them through the bridge's app-server configuration and developer
+  instructions.
+- **Native extension management.** Compatible App versions can list, add,
+  edit, target, test and remove MCP servers, skills, workspace rules and
+  hooks for Claude Code, Codex and Antigravity. Managed OriginRouter MCP
+  entries are protected, credentials are redacted, and MCP connectivity can
+  be probed. Skills installed from the App are kept in a per-device managed
+  store instead of the shared `.agents/skills` directory, and workspace
+  rules can be edited and linked into a workspace.
+- **Native Codex control and gateway routing.** Native Codex sessions
+  support shared command/file/permission approvals and questions, Default
+  and Plan modes, model and model-supported effort, and unattended
+  execution through the bridge; explicit `approval_policy="untrusted"` is
+  rejected on startup with exit code 64. The gateway serves
+  `GET /v1/codex-models` with routed models and effort levels, clamps
+  reasoning effort per model, resolves session launch aliases and restores
+  the prior conversation's model on resume. Managed LiteLLM providers keep
+  an explicit `provider/model` alias, and remote coding gateways resolve
+  aliases the same way.
+- **Codex Astra models and persistent effort.** `gpt-6.3-astra`,
+  `gpt-6.2-astra` and `gpt-6-astra` are available in the model and effort
+  catalogs. `gpt-6.3-astra` adds a `persistent` effort level with a
+  long-running turn budget, and Codex event handling understands sleep/wait
+  items and namespaced tool names.
+- **Transcript outline and navigation.** Session history accepts `outline`
+  pages of user turns, `after` cursors for forward paging, and
+  `aroundMessageId` or `aroundIndex` for an anchored window that keeps more
+  newer than older messages. Antigravity history version 2 resolves omitted
+  user input.
+- **Session rail timestamps.** Conversation records persist a
+  `last_turn_at` column, and listings order live sessions first and the
+  rest by most recent turn, with normalized workspace paths for grouping.
+- **Runtime task switch.** The runtime task supervisor can be turned off
+  and on; disabling it cancels pending timers, loop recovery and recovery
+  attempts without losing stored state.
+
+### Changed
+
+- **Startup update checks no longer block or prompt.** When an update is
+  due, the CLI starts a detached check and shows a cooldown-limited notice
+  for an available update or a staged beta release; unattended sessions
+  skip the check entirely.
+- **Claude and Antigravity interaction state is more reliable.**
+  Authoritative idle events clear stale notices and native confirmation
+  dialogs, duplicate permission and elicitation requests are handled once,
+  and pending interactions track delivery so cancelled or expired requests
+  cannot be answered late.
+- **Codex configuration edits preserve comments and formatting.** TOML
+  patching keeps multiline strings, comments and existing keys, and
+  Antigravity forwarders are preserved when MCP settings change.
+- **History requests stay compatible with older agents.** Agents that do
+  not accept the new rail fields retry without them on HTTP 422.
+- Command messages in `auth`, `remote` and `collaboration` describe
+  encrypted transport in plain language instead of "E2EE" jargon.
+
+### Fixed
+
+- **Update channel switches and retries.** The checker cache is keyed by
+  channel, the beta channel reads both `latest` and `beta` dist-tags, a
+  stale check cannot overwrite results after a channel switch, and the
+  daemon scheduler backs off and reschedules cleanly.
+- **Rollback clears staged state.** A rolled-back staged release is no
+  longer reapplied.
+- **Supervised managed daemons restart in process when updating.** Service
+  refresh and repair honor managed slots, an explicit repair is passed
+  through, and the Windows installer stops any existing target-slot service
+  before replacing files and matches daemon and supervisor paths safely.
+- **Interrupted history and tool events.** Codex JSONL scanning merges
+  sleep/wait history, parses string function-call arguments and namespaced
+  tool calls, and Antigravity emits authoritative turn state when a
+  previously busy session goes idle.
+
 ## 0.8.0 - 2026-12-15
 
 ### Added

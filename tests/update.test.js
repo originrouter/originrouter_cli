@@ -326,6 +326,7 @@ try {
       stateDir: unattendedDir,
       config: { updates: { mode: "auto" } },
       installContext: npmContext,
+      env: { ...process.env, CI: "true" },
       promptFn: async () => { unattendedPrompted = true; return "update"; },
       installFn: async () => { unattendedInstalled = true; return { updated: true }; },
     });

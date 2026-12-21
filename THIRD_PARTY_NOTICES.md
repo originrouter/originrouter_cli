@@ -62,10 +62,18 @@ The following direct dependencies declare the MIT License in their package
 metadata at the time of this notice:
 
 - `@modelcontextprotocol/sdk`
+- `@xterm/headless`
 - `better-sqlite3`
 - `node-pty`
+- `undici`
 - `ws`
 - `zod`
+
+The following direct dependencies declare other licenses in their package
+metadata at the time of this notice:
+
+- `qrcode-terminal` (Apache-2.0)
+- `smol-toml` (BSD-3-Clause)
 
 Their complete license texts and copyright notices are included in their
 respective package distributions. Transitive dependencies may use additional

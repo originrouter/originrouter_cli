@@ -85,23 +85,23 @@ uses the user's official Google login and quota, without OriginRouter model-prov
 | In-flight input / side conversations | Subject to native input/modal state; no structured side channel | Integrated SDK messaging and `/btw` side conversations |
 | App `/` commands | Curated injection; native panels do not become structured App controls | Integrated SDK / app-server commands and results |
 | App image/file content blocks | Not exposed by this integration | Not exposed by this integration |
-| OriginRouter device tools / automatic recovery | Full managed capabilities not exposed | Session-bound device tools and runtime supervision |
+| OriginRouter device tools / automatic recovery | Session-bound device tools and custom instructions (disabled by `--strict-mcp-config` / `--system-prompt`); automatic recovery not exposed | Session-bound device tools, custom instructions and runtime supervision |
 | Interrupt, stop and conversation resume | Supported through the native process | Supported through the SDK/session lifecycle |
 
 ### Codex
 
 | Capability | Terminal `originrouter codex`, followed from App | App-created Codex |
 | --- | --- | --- |
-| Runtime and local UI | Official TUI + PTY | Official app-server; no native TUI |
+| Runtime and local UI | Official TUI + PTY; compatible launches bridge to a local app-server | Official app-server; no native TUI |
 | Messages, history, tools and activity | PTY input and rollout logs | Structured requests and events |
-| Structured App approvals / questions / MCP forms | No blocking control channel for this TUI; answer locally | Public app-server approval, input and elicitation interfaces |
-| App native model / reasoning selection | No native TUI setters; disabled | Official model catalog, configuration and confirmation |
-| App execution mode / autonomy | Structured native TUI controls unavailable | Runtime-reported modes and policy controls |
+| Structured App approvals / questions / MCP forms | Shared command/file/permission approvals and questions through the native bridge; pure PTY fallback answers locally | Public app-server approval, input and elicitation interfaces |
+| App model / reasoning selection | Routed sessions switch upstream models through the gateway alias; `--native-config` uses the official catalogue and confirmed changes; model-supported effort through the bridge | Official model catalog, configuration and confirmation |
+| App execution mode / autonomy | Default and Plan modes and the OriginRouter unattended policy through the bridge; unavailable in pure PTY fallback | Runtime-reported modes and policy controls |
 | Plans, compaction and usage mirroring | Events exposed in native logs | Official app-server events and results |
 | Side conversations / background terminals | Native local features; structured App controls unavailable | Integrated fork side conversations and background terminal commands |
 | App `/` commands | Curated injection; native panels do not become structured App controls | Integrated SDK / app-server commands and results |
 | App image/file content blocks | Not exposed by this integration | Not exposed by this integration |
-| OriginRouter device tools / automatic recovery | Full managed capabilities not exposed | Session-bound device tools and runtime supervision |
+| OriginRouter device tools / automatic recovery | Session-bound device tools and custom instructions through the bridge on compatible launches; automatic recovery not exposed | Session-bound device tools, custom instructions and runtime supervision |
 | Interrupt, stop and conversation resume | Supported through the native process | Supported through app-server/session lifecycle |
 
 To select a managed runtime explicitly from a terminal, use `originrouter claude-terminal` or
@@ -286,6 +286,7 @@ See [remote access](https://originrouter.com/docs/originrouter-cli/remote),
 | Run Codex | `originrouter codex` |
 | Check installation and connectivity | `originrouter doctor` |
 | Initialize or repair the local runtime | `originrouter setup` |
+| Configure CLI updates | `originrouter config set updates.mode auto\|manual\|off` / `originrouter config set updates.channel stable\|beta` |
 | Sign in or sign out | `originrouter login` / `originrouter logout` |
 | Manage model services | `originrouter provider` |
 | Inspect routes | `originrouter route list` |

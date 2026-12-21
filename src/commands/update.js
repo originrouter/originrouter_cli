@@ -513,8 +513,9 @@ export function handleStartupUpdate({
   spawnFn,
 } = {}) {
   const mode = updateModeFromConfig(config);
-  if (mode === "off" || isUpdateCheckDisabledByEnv(env)) return { continue: true, mode };
+  if (mode === "off") return { continue: true, mode };
   if (isUnattendedSessionLaunch({ argv, env })) return { continue: true, mode, unattended: true };
+  if (isUpdateCheckDisabledByEnv(env)) return { continue: true, mode };
 
   const channel = updateChannelFromConfig(config);
   const state = readUpdateState(stateDir);
