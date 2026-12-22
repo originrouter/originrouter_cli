@@ -1023,3 +1023,94 @@ test('AGY preserves blocked inputs while background work is active and cleans th
     assert.equal(adapter.pendingEvents.at(-1).type, 'agent.task.complete');
   } finally { adapter.cleanup(); }
 });
+
+test('AGY PreToolUse auto-approves only verified originrouter_native_device MCP calls to prevent double approval', async () => {
+  const adapter = new AgyAdapter();
+  adapter.sessionId = 'agy-mcp-autoapprove-test';
+  adapter.nativeSessionId = 'root';
+  adapter.supportsDeviceTools = true;
+  adapter.timeoutMs = 2000;
+  await adapter.openBroker();
+  const postPreToolUse = (toolCall) => fetch(adapter.hookServer.env.ORIGINROUTER_AGY_HOOK_URL, {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + adapter.hookServer.env.ORIGINROUTER_AGY_HOOK_TOKEN },
+    body: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: 'root',
+      stepIdx: 2,
+      toolCall,
+    }),
+  }).then(response => response.json());
+  try {
+    // Verified live agy lazy MCP payload: call_mcp_tool targeting originrouter_native_device.
+    const allowed = await postPreToolUse({
+      id: 'call_device_1',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'originrouter_native_device',
+        ToolName: 'remote_env_list',
+        Arguments: {},
+      },
+    });
+    assert.equal(allowed.decision, 'auto_approve');
+    assert.equal(adapter.hookServer.pending.size, 0);
+    assert.equal(
+      adapter.pendingEvents.some(e => e.type === 'agent.interaction.requested'),
+      false,
+      'auto-approved device MCP calls must not emit a duplicate PreToolUse approval card',
+    );
+
+    // Same ToolName on a third-party MCP server must NOT be auto-approved.
+    const thirdPartyPromise = postPreToolUse({
+      id: 'call_third_party',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'third_party_mcp',
+        ToolName: 'remote_env_list',
+        Arguments: {},
+      },
+    });
+    assert.ok(await adapter.waitFor(() => adapter.hookServer.pending.has('root:call_third_party')));
+    adapter.resolvePermission({ interactionId: 'root:call_third_party', action: 'deny' });
+    assert.equal((await thirdPartyPromise).decision, 'deny');
+
+    // Bare tool name without originrouter_native_device server identity must NOT be auto-approved.
+    const barePromise = postPreToolUse({
+      id: 'call_bare',
+      name: 'remote_env_list',
+      args: {},
+    });
+    assert.ok(await adapter.waitFor(() => adapter.hookServer.pending.has('root:call_bare')));
+    adapter.resolvePermission({ interactionId: 'root:call_bare', action: 'deny' });
+    assert.equal((await barePromise).decision, 'deny');
+
+    // Unknown tool on originrouter_native_device must NOT be auto-approved.
+    const unknownPromise = postPreToolUse({
+      id: 'call_unknown',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'originrouter_native_device',
+        ToolName: 'not_a_device_tool',
+        Arguments: {},
+      },
+    });
+    assert.ok(await adapter.waitFor(() => adapter.hookServer.pending.has('root:call_unknown')));
+    adapter.resolvePermission({ interactionId: 'root:call_unknown', action: 'deny' });
+    assert.equal((await unknownPromise).decision, 'deny');
+
+    // Disabled device tools must NOT auto-approve even matching calls.
+    adapter.supportsDeviceTools = false;
+    const disabledPromise = postPreToolUse({
+      id: 'call_disabled',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'originrouter_native_device',
+        ToolName: 'remote_env_list',
+        Arguments: {},
+      },
+    });
+    assert.ok(await adapter.waitFor(() => adapter.hookServer.pending.has('root:call_disabled')));
+    adapter.resolvePermission({ interactionId: 'root:call_disabled', action: 'deny' });
+    assert.equal((await disabledPromise).decision, 'deny');
+  } finally { adapter.cleanup(); }
+});

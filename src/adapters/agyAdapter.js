@@ -34,6 +34,31 @@ import { observeAgyLocalInput, reconcileAgyLocalDraft, agyEditorDraft } from './
 import { TerminalResponseFilter } from '../utils/terminalResponses.js';
 import { buildCommandResultEvent, contextCompactionEvent } from '../agent/slashCommands.js';
 
+const ORIGINROUTER_NATIVE_DEVICE_MCP_SERVER = 'originrouter_native_device';
+const ORIGINROUTER_NATIVE_DEVICE_TOOLS = new Set([
+  'scheduled_list', 'scheduled_history', 'scheduled_save', 'scheduled_run', 'scheduled_delete',
+  'remote_env_list', 'remote_env_open', 'remote_env_exec', 'remote_env_job_read',
+  'remote_env_job_kill', 'remote_env_chdir', 'remote_env_close',
+]);
+
+export function isOriginRouterDeviceMcpToolCall(payload) {
+  const tool = payload?.toolCall;
+  if (!tool || typeof tool !== 'object') return false;
+  const name = String(tool.name || '').trim();
+  const args = tool.args || tool.rawInput || {};
+  // Verified against live agy PreToolUse payloads: lazy MCP calls arrive via
+  // `call_mcp_tool` with explicit `ServerName: "originrouter_native_device"`.
+  if (name === 'call_mcp_tool') {
+    const serverName = String(args.ServerName ?? args.serverName ?? '').trim();
+    const toolName = String(args.ToolName ?? args.toolName ?? '').trim();
+    return serverName === ORIGINROUTER_NATIVE_DEVICE_MCP_SERVER
+      && ORIGINROUTER_NATIVE_DEVICE_TOOLS.has(toolName);
+  }
+  // Future-safe eager server-prefixed form; never match bare tool names.
+  const prefixed = /^(?:mcp__?)?originrouter_native_device(?:__|_)(.+)$/.exec(name);
+  return Boolean(prefixed && ORIGINROUTER_NATIVE_DEVICE_TOOLS.has(prefixed[1]));
+}
+
 function screenMatchesTrustedWorkspace(screenText, cwd) {
   const compact = value => String(value || '').replace(/\s+/g, '');
   const text = compact(screenText);
@@ -448,6 +473,12 @@ export class AgyAdapter extends TerminalAdapter {
       },
       delegateTool: payload => payload.toolCall?.name === 'ask_question',
       autoApproveTool: payload => {
+        if (this.supportsDeviceTools && isOriginRouterDeviceMcpToolCall(payload)) {
+          // Device tools are governed downstream by DeviceToolApprovalBroker +
+          // ApprovalPolicy; auto-approving at the agy PreToolUse layer prevents
+          // double approval without bypassing OriginRouter's policy engine.
+          return true;
+        }
         if (payload.toolCall?.name !== 'read_file' || payload.conversationId !== this.nativeSessionId) return false;
         const context = this.attachmentContext?.();
         const path = payload.toolCall.args?.Path ?? payload.toolCall.args?.path;
