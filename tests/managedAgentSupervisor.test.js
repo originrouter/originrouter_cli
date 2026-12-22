@@ -279,6 +279,7 @@ for (const agentType of ["claude", "codex"]) {
     relayUrl: "https://relay.example.test",
     nodePath: "/usr/bin/node",
     binPath: "/opt/originrouter/bin/originrouter.js",
+    fdaGranted: false,
     spawnFn(command, args, options) {
       const c = new EventEmitter();
       c.pid = 5432;

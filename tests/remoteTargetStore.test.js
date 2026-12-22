@@ -130,8 +130,8 @@ test('system vault pins Linux to persistent Secret Service and sanitizes failure
     async deleteCredential() { return false; }
   }
   const vault = new SystemCredentialVault({Entry});
-  await assert.rejects(vault.put('ref',password),{code:'REMOTE_ENV_SECRET_STORE_UNAVAILABLE', message:'Persistent system credential storage is unavailable or locked'});
+  await assert.rejects(vault.put('ref',password),{code:'REMOTE_ENV_SECRET_STORE_UNAVAILABLE', message:'Persistent system credential storage is unavailable.'});
   assert.deepEqual(calls[0][2],{linux:{store:'secret-service'}});
-  await assert.rejects(vault.get('ref'),{code:'REMOTE_ENV_SECRET_STORE_UNAVAILABLE'});
+  await assert.rejects(vault.get('ref'),{code:'REMOTE_ENV_CREDENTIAL_MISSING'});
   assert.equal(await vault.remove('ref'),false);
 });

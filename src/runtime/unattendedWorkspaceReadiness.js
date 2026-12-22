@@ -760,6 +760,18 @@ function buildProbeFailureError({
     error.osError = osCode;
     return error;
   }
+  if (osCode === "ENOENT") {
+    const error = new Error("workspace directory does not exist");
+    error.code = "WORKSPACE_NOT_FOUND";
+    error.osError = osCode;
+    return error;
+  }
+  if (osCode === "ENOTDIR") {
+    const error = new Error("workspace path is not a directory");
+    error.code = "WORKSPACE_NOT_DIRECTORY";
+    error.osError = osCode;
+    return error;
+  }
   const error = new Error(
     message
       || "OriginRouter could not create and write a temporary preflight file in this workspace. Grant the daemon runtime access on the target device, then try authorization again.",

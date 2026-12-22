@@ -5,7 +5,8 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, parse, resolve } from "node:path";
+import { homedir } from "node:os";
 
 import Database from "better-sqlite3";
 
@@ -1938,23 +1939,45 @@ export class AgentCatalog {
   async authorizeWorkspaceForUnattended(path, { deviceId = "", subject = canonicalRuntimeSubject() } = {}) {
     const normalizedDeviceId = safeText(deviceId, 191);
     const normalizedSubject = safeText(subject, 4096);
-    const workspace = this.trustWorkspace(path, { deviceId: normalizedDeviceId });
-    const scopeId = osProtectionScopeForPath(workspace.canonical_path, {
+    let requested = safeText(path, 4096);
+    if (!requested) {
+      throw workspaceTrustError("WORKSPACE_NOT_FOUND", "workspace path is required");
+    }
+    if (requested === "~") requested = homedir();
+    else if (/^~[\\/]/.test(requested)) requested = join(homedir(), requested.slice(2));
+    const absolute = resolve(requested);
+    if (absolute === parse(absolute).root) {
+      throw workspaceTrustError("WORKSPACE_UNSAFE", "filesystem root cannot be trusted as a workspace");
+    }
+    const systemRoots = process.platform === "win32"
+      ? [join(parse(absolute).root, "Windows"), join(parse(absolute).root, "Program Files")]
+      : ["/bin", "/dev", "/etc", "/proc", "/sbin", "/sys", "/System", "/usr"];
+    if (systemRoots.some((root) => isWithinPath(absolute, root))) {
+      throw workspaceTrustError("WORKSPACE_UNSAFE", "system directories cannot be trusted as Agent workspaces");
+    }
+    const scopeId = osProtectionScopeForPath(absolute, {
       execPath: normalizedSubject || process.execPath,
     });
-    // Clear a previous grant before re-checking it. If the OS policy changed
-    // or the user dismisses the prompt, a stale record must never make a
-    // future remote launch appear eligible.
-    this.db.prepare(`
-      UPDATE agent_workspaces
-      SET unattended_authorized_at = '', unattended_authorization_subject = ''
-      WHERE workspace_id = ?
-    `).run(workspace.workspace_id);
+    // Clear any previous grant via metadata-only lookup before probing so a
+    // failed re-check never leaves a stale grant behind and never touches the
+    // protected filesystem on the daemon thread prior to the child probe.
+    const existing = this.getRegisteredWorkspaceWithoutFilesystem(absolute, {
+      deviceId: normalizedDeviceId,
+    });
+    if (existing?.workspace_id) {
+      this.db.prepare(`
+        UPDATE agent_workspaces
+        SET unattended_authorized_at = '', unattended_authorization_subject = ''
+        WHERE workspace_id = ?
+      `).run(existing.workspace_id);
+    }
     try {
-      // This method is intentionally invoked only by an explicit local command.
-      // On macOS it may cause the one-time TCC prompt while a user is present.
-      requireUnattendedWorkspace(workspace.canonical_path, { allowProtectedPaths: true });
-      await preflightUnattendedWorkspaceAuthorizationAsync(workspace.canonical_path, {
+      // Fail fast on macOS FDA-only directories before spawning the probe.
+      requireUnattendedWorkspace(absolute, { allowProtectedPaths: true, checkAccess: false });
+      // Run the child-process probe BEFORE trustWorkspace() calls statSync/lstatSync,
+      // so macOS TCC / FDA EPERM is surfaced as MACOS_TCC_DENIED / MACOS_FDA_REQUIRED
+      // instead of being swallowed as WORKSPACE_NOT_FOUND.
+      await preflightUnattendedWorkspaceAuthorizationAsync(absolute, {
         execPath: normalizedSubject || process.execPath,
       });
     } catch (error) {
@@ -1968,15 +1991,19 @@ export class AgentCatalog {
       }
       throw error;
     }
+    const workspace = this.trustWorkspace(absolute, { deviceId: normalizedDeviceId });
     const authorizedAt = iso(this.now());
     this.db.prepare(`
       UPDATE agent_workspaces
       SET unattended_authorized_at = ?, unattended_authorization_subject = ?, updated_at = ?
       WHERE workspace_id = ?
     `).run(authorizedAt, normalizedSubject, authorizedAt, workspace.workspace_id);
-    if (scopeId) {
+    const canonicalScopeId = osProtectionScopeForPath(workspace.canonical_path, {
+      execPath: normalizedSubject || process.execPath,
+    }) || scopeId;
+    if (canonicalScopeId) {
       this.recordOsScopeGrant({
-        scopeId,
+        scopeId: canonicalScopeId,
         deviceId: normalizedDeviceId,
         subject: normalizedSubject,
       });

@@ -35,24 +35,26 @@ function isSamePath(left, right) {
     : a === b;
 }
 
-export function requireRegisteredOrSafeWorkspacePath(path, { catalog, deviceId, scopeGrants } = {}) {
+export function requireRegisteredOrSafeWorkspacePath(path, { catalog, deviceId, scopeGrants, fdaGranted } = {}) {
   const registered = catalog?.getRegisteredWorkspaceWithoutFilesystem?.(path, { deviceId });
   const readiness = assessRegisteredWorkspaceForUnattended(
     registered || { canonical_path: path, device_id: deviceId },
-    { checkAccess: false, catalog, deviceId, scopeGrants },
+    { checkAccess: false, catalog, deviceId, scopeGrants, fdaGranted },
   );
-  if (readiness.remote_eligible && (registered?.trusted || detectMacosFullDiskAccess() || !osProtectionScopeForPath(path))) {
+  const hasFda = fdaGranted === undefined ? detectMacosFullDiskAccess() : Boolean(fdaGranted);
+  if (readiness.remote_eligible && (registered?.trusted || hasFda || !osProtectionScopeForPath(path))) {
     return registered;
   }
+  const scopeId = osProtectionScopeForPath(path);
   const hasScopeGrant = Boolean(
-    osProtectionScopeForPath(path)
-    && (scopeGrants?.get?.(osProtectionScopeForPath(path)) ?? catalog?.getOsScopeGrant?.(osProtectionScopeForPath(path), { deviceId })),
+    scopeId
+    && (scopeGrants?.get?.(scopeId) ?? catalog?.getOsScopeGrant?.(scopeId, { deviceId })),
   );
   if (readiness.remote_eligible && hasScopeGrant) {
     return registered;
   }
   if (!registered?.trusted || !readiness.remote_eligible) {
-    requireRemoteWorkspacePathPreflight(path);
+    requireRemoteWorkspacePathPreflight(path, { fdaGranted });
   }
   return registered;
 }
@@ -230,12 +232,24 @@ export async function browseAgentWorkspaces({
   ) {
     pageEntries.pop();
   }
+  const currentWorkspaceRecord = current.workspace || (
+    (listError || current.readiness?.remote_eligible === false)
+      ? {
+          workspace_id: "",
+          device_id: deviceId || "",
+          display_name: basename(location.currentPath) || location.currentPath,
+          canonical_path: location.currentPath,
+          repo_root: "",
+          trusted: false,
+        }
+      : null
+  );
   return {
     current_path: location.currentPath,
     parent_path: parent === location.currentPath ? "" : parent,
     is_home_root: isSamePath(location.currentPath, homedir()),
     query: location.prefix,
-    current_workspace: publicWorkspace(current.workspace, current.readiness),
+    current_workspace: publicWorkspace(currentWorkspaceRecord, current.readiness),
     list_error: listError,
     entries: pageEntries,
     truncated: entries.length > pageEntries.length,

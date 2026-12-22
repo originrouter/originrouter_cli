@@ -37,8 +37,6 @@ import {
 } from "../runtime/aiReviewPolicy.js";
 import {
   assessRegisteredWorkspaceForUnattended,
-  detectMacosFullDiskAccess,
-  osProtectionScopeForPath,
   requireRemoteWorkspacePathPreflight,
 } from "../runtime/unattendedWorkspaceReadiness.js";
 
@@ -75,6 +73,7 @@ export class ManagedAgentSupervisor {
     findLiveConversationHolderFn = null,
     nodePath = process.execPath,
     binPath = fileURLToPath(new URL("../../bin/originrouter.js", import.meta.url)),
+    fdaGranted = undefined,
   }) {
     this.catalog = catalog;
     this.deviceId = deviceId;
@@ -88,6 +87,7 @@ export class ManagedAgentSupervisor {
     this.findLiveConversationHolderFn = findLiveConversationHolderFn;
     this.nodePath = nodePath;
     this.binPath = binPath;
+    this.fdaGranted = fdaGranted;
     this.launches = new Map();
     this.pendingLaunches = new Map();
     this.capabilityRead = null;
@@ -290,13 +290,20 @@ export class ManagedAgentSupervisor {
         workspaceReference,
         { deviceId: this.deviceId },
       );
-      const scopeId = osProtectionScopeForPath(workspaceReference);
-      const hasScopeGrant = Boolean(
-        scopeId && this.catalog?.getOsScopeGrant?.(scopeId, { deviceId: this.deviceId }),
+      const preflightReadiness = assessRegisteredWorkspaceForUnattended(
+        registered || { canonical_path: workspaceReference, device_id: this.deviceId },
+        {
+          checkAccess: false,
+          catalog: this.catalog,
+          deviceId: this.deviceId,
+          fdaGranted: this.fdaGranted,
+        },
       );
-      if (!registered?.unattended_authorized_at && !hasScopeGrant && !detectMacosFullDiskAccess()) {
+      if (!preflightReadiness.remote_eligible) {
         try {
-          requireRemoteWorkspacePathPreflight(workspaceReference);
+          requireRemoteWorkspacePathPreflight(workspaceReference, {
+            fdaGranted: this.fdaGranted,
+          });
         } catch (error) {
           throw launchError(
             error?.code || "WORKSPACE_UNATTENDED_UNAVAILABLE",
@@ -371,6 +378,7 @@ export class ManagedAgentSupervisor {
       const readiness = assessRegisteredWorkspaceForUnattended(workspace, {
         catalog: this.catalog,
         deviceId: this.deviceId,
+        fdaGranted: this.fdaGranted,
       });
       if (!readiness.remote_eligible) {
         const error = new Error(`${readiness.summary} ${readiness.action}`);

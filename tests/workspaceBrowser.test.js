@@ -90,7 +90,7 @@ try {
       unattended_authorized_at: "2026-11-28T00:00:00.000Z",
       unattended_authorization_subject: process.execPath,
     };
-    const context = { deviceId: "device-1", catalog: {
+    const context = { deviceId: "device-1", fdaGranted: false, catalog: {
       getRegisteredWorkspaceWithoutFilesystem: () => registered,
     } };
     assert.equal(requireRegisteredOrSafeWorkspacePath(protectedPath, context), registered);
@@ -130,6 +130,9 @@ try {
       assert.equal(page.current_path, realpathSync(sealed), "an unreadable directory is still a location");
       assert.deepEqual(page.entries, [], "an unreadable directory degrades to an empty page");
       assert.equal(page.list_error, "EACCES", "the page names the OS error");
+      assert.ok(page.current_workspace, "unreadable untrusted directory still carries readiness metadata");
+      assert.equal(page.current_workspace.trusted, false);
+      assert.equal(page.current_workspace.unattended_execution?.reason_category, "os_denied");
     } finally {
       chmodSync(sealed, 0o755);
     }
