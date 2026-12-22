@@ -3,8 +3,11 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   assessRegisteredWorkspaceForUnattended,
+  detectMacosFullDiskAccess,
+  osProtectionScopeForPath,
   requireRemoteWorkspacePathPreflight,
 } from "../runtime/unattendedWorkspaceReadiness.js";
+import { canonicalPath as canonicalizePath } from "../persistence/agentCatalogPrimitives.js";
 
 const DEFAULT_LIMIT = 40;
 const MAX_LIMIT = 80;
@@ -23,9 +26,32 @@ export function expandWorkspaceBrowsePath(value) {
   return text;
 }
 
-export function requireRegisteredOrSafeWorkspacePath(path, { catalog, deviceId }) {
+function isSamePath(left, right) {
+  const a = canonicalizePath(left);
+  const b = canonicalizePath(right);
+  if (!a || !b) return false;
+  return process.platform === "win32"
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+export function requireRegisteredOrSafeWorkspacePath(path, { catalog, deviceId, scopeGrants } = {}) {
   const registered = catalog?.getRegisteredWorkspaceWithoutFilesystem?.(path, { deviceId });
-  if (!registered?.trusted || !assessRegisteredWorkspaceForUnattended(registered, { checkAccess: false }).remote_eligible) {
+  const readiness = assessRegisteredWorkspaceForUnattended(
+    registered || { canonical_path: path, device_id: deviceId },
+    { checkAccess: false, catalog, deviceId, scopeGrants },
+  );
+  if (readiness.remote_eligible && (registered?.trusted || detectMacosFullDiskAccess() || !osProtectionScopeForPath(path))) {
+    return registered;
+  }
+  const hasScopeGrant = Boolean(
+    osProtectionScopeForPath(path)
+    && (scopeGrants?.get?.(osProtectionScopeForPath(path)) ?? catalog?.getOsScopeGrant?.(osProtectionScopeForPath(path), { deviceId })),
+  );
+  if (readiness.remote_eligible && hasScopeGrant) {
+    return registered;
+  }
+  if (!registered?.trusted || !readiness.remote_eligible) {
     requireRemoteWorkspacePathPreflight(path);
   }
   return registered;
@@ -95,14 +121,21 @@ export async function browseAgentWorkspaces({
   remote = false,
 } = {}) {
   const normalizedLimit = Math.max(1, Math.min(MAX_LIMIT, Number(limit) || DEFAULT_LIMIT));
-  const checkPath = remote ? (candidate) => requireRegisteredOrSafeWorkspacePath(candidate, { catalog, deviceId }) : null;
+  const scopeGrants = new Map(
+    (catalog?.listOsScopeGrants?.({ deviceId }) || []).map((grant) => [grant.scope_id, grant]),
+  );
+  const checkPath = remote ? (candidate) => requireRegisteredOrSafeWorkspacePath(candidate, { catalog, deviceId, scopeGrants }) : null;
   const location = await resolveBrowseLocation(path, query, checkPath);
   const workspaceInfo = (canonicalPath) => {
     const exact = catalog?.getRegisteredWorkspaceWithoutFilesystem
       ? catalog.getRegisteredWorkspaceWithoutFilesystem(canonicalPath, { deviceId })
       : catalog?.getWorkspace(canonicalPath, { deviceId });
-    // Inherited trust does not establish OS access to a protected child.
-    const readiness = assessRegisteredWorkspaceForUnattended({ ...exact, canonical_path: canonicalPath });
+    // Inherited trust does not establish OS access to a protected child,
+    // except via an explicit OS protection domain grant or macOS FDA.
+    const readiness = assessRegisteredWorkspaceForUnattended(
+      { ...exact, canonical_path: canonicalPath },
+      { catalog, deviceId, scopeGrants },
+    );
     const workspace = exact?.trusted
       ? exact
       : (!remote || readiness.status !== "requires_local_authorization")
@@ -156,6 +189,36 @@ export async function browseAgentWorkspaces({
     sensitivity: "base",
   }));
   const current = workspaceInfo(location.currentPath);
+  if (listError === "EACCES" || listError === "EPERM") {
+    const scopeId = current.readiness?.scope_id ?? osProtectionScopeForPath(location.currentPath);
+    const isDarwin = process.platform === "darwin";
+    const isWin = process.platform === "win32";
+    const osDeniedCode = current.readiness?.code === "MACOS_FDA_REQUIRED"
+      ? "MACOS_FDA_REQUIRED"
+      : (isDarwin && scopeId)
+        ? "MACOS_TCC_DENIED"
+        : (isWin && scopeId === "win32:cfa")
+          ? "WINDOWS_CFA_DENIED"
+          : "WORKSPACE_ACCESS_UNAVAILABLE";
+    const osSettingsHint = current.readiness?.os_settings_hint || (
+      osDeniedCode === "MACOS_FDA_REQUIRED"
+        ? "系统设置 → 隐私与安全性 → 完全磁盘访问权限"
+        : osDeniedCode === "MACOS_TCC_DENIED"
+          ? "系统设置 → 隐私与安全性 → 文件与文件夹（或完全磁盘访问权限）"
+          : osDeniedCode === "WINDOWS_CFA_DENIED"
+            ? "Windows 安全中心 → 病毒和威胁防护 → 勒索软件防护 → 允许应用通过受控文件夹访问"
+            : null
+    );
+    current.readiness = {
+      ...current.readiness,
+      status: "blocked",
+      remote_eligible: false,
+      code: osDeniedCode,
+      reason_category: "os_denied",
+      os_settings_hint: osSettingsHint,
+      os_error: listError,
+    };
+  }
   const parent = dirname(location.currentPath);
   const pageEntries = entries.slice(0, normalizedLimit);
   // Bridge control messages are capped at 128 KiB. Very deep paths can make
@@ -170,6 +233,7 @@ export async function browseAgentWorkspaces({
   return {
     current_path: location.currentPath,
     parent_path: parent === location.currentPath ? "" : parent,
+    is_home_root: isSamePath(location.currentPath, homedir()),
     query: location.prefix,
     current_workspace: publicWorkspace(current.workspace, current.readiness),
     list_error: listError,

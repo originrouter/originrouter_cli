@@ -37,6 +37,8 @@ import {
 } from "../runtime/aiReviewPolicy.js";
 import {
   assessRegisteredWorkspaceForUnattended,
+  detectMacosFullDiskAccess,
+  osProtectionScopeForPath,
   requireRemoteWorkspacePathPreflight,
 } from "../runtime/unattendedWorkspaceReadiness.js";
 
@@ -288,7 +290,11 @@ export class ManagedAgentSupervisor {
         workspaceReference,
         { deviceId: this.deviceId },
       );
-      if (!registered?.unattended_authorized_at) {
+      const scopeId = osProtectionScopeForPath(workspaceReference);
+      const hasScopeGrant = Boolean(
+        scopeId && this.catalog?.getOsScopeGrant?.(scopeId, { deviceId: this.deviceId }),
+      );
+      if (!registered?.unattended_authorized_at && !hasScopeGrant && !detectMacosFullDiskAccess()) {
         try {
           requireRemoteWorkspacePathPreflight(workspaceReference);
         } catch (error) {
@@ -362,7 +368,10 @@ export class ManagedAgentSupervisor {
     // dialog. Refuse before spawn so the remote controller gets a useful,
     // recoverable error rather than a Run that appears to be frozen.
     try {
-      const readiness = assessRegisteredWorkspaceForUnattended(workspace);
+      const readiness = assessRegisteredWorkspaceForUnattended(workspace, {
+        catalog: this.catalog,
+        deviceId: this.deviceId,
+      });
       if (!readiness.remote_eligible) {
         const error = new Error(`${readiness.summary} ${readiness.action}`);
         error.code = readiness.code;

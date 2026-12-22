@@ -25,7 +25,9 @@ import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
 import { isSessionActivityEvent } from "../local/turnStateTracker.js";
 import { agentUserTurnAt, epochSeconds } from "../agent/agentRailClocks.js";
 import {
-  preflightUnattendedWorkspaceAuthorization,
+  canonicalRuntimeSubject,
+  osProtectionScopeForPath,
+  preflightUnattendedWorkspaceAuthorizationAsync,
   requireUnattendedWorkspace,
 } from "../runtime/unattendedWorkspaceReadiness.js";
 import {
@@ -108,6 +110,14 @@ export class AgentCatalog {
         identifier TEXT NOT NULL,
         conversation_id TEXT NOT NULL REFERENCES agent_conversation_deletions(conversation_id),
         PRIMARY KEY (kind, identifier)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS agent_os_scope_grants (
+        scope_id TEXT NOT NULL,
+        device_id TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        granted_at TEXT NOT NULL,
+        PRIMARY KEY (device_id, scope_id)
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS agent_catalog_insert_queue (
@@ -1872,8 +1882,66 @@ export class AgentCatalog {
     return this.getWorkspace(canonical, { deviceId: normalizedDeviceId });
   }
 
-  authorizeWorkspaceForUnattended(path, { deviceId = "", subject = process.execPath } = {}) {
-    const workspace = this.trustWorkspace(path, { deviceId });
+  recordOsScopeGrant({ scopeId, deviceId = "", subject = "" } = {}) {
+    const normalizedScopeId = safeText(scopeId, 256);
+    if (!normalizedScopeId) return null;
+    const normalizedDeviceId = safeText(deviceId, 191);
+    const normalizedSubject = safeText(subject, 4096);
+    const grantedAt = iso(this.now());
+    this.db.prepare(`
+      INSERT INTO agent_os_scope_grants(scope_id, device_id, subject, granted_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(device_id, scope_id) DO UPDATE SET
+        subject = excluded.subject,
+        granted_at = excluded.granted_at
+    `).run(normalizedScopeId, normalizedDeviceId, normalizedSubject, grantedAt);
+    return {
+      scope_id: normalizedScopeId,
+      device_id: normalizedDeviceId,
+      subject: normalizedSubject,
+      granted_at: grantedAt,
+    };
+  }
+
+  clearOsScopeGrant({ scopeId, deviceId = "" } = {}) {
+    const normalizedScopeId = safeText(scopeId, 256);
+    if (!normalizedScopeId) return;
+    const normalizedDeviceId = safeText(deviceId, 191);
+    this.db.prepare(`
+      DELETE FROM agent_os_scope_grants
+      WHERE device_id = ? AND scope_id = ?
+    `).run(normalizedDeviceId, normalizedScopeId);
+  }
+
+  getOsScopeGrant(scopeId, { deviceId = "" } = {}) {
+    const normalizedScopeId = safeText(scopeId, 256);
+    if (!normalizedScopeId) return null;
+    const normalizedDeviceId = safeText(deviceId, 191);
+    return this.db.prepare(`
+      SELECT scope_id, device_id, subject, granted_at
+      FROM agent_os_scope_grants
+      WHERE device_id = ? AND scope_id = ?
+      LIMIT 1
+    `).get(normalizedDeviceId, normalizedScopeId) || null;
+  }
+
+  listOsScopeGrants({ deviceId = "" } = {}) {
+    const normalizedDeviceId = safeText(deviceId, 191);
+    return this.db.prepare(`
+      SELECT scope_id, device_id, subject, granted_at
+      FROM agent_os_scope_grants
+      WHERE (? = '' OR device_id = ?)
+      ORDER BY scope_id ASC
+    `).all(normalizedDeviceId, normalizedDeviceId);
+  }
+
+  async authorizeWorkspaceForUnattended(path, { deviceId = "", subject = canonicalRuntimeSubject() } = {}) {
+    const normalizedDeviceId = safeText(deviceId, 191);
+    const normalizedSubject = safeText(subject, 4096);
+    const workspace = this.trustWorkspace(path, { deviceId: normalizedDeviceId });
+    const scopeId = osProtectionScopeForPath(workspace.canonical_path, {
+      execPath: normalizedSubject || process.execPath,
+    });
     // Clear a previous grant before re-checking it. If the OS policy changed
     // or the user dismisses the prompt, a stale record must never make a
     // future remote launch appear eligible.
@@ -1882,17 +1950,38 @@ export class AgentCatalog {
       SET unattended_authorized_at = '', unattended_authorization_subject = ''
       WHERE workspace_id = ?
     `).run(workspace.workspace_id);
-    // This method is intentionally invoked only by an explicit local command.
-    // On macOS it may cause the one-time TCC prompt while a user is present.
-    requireUnattendedWorkspace(workspace.canonical_path, { allowProtectedPaths: true });
-    preflightUnattendedWorkspaceAuthorization(workspace.canonical_path);
+    try {
+      // This method is intentionally invoked only by an explicit local command.
+      // On macOS it may cause the one-time TCC prompt while a user is present.
+      requireUnattendedWorkspace(workspace.canonical_path, { allowProtectedPaths: true });
+      await preflightUnattendedWorkspaceAuthorizationAsync(workspace.canonical_path, {
+        execPath: normalizedSubject || process.execPath,
+      });
+    } catch (error) {
+      if (scopeId && [
+        "MACOS_TCC_DENIED",
+        "MACOS_FDA_REQUIRED",
+        "WINDOWS_CFA_DENIED",
+        "WORKSPACE_ACCESS_UNAVAILABLE",
+      ].includes(error?.code)) {
+        this.clearOsScopeGrant({ scopeId, deviceId: normalizedDeviceId });
+      }
+      throw error;
+    }
     const authorizedAt = iso(this.now());
     this.db.prepare(`
       UPDATE agent_workspaces
       SET unattended_authorized_at = ?, unattended_authorization_subject = ?, updated_at = ?
       WHERE workspace_id = ?
-    `).run(authorizedAt, safeText(subject, 4096), authorizedAt, workspace.workspace_id);
-    return this.getWorkspace(workspace.workspace_id, { deviceId });
+    `).run(authorizedAt, normalizedSubject, authorizedAt, workspace.workspace_id);
+    if (scopeId) {
+      this.recordOsScopeGrant({
+        scopeId,
+        deviceId: normalizedDeviceId,
+        subject: normalizedSubject,
+      });
+    }
+    return this.getWorkspace(workspace.workspace_id, { deviceId: normalizedDeviceId });
   }
 
   status() {

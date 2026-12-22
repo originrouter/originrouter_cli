@@ -1529,7 +1529,66 @@ function commandAtoms(request, context) {
 function toolAtoms(request, context) {
   const payload = objectValue(request?.payload) || {};
   const input = objectValue(payload.tool_input) || objectValue(payload.input) || payload;
-  const tool = safeText(payload.tool || request?.tool || "unknown", 128).replace(/[^a-z0-9_]/gi, "").toLowerCase();
+  const rawTool = safeText(payload.tool || request?.tool || "unknown", 128).toLowerCase();
+  const tool = rawTool.replace(/[^a-z0-9_]/gi, "");
+  if ([
+    "originrouter.remote.list",
+    "originrouter.scheduled.list",
+    "originrouter.scheduled.history",
+    "originrouter.remote.job_read",
+  ].includes(rawTool)) {
+    return [baseAtom(request, "system.service.read", {
+      confidence: "high",
+      resource: { kind: "tool", value: rawTool },
+    })];
+  }
+  if ([
+    "originrouter.scheduled.save",
+    "originrouter.scheduled.run",
+    "originrouter.scheduled.delete",
+  ].includes(rawTool)) {
+    return [baseAtom(request, "system.schedule.manage", {
+      confidence: "high",
+      resource: { kind: "tool", value: rawTool },
+    })];
+  }
+  if ([
+    "originrouter.remote.open",
+    "originrouter.remote.close",
+    "originrouter.remote.chdir",
+    "originrouter.remote.job_kill",
+    "originrouter.remote.exec",
+  ].includes(rawTool)) {
+    const connectAtom = baseAtom(request, "network.connect", {
+      confidence: "high",
+      network: {
+        protocol: "ssh",
+        host: safeText(input.target?.host, 253),
+        port: Number(input.target?.port || 22),
+      },
+    });
+    if (rawTool === "originrouter.remote.job_kill") {
+      return [
+        connectAtom,
+        baseAtom(request, "process.signal", {
+          confidence: "high",
+          resource: { kind: "tool", value: rawTool },
+        }),
+      ];
+    }
+    if (rawTool === "originrouter.remote.exec") {
+      const cmdAtoms = commandAtoms({
+        ...request,
+        payload: {
+          ...payload,
+          command: input.command,
+          cwd: input.cwd,
+        },
+      }, context);
+      return [connectAtom, ...cmdAtoms];
+    }
+    return [connectAtom];
+  }
   if (["bash", "command", "exec", "execcommand", "shell"].includes(tool)) {
     const atoms = commandAtoms(request, context);
     const additional = payload.additional_permissions || payload.network_approval_context;
@@ -1838,6 +1897,32 @@ export function protectedApprovalPolicy() {
         effect: "allow",
         actions: ["process.exec", "vcs.read", "package.read", "system.service.read", "infra.read"],
         when: { field: "command.cwd", op: "path_under", value: "${workspace}" },
+      },
+      {
+        id: "allow-web-search",
+        effect: "allow",
+        actions: ["network.http.read"],
+        when: { field: "resource.kind", op: "eq", value: "query" },
+      },
+      {
+        id: "allow-readonly-device-tools",
+        effect: "allow",
+        actions: ["system.service.read"],
+        when: {
+          all: [
+            { field: "resource.kind", op: "eq", value: "tool" },
+            {
+              field: "tool.name",
+              op: "in",
+              value: [
+                "originrouter.remote.list",
+                "originrouter.scheduled.list",
+                "originrouter.scheduled.history",
+                "originrouter.remote.job_read",
+              ],
+            },
+          ],
+        },
       },
       {
         id: "deny-secret-auto-input",

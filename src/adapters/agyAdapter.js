@@ -27,11 +27,36 @@ import { migrateAgyQueuedAttachment } from './agy/nativeAttachments.js';
 import { deviceToolGroups } from '../context/agentInjections.js';
 import { configureAgyDeviceMcp } from './agy/mcpSettings.js';
 import { fileURLToPath } from 'node:url';
+import { workspaceDisplayPath } from '../persistence/agentCatalogPrimitives.js';
 import { AgyNativeQueueStore, validAgyQueuedMessage } from './agy/nativeQueue.js';
 import { displaySafeToolInput, toolInputContainsSecret } from '../runtime/displaySafeToolInput.js';
 import { observeAgyLocalInput, reconcileAgyLocalDraft, agyEditorDraft } from './agy/nativeInput.js';
 import { TerminalResponseFilter } from '../utils/terminalResponses.js';
 import { buildCommandResultEvent, contextCompactionEvent } from '../agent/slashCommands.js';
+
+function screenMatchesTrustedWorkspace(screenText, cwd) {
+  const compact = value => String(value || '').replace(/\s+/g, '');
+  const text = compact(screenText);
+  if (!text || !cwd) return false;
+  if (!/1\.[^\n]*Yes/i.test(String(screenText || ''))) return false;
+  const candidates = new Set();
+  const addCandidate = (value) => {
+    const compacted = compact(value);
+    if (compacted) candidates.add(compacted);
+  };
+  addCandidate(cwd);
+  try { addCandidate(realpathSync(cwd)); } catch {}
+  try { addCandidate(workspaceDisplayPath(cwd)); } catch {}
+  const parts = String(cwd || '').split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = parts.slice(-2).join('/');
+    if (tail.length >= 12) addCandidate(tail);
+  }
+  for (const candidate of candidates) {
+    if (text.includes(candidate)) return true;
+  }
+  return false;
+}
 
 export function agyNativeArgs(args) { return agySessionArguments(args).args; }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -310,15 +335,20 @@ export class AgyAdapter extends TerminalAdapter {
     this.publishAuthoritativeTurnState('idle', 'agy_db_reconcile');
   }
 
-  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, attachmentContext, env, resolveInteraction, writeLocal, localTerminalAttached, onEventsReady }) {
+  async beforeStart({ sessionId, conversationId, stateDir, historyStateDir, attachmentContext, env, resolveInteraction, writeLocal, localTerminalAttached, onEventsReady, cwdTrustedInCatalog = false, onTrustWorkspace = null }) {
     this.sessionId = sessionId; this.stateDir = stateDir; this.resolveInteraction = resolveInteraction;
     this.historyStateDir = historyStateDir ?? stateDir;
     this.catalogEnv = env;
     this.onEventsReady = onEventsReady || null;
+    this.onTrustWorkspace = typeof onTrustWorkspace === 'function' ? onTrustWorkspace : null;
+    this.pendingTrustInteractionId = null;
+    this.trustPromptSent = false;
     this.writeLocal = writeLocal; this.localAttached = localTerminalAttached === true;
-    this.trustedLaunch = false;
-    try { this.trustedLaunch = Boolean(env?.ORIGINROUTER_AGY_TRUSTED_CWD)
-      && realpathSync(env.ORIGINROUTER_AGY_TRUSTED_CWD) === realpathSync(this.cwd); } catch {}
+    this.trustedLaunch = cwdTrustedInCatalog === true;
+    if (!this.trustedLaunch) {
+      try { this.trustedLaunch = Boolean(env?.ORIGINROUTER_AGY_TRUSTED_CWD)
+        && realpathSync(env.ORIGINROUTER_AGY_TRUSTED_CWD) === realpathSync(this.cwd); } catch {}
+    }
     this.refreshCatalog();
     this.timeoutMs = Math.min(285000, agentInteractionTimeoutMsFromConfig(readConfig()) || 285000);
     if (this.historyStateDir) {
@@ -677,8 +707,23 @@ export class AgyAdapter extends TerminalAdapter {
     reconcileAgyLocalDraft(this, text);
     this.ready = state === 'idle' && !this.userTyping && !this.inputTransaction;
     if (state === 'needs_native_trust' && this.trustedLaunch && !this.trustSubmitted
-        && text.replace(/\s/g, '').includes(this.cwd.replace(/\s/g, ''))) {
+        && screenMatchesTrustedWorkspace(text, this.cwd)) {
       this.trustSubmitted = true; this.executor?.write('\r');
+    } else if (state === 'needs_native_trust' && !this.trustedLaunch && !this.trustPromptSent && this.sessionId) {
+      this.trustPromptSent = true;
+      const interactionId = `${this.nativeSessionId || this.sessionId}:${this.epoch}:native-trust`;
+      this.pendingTrustInteractionId = interactionId;
+      this.pendingEvents.push(buildInteractionRequest({
+        provider: 'agy',
+        runtime: this.describe().runtime,
+        sessionId: this.sessionId,
+        interactionId,
+        source: INTERACTION_SOURCES.PTY,
+        kind: INTERACTION_KINDS.CONFIRM,
+        title: '确认 Antigravity 信任此工作区',
+        prompt: String(this.cwd || ''),
+        payload: { cwd: this.cwd },
+      }));
     }
     this.observeNativeConfirmation(text);
     const footer = agyFooterConfiguration(this.models, text);
@@ -998,6 +1043,19 @@ export class AgyAdapter extends TerminalAdapter {
     const id = payload.interactionId || payload.callId;
     try {
       if (this.completedQuestions.delete(id)) return true;
+      if (this.pendingTrustInteractionId && this.pendingTrustInteractionId === id) {
+        this.pendingTrustInteractionId = null;
+        const allow = payload.action === 'allow' || ['approved', 'approved_for_session'].includes(payload.decision);
+        if (allow) {
+          this.trustedLaunch = true;
+          this.trustSubmitted = true;
+          this.executor?.write('\r');
+          Promise.resolve(this.onTrustWorkspace?.(this.cwd)).catch(() => {});
+        } else {
+          this.executor?.interrupt();
+        }
+        return true;
+      }
       if (this.nativeConfirmation && this.nativeConfirmation.id === id) {
         const entry = this.nativeConfirmation;
         const allow = payload.action === 'allow' || ['approved', 'approved_for_session'].includes(payload.decision);

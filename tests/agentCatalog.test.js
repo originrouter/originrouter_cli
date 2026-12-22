@@ -387,6 +387,22 @@ assert.equal(
   "a conversation can be found by the session id it belongs to",
 );
 
+catalog.recordOsScopeGrant({
+  scopeId: "darwin:desktop",
+  deviceId: "device-1",
+  subject: "/opt/homebrew/bin/node",
+});
+assert.equal(
+  catalog.getOsScopeGrant("darwin:desktop", { deviceId: "device-1" })?.subject,
+  "/opt/homebrew/bin/node",
+);
+assert.equal(
+  catalog.listOsScopeGrants({ deviceId: "device-1" }).length,
+  1,
+);
+catalog.clearOsScopeGrant({ scopeId: "darwin:desktop", deviceId: "device-1" });
+assert.equal(catalog.getOsScopeGrant("darwin:desktop", { deviceId: "device-1" }), null);
+
 catalog.close();
 
 const reopened = new AgentCatalog({ stateDir, now });

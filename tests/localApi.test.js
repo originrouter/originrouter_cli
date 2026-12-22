@@ -412,6 +412,11 @@ try {
       });
       assert.equal(response.status,403);
       assert.equal((await response.json()).reason,"remote_env_e2ee_required");
+      const authzResp = await fetch(`http://${lan}:${serverHandle.port}/agent/catalog/workspaces/authorize`, {
+        method:"POST", headers:{...AUTH,"Content-Type":"application/json"}, body:JSON.stringify({path:home}),
+      });
+      assert.equal(authzResp.status,403);
+      assert.equal((await authzResp.json()).reason,"workspace_authorization_loopback_required");
     }
     sshService.close();
   }
@@ -1271,6 +1276,22 @@ try {
     assert.equal(body.ok, true);
     assert.equal(body.authRequired, true);
     assert.ok(body.tokenFile.endsWith("local-api.token"), `tokenFile = ${body.tokenFile}`);
+  }
+  {
+    // Browser Origin header is rejected on bootstrap/E2EE endpoints.
+    for (const [method, endpoint] of [
+      ["GET", "/local/auth/challenge"],
+      ["GET", "/local/e2ee/challenge"],
+      ["POST", "/local/e2ee/session"],
+      ["POST", "/local/e2ee/messages"],
+    ]) {
+      const response = await fetch(`${base}${endpoint}`, {
+        method,
+        headers: { Origin: "https://evil.example" },
+      });
+      assert.equal(response.status, 403, `${method} ${endpoint}`);
+      assert.equal((await response.json()).reason, "browser_origin_rejected");
+    }
   }
 
   // ---------- Loopback write without token is rejected ----------

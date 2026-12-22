@@ -1508,14 +1508,18 @@ async function dispatch(ctx, req, res) {
     }
     if (req.method === "GET" && pathname === "/agent/catalog/workspaces") {
       if (!ctx.agentCatalog) return sendError(res, 503, "agent catalog unavailable");
+      const deviceId = url.searchParams.get("device_id") || ctx.deviceId || "";
       return sendOk(res, {
         workspaces: ctx.agentCatalog.listWorkspaces({
           search: url.searchParams.get("search") || "",
-          deviceId: url.searchParams.get("device_id") || "",
+          deviceId,
           limit: url.searchParams.get("limit"),
         }).map((workspace) => ({
           ...workspace,
-          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+            catalog: ctx.agentCatalog,
+            deviceId: deviceId || workspace.device_id || "",
+          }),
         })),
         launchCapabilities: await ctx.managedAgentSupervisor?.launchCapabilities?.(),
       });
@@ -1548,7 +1552,10 @@ async function dispatch(ctx, req, res) {
         return sendOk(res, {
           workspace: {
             ...workspace,
-            unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+            unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+              catalog: ctx.agentCatalog,
+              deviceId: ctx.deviceId,
+            }),
           },
         });
       } catch (error) {
@@ -1558,22 +1565,32 @@ async function dispatch(ctx, req, res) {
       }
     }
     if (req.method === "POST" && pathname === "/agent/catalog/workspaces/authorize") {
+      if (!LOOPBACK_ADDRESSES.has(String(req.socket.remoteAddress || "").toLowerCase())) {
+        return sendError(res, 403, "workspace authorization requires loopback", {
+          reason: "workspace_authorization_loopback_required",
+        });
+      }
       if (!ctx.agentCatalog) return sendError(res, 503, "agent catalog unavailable");
       const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
       if (body.__error) return sendError(res, 400, body.__error);
       try {
-        const workspace = ctx.agentCatalog.authorizeWorkspaceForUnattended(body.path, {
+        const workspace = await ctx.agentCatalog.authorizeWorkspaceForUnattended(body.path, {
           deviceId: ctx.deviceId,
         });
         return sendOk(res, {
           workspace: {
             ...workspace,
-            unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+            unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+              catalog: ctx.agentCatalog,
+              deviceId: ctx.deviceId,
+            }),
           },
         });
       } catch (error) {
         return sendError(res, 400, error.message || "workspace authorization failed", {
           reason: error.code || "workspace_authorization_failed",
+          reasonCategory: error.reasonCategory || error.readiness?.reason_category || undefined,
+          osSettingsHint: error.osSettingsHint || error.readiness?.os_settings_hint || undefined,
         });
       }
     }

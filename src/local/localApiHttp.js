@@ -79,9 +79,11 @@ export function sendJson(res, status, body, extraHeaders = {}) {
 
 export function sendOk(res, data) { sendJson(res, 200, { ok: true, ...data }); }
 
-export function sendError(res, status, error, { reason, wwwAuth } = {}) {
+export function sendError(res, status, error, { reason, wwwAuth, reasonCategory, osSettingsHint } = {}) {
   const body = { ok: false, error };
   if (reason) body.reason = reason;
+  if (reasonCategory) body.reason_category = reasonCategory;
+  if (osSettingsHint) body.os_settings_hint = osSettingsHint;
   const headers = {};
   if (wwwAuth) headers["WWW-Authenticate"] = 'Bearer realm="originrouter-local"';
   sendJson(res, status, body, headers);
@@ -103,6 +105,14 @@ export function requireAuth(req, ctx) {
   if (DEV_INSECURE) return { ok: true };
   const url = req.url || "/";
   const path = url.split("?")[0];
+  if ([
+    "/local/auth/challenge",
+    "/local/e2ee/challenge",
+    "/local/e2ee/session",
+    "/local/e2ee/messages",
+  ].includes(path) && req.method !== "OPTIONS" && req.headers.origin) {
+    return { ok: false, status: 403, error: "browser origin rejected", reason: "browser_origin_rejected" };
+  }
   if ([
     "/local/e2ee/session",
     "/local/e2ee/messages",

@@ -83,6 +83,7 @@ import { closeScheduledTaskApi } from "./scheduledTaskShutdown.js";
 import { syncDeviceName } from "./deviceNameSync.js";
 import { RemoteEnvironmentService } from "../remoteEnvironment/remoteEnvironmentService.js";
 import { DeviceToolApprovalBroker } from "../mcp/deviceToolApprovalBroker.js";
+import { agentInteractionTimeoutMsFromConfig } from "../config/agentInteractionTimeout.js";
 import { DeviceToolService } from "../mcp/deviceToolService.js";
 import { RuntimeSupervisor } from "../runtime/runtimeSupervisor.js";
 import { SupervisorJudgeClient } from "../runtime/supervisorJudgeClient.js";
@@ -577,7 +578,11 @@ export async function startDaemon(args) {
     registry: externalAgentRegistry, runtimeSupervisor, catalog: agentCatalog,
   }).start();
   const remoteEnvironmentService = new RemoteEnvironmentService({stateDir});
-  const deviceToolApprovalBroker = new DeviceToolApprovalBroker({registry:externalAgentRegistry, accountProvider:() => remoteEnvironmentService.store.dir()});
+  const deviceToolApprovalBroker = new DeviceToolApprovalBroker({
+    registry: externalAgentRegistry,
+    accountProvider: () => remoteEnvironmentService.store.dir(),
+    timeoutMsProvider: () => agentInteractionTimeoutMsFromConfig(readConfig()),
+  });
   const injectionService = new AgentInjectionService({ stateDir, remote: remoteEnvironmentService, scheduled: scheduledTaskScheduler });
   externalAgentRelayRouter.injectionService = injectionService;
   const extensionService = new ExtensionService({

@@ -460,3 +460,71 @@ test("autonomy status is display-safe and profile normalization is strict", () =
   ]);
   assert.equal(status.availableAutonomyScopes.length, 11);
 });
+
+test("guarded mode allows WebSearch and read-only device tools while blocking SSRF and mutating device tools", async () => {
+  // WebSearch allowed via protectedApprovalPolicy (guarded) and read_tools (ai_review)
+  const webSearchReq = permission({ tool: "WebSearch", query: "originrouter docs" });
+  const webSearchGuarded = await resolveWithAutonomy({
+    request: webSearchReq,
+    profile: "guarded",
+    workspaceRoot: "/tmp/project",
+    requestInteraction: async () => ({ action: "deny", autoResolved: false }),
+  });
+  assert.equal(webSearchGuarded.autoResolved, true);
+  assert.equal(webSearchGuarded.action, "allow");
+  assert.equal(evaluateAutonomyInteraction(webSearchReq, { profile: "guarded", workspaceRoot: "/tmp/project" }).scope, "read_tools");
+
+  // SSRF WebFetch stays blocked under guarded
+  const webFetchReq = permission({ tool: "WebFetch", url: "http://127.0.0.1:7437/private" });
+  const webFetchGuarded = await resolveWithAutonomy({
+    request: webFetchReq,
+    profile: "guarded",
+    workspaceRoot: "/tmp/project",
+    requestInteraction: async () => ({ action: "deny", autoResolved: false }),
+  });
+  assert.equal(webFetchGuarded.action, "deny");
+  assert.equal(evaluateAutonomyInteraction(webFetchReq, { profile: "guarded", workspaceRoot: "/tmp/project" }).autoResolve, false);
+
+  // Read-only device tools allowed under guarded & ai_review, manual asks
+  for (const tool of [
+    "originrouter.remote.list",
+    "originrouter.scheduled.list",
+    "originrouter.scheduled.history",
+    "originrouter.remote.job_read",
+  ]) {
+    const req = permission({ tool, tool_input: {} });
+    const guarded = await resolveWithAutonomy({
+      request: req,
+      profile: "guarded",
+      workspaceRoot: "/tmp/project",
+      requestInteraction: async () => ({ action: "deny", autoResolved: false }),
+    });
+    assert.equal(guarded.autoResolved, true, tool);
+    assert.equal(guarded.action, "allow", tool);
+    assert.equal(evaluateAutonomyInteraction(req, { profile: "guarded", workspaceRoot: "/tmp/project" }).scope, "read_tools", tool);
+    assert.equal(evaluateAutonomyInteraction(req, { profile: "manual", workspaceRoot: "/tmp/project" }).autoResolve, false, tool);
+  }
+
+  // Local systemctl status must NOT be reclassified into read_tools
+  const systemctlScope = evaluateAutonomyInteraction(
+    permission({ tool: "Bash", command: "systemctl status nginx", cwd: "/tmp/project" }),
+    { profile: "guarded", workspaceRoot: "/tmp/project" },
+  );
+  assert.notEqual(systemctlScope.scope, "read_tools");
+
+  // Mutating device tools stay blocked under guarded
+  for (const payload of [
+    { tool: "originrouter.remote.exec", tool_input: { target: { host: "example.com", port: 22 }, command: "rm -rf /tmp/foo", cwd: "/srv" } },
+    { tool: "originrouter.remote.job_kill", tool_input: { target: { host: "example.com", port: 22 }, jobId: "j1" } },
+    { tool: "originrouter.scheduled.save", tool_input: { task: { name: "nightly" } } },
+  ]) {
+    const req = permission(payload);
+    const guarded = await resolveWithAutonomy({
+      request: req,
+      profile: "guarded",
+      workspaceRoot: "/tmp/project",
+      requestInteraction: async () => ({ action: "deny", autoResolved: false }),
+    });
+    assert.equal(guarded.autoResolved ?? false, false, JSON.stringify(payload));
+  }
+});

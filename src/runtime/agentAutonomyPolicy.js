@@ -52,7 +52,7 @@ export const AGENT_AUTONOMY_SCOPES = Object.freeze([
   {
     id: "read_tools",
     label: "Read and search tools",
-    description: "Allow file reads, search, listing, and read-only web tools.",
+    description: "Allow file reads, search, listing, and web search.",
     risk: "normal",
   },
   {
@@ -112,35 +112,6 @@ const GUARDED_SCOPE_IDS = Object.freeze([
   "workspace_commands",
 ]);
 const ALL_SCOPE_IDS = Object.freeze(AGENT_AUTONOMY_SCOPES.map((item) => item.id));
-
-const SAFE_READ_TOOLS = new Set([
-  "glob",
-  "grep",
-  "ls",
-  "read",
-  "search",
-  "task",
-  "todowrite",
-  "webfetch",
-  "websearch",
-]);
-
-const WORKSPACE_WRITE_TOOLS = new Set([
-  "applypatch",
-  "edit",
-  "file_change",
-  "multiedit",
-  "notebookedit",
-  "write",
-]);
-
-const COMMAND_TOOLS = new Set([
-  "bash",
-  "command",
-  "exec",
-  "execcommand",
-  "shell",
-]);
 
 const ELEVATED_COMMAND = [
   /(^|[;&|]\s*)(sudo|doas|su)(\s|$)/i,
@@ -263,11 +234,15 @@ export function classifyPermissionScope(request, workspaceRoot) {
   ].some((action) => actions.has(action))) {
     return result("elevated_commands", "elevated_operation");
   }
-  if ([
+  const isQueryWebSearch = (atom) =>
+    atom.action === "network.http.read" && atom.resource?.kind === "query";
+  const isReadonlyDeviceTool = (atom) =>
+    atom.action === "system.service.read" && atom.resource?.kind === "tool";
+  if (normalized.atoms.some((atom) => !isQueryWebSearch(atom) && [
     "network.connect", "network.listen", "network.http.read", "network.http.write",
     "network.transfer.upload", "network.transfer.download", "vcs.remote.write",
     "package.publish",
-  ].some((action) => actions.has(action))) {
+  ].includes(atom.action))) {
     return result("network_mutations", "network_operation");
   }
   if (["fs.create", "fs.write", "fs.append", "fs.patch", "fs.copy", "fs.move"]
@@ -278,7 +253,11 @@ export function classifyPermissionScope(request, workspaceRoot) {
     .some((action) => actions.has(action))) {
     return result("workspace_commands", "routine_workspace_command");
   }
-  if (["fs.read", "fs.list", "fs.search"].some((action) => actions.has(action))) {
+  if (normalized.atoms.some((atom) => (
+    ["fs.read", "fs.list", "fs.search"].includes(atom.action)
+    || isQueryWebSearch(atom)
+    || isReadonlyDeviceTool(atom)
+  ))) {
     return result("read_tools", "routine_read_tool");
   }
   return result("unknown_tools", "unknown_tool");

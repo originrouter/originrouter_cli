@@ -5,8 +5,27 @@ import { HeadlessCredentialVault } from './headlessCredentialVault.js';
 // the kernel keyring loses credentials after reboot, which is unsafe to present
 // as persistent configuration for unattended servers.
 const SERVICE = 'com.originrouter.ssh-environments.v1';
-function unavailable() {
-  return Object.assign(new Error('Persistent system credential storage is unavailable or locked'), {code:'REMOTE_ENV_SECRET_STORE_UNAVAILABLE'});
+
+const LOCKED_ERROR_RE = /-25308|interaction is not allowed|\blocked\b|org\.freedesktop\.Secret/i;
+
+export function classifyKeyringError(error) {
+  const message = String(error?.message || error || '');
+  if (LOCKED_ERROR_RE.test(message)) {
+    const hint = process.platform === 'darwin'
+      ? 'The target Mac screen or Keychain is locked. Unlock it and try again.'
+      : process.platform === 'linux'
+        ? 'The desktop keyring (Secret Service) is locked or unavailable. Unlock it or configure ORIGINROUTER_SSH_VAULT_KEY_FILE.'
+        : 'Persistent system credential storage is locked. Unlock it and try again.';
+    return Object.assign(new Error(hint), { code: 'REMOTE_ENV_SECRET_STORE_LOCKED', cause: error });
+  }
+  return Object.assign(new Error('Persistent system credential storage is unavailable.'), {
+    code: 'REMOTE_ENV_SECRET_STORE_UNAVAILABLE',
+    cause: error,
+  });
+}
+
+function credentialMissing(message = 'Saved credentials for this host are missing. Re-save credentials and try again.') {
+  return Object.assign(new Error(message), { code: 'REMOTE_ENV_CREDENTIAL_MISSING' });
 }
 
 export class SystemCredentialVault {
@@ -16,24 +35,45 @@ export class SystemCredentialVault {
     try {
       const Entry = this.Entry || (await import('@napi-rs/keyring')).AsyncEntry;
       return new Entry(SERVICE, key, {linux:{store:'secret-service'}});
-    } catch { throw unavailable(); }
+    } catch (error) {
+      throw classifyKeyringError(error);
+    }
   }
   async put(key, value) {
-    try { await (await this.entry(key)).setPassword(JSON.stringify(value)); }
-    catch { throw unavailable(); }
+    const entry = await this.entry(key);
+    try {
+      await entry.setPassword(JSON.stringify(value));
+    } catch (error) {
+      throw classifyKeyringError(error);
+    }
   }
   async get(key) {
+    const entry = await this.entry(key);
+    let value;
     try {
-      const value = await (await this.entry(key)).getPassword();
-      if (value == null) throw new Error('missing');
-      const parsed = JSON.parse(value);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid');
-      return parsed;
-    } catch { throw unavailable(); }
+      value = await entry.getPassword();
+    } catch (error) {
+      throw classifyKeyringError(error);
+    }
+    if (value == null) throw credentialMissing();
+    let parsed;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw credentialMissing('Saved credentials for this host are invalid. Re-save credentials and try again.');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw credentialMissing('Saved credentials for this host are invalid. Re-save credentials and try again.');
+    }
+    return parsed;
   }
   async remove(key) {
-    try { return await (await this.entry(key)).deleteCredential(); }
-    catch { throw unavailable(); }
+    const entry = await this.entry(key);
+    try {
+      return await entry.deleteCredential();
+    } catch (error) {
+      throw classifyKeyringError(error);
+    }
   }
 }
 

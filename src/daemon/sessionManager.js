@@ -1296,7 +1296,10 @@ export class SessionManager {
         }).map((workspace) => {
           let readiness = null;
           try {
-            readiness = assessRegisteredWorkspaceForUnattended(workspace);
+            readiness = assessRegisteredWorkspaceForUnattended(workspace, {
+              catalog: this.agentCatalog,
+              deviceId: this.deviceId,
+            });
           } catch (error) {
             readiness = {
               status: "blocked",
@@ -1383,7 +1386,10 @@ export class SessionManager {
           : this.agentCatalog.trustWorkspace(canonical, { deviceId: this.deviceId });
         return { workspace: {
           ...workspace,
-          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+            catalog: this.agentCatalog,
+            deviceId: this.deviceId,
+          }),
         } };
       }).catch((error) => ({
         error: error.message || "workspace trust failed",

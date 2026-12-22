@@ -32,6 +32,12 @@ import {
   DEFAULT_ORIGINROUTER_CONTROL_BASE_URL,
   DEFAULT_SURETY_BASE_URL,
 } from "../config/providerRoutes.js";
+import { AgentCatalog } from "../persistence/agentCatalog.js";
+import {
+  detectMacosFullDiskAccess,
+  detectWindowsCfaState,
+} from "../runtime/unattendedWorkspaceReadiness.js";
+import { createCredentialVault } from "../remoteEnvironment/credentialVault.js";
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2m";
@@ -74,6 +80,7 @@ export async function runDoctor(options = {}) {
     ..._checkLinuxUserLinger(),
     _checkNetworkProxy(),
     _checkRuntimeIntegrity(),
+    _checkWorkspacePermissions(stateDir),
     ...(process.platform === "win32" ? [_checkWindowsGitBash(), _checkWindowsPowerShellPolicy()] : []),
     _checkDuplicateInstalls(),
     _checkRoutesConfig(config),
@@ -439,6 +446,47 @@ async function _checkReachable(url, label, timeoutMs) {
       next: `Check the URL (${url}) and your network.`,
     };
   }
+}
+
+function _checkWorkspacePermissions(stateDir) {
+  let grants = [];
+  let catalog = null;
+  try {
+    catalog = new AgentCatalog({ stateDir });
+    grants = catalog.listOsScopeGrants();
+  } catch {
+    grants = [];
+  } finally {
+    try { catalog?.close(); } catch {}
+  }
+  const grantSummary = grants.length > 0
+    ? `; granted scopes: ${grants.map((item) => item.scope_id).join(", ")}`
+    : "";
+  if (process.platform === "darwin") {
+    const fda = detectMacosFullDiskAccess();
+    return {
+      name: "Permissions",
+      status: fda ? "pass" : "warn",
+      detail: `Full Disk Access: ${fda ? "enabled" : "not granted"}${grantSummary}`,
+      ...(fda ? {} : { next: "Optional: enable Full Disk Access in System Settings → Privacy & Security to avoid per-folder prompts." }),
+    };
+  }
+  if (process.platform === "win32") {
+    const cfa = detectWindowsCfaState();
+    return {
+      name: "Permissions",
+      status: cfa.enabled ? "warn" : "pass",
+      detail: `Controlled Folder Access: ${cfa.enabled ? "enabled" : "disabled"}${grantSummary}`,
+      ...(cfa.enabled ? { next: "Allow node.exe in Windows Security → Ransomware protection if protected folders are blocked." } : {}),
+    };
+  }
+  const user = process.env.USER || process.env.LOGNAME || "unknown";
+  const vault = createCredentialVault({ stateDir });
+  return {
+    name: "Permissions",
+    status: "pass",
+    detail: `user: ${user}; credential store: ${vault.identity()}${grantSummary}`,
+  };
 }
 
 function _checkWorkerConfigured(config) {

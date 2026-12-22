@@ -30,6 +30,7 @@
     "scripts/claude-session-hook-forwarder.cjs",
     "scripts/claude-session-hook-forwarder-impl.cjs",
     "scripts/fix-node-pty-permissions.cjs",
+    "scripts/workspace-access-probe.cjs",
     "scripts/install.sh",
     "scripts/install.ps1",
     "schemas/",

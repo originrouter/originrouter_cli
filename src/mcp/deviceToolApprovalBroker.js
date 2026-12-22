@@ -2,17 +2,40 @@ import { randomUUID } from 'node:crypto';
 
 function fail(code, message) { return Object.assign(new Error(message), {code}); }
 
+export function clampDeviceToolApprovalTimeoutMs(configuredMs) {
+  const numeric = Number(configuredMs);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 300_000;
+  return Math.max(30_000, Math.min(700_000, Math.floor(numeric)));
+}
+
 // An approval is tied to one attached managed wrapper, account and request.
 // The daemon does not act merely because an MCP client says it was approved.
 export class DeviceToolApprovalBroker {
-  constructor({registry, accountProvider, now = () => Date.now(), timeoutMs = 90_000} = {}) {
+  constructor({
+    registry,
+    accountProvider,
+    now = () => Date.now(),
+    timeoutMs = null,
+    timeoutMsProvider = null,
+  } = {}) {
     this.registry = registry;
     this.accountProvider = accountProvider;
     this.now = now;
     this.timeoutMs = timeoutMs;
+    this.timeoutMsProvider = typeof timeoutMsProvider === 'function' ? timeoutMsProvider : null;
     this.pending = new Map();
     this.unsubscribe = registry.subscribe((event) => this.onEvent(event));
     this.closed = false;
+  }
+  resolveTimeoutMs() {
+    if (this.timeoutMsProvider) {
+      return clampDeviceToolApprovalTimeoutMs(this.timeoutMsProvider());
+    }
+    if (this.timeoutMs != null) {
+      const value = Number(this.timeoutMs);
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+    return 300_000;
   }
   onEvent({type, sessionId, payload}) {
     if (type === 'command' && ['terminal.interrupt','session.stop','agent.message'].includes(payload?.type)) {
@@ -41,7 +64,8 @@ export class DeviceToolApprovalBroker {
     if (this.pending.size >= 128) return Promise.reject(fail('DEVICE_TOOL_LIMIT','Too many pending Agent tool requests'));
     const account = this.accountProvider();
     const requestId = `dta_${randomUUID()}`;
-    const deadline = this.now() + this.timeoutMs;
+    const effectiveTimeoutMs = this.resolveTimeoutMs();
+    const deadline = this.now() + effectiveTimeoutMs;
     return new Promise((resolve, reject) => {
       let finished = false;
       const finish = (error) => {
@@ -56,7 +80,7 @@ export class DeviceToolApprovalBroker {
         } else resolve({account});
       };
       const cancelled = () => finish(fail('DEVICE_TOOL_CANCELLED','Agent tool request was cancelled'));
-      const timer = setTimeout(() => finish(fail('DEVICE_TOOL_APPROVAL_EXPIRED','Agent tool approval expired')), this.timeoutMs);
+      const timer = setTimeout(() => finish(fail('DEVICE_TOOL_APPROVAL_EXPIRED','Agent tool approval expired')), effectiveTimeoutMs);
       timer.unref?.();
       this.pending.set(requestId, {sessionId, account, deadline, finish});
       signal?.addEventListener('abort', cancelled, {once:true});

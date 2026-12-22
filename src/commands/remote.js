@@ -35,9 +35,15 @@ function printRemoteWorkspaces() {
       return;
     }
     for (const workspace of workspaces) {
-      const readiness = assessRegisteredWorkspaceForUnattended(workspace);
+      const readiness = assessRegisteredWorkspaceForUnattended(workspace, {
+        catalog,
+        deviceId: workspace.device_id || "",
+      });
       console.log(`${workspace.canonical_path} · ${formatWorkspaceReadinessStatus(readiness.status)}`);
       if (!readiness.remote_eligible) console.log(`  ${readiness.action}`);
+      if (readiness.os_settings_hint && readiness.reason_category === "os_denied") {
+        console.log(`  Settings: ${readiness.os_settings_hint}`);
+      }
     }
   } finally {
     catalog.close();
@@ -51,11 +57,30 @@ async function authorizeRemoteWorkspace(path) {
     throw error;
   }
   if (!path) throw new Error("Usage: originrouter remote workspace authorize <path>");
-  const result = await remoteLocalRequest("/agent/catalog/workspaces/authorize", {
-    method: "POST",
-    body: { path },
-  });
+  const waitingTimer = setTimeout(() => {
+    console.log("Waiting for operating system permission approval — click Allow if a prompt appears on the target device screen...");
+  }, 2000);
+  waitingTimer.unref?.();
+  let result;
+  try {
+    result = await remoteLocalRequest("/agent/catalog/workspaces/authorize", {
+      method: "POST",
+      body: { path },
+      timeoutMs: 55_000,
+    });
+  } catch (error) {
+    if (error?.osSettingsHint) {
+      console.error(`System settings: ${error.osSettingsHint}`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(waitingTimer);
+  }
   console.log(`Remote workspace authorized: ${result.workspace.canonical_path}`);
+  const scopeId = result.workspace?.unattended_execution?.scope_id;
+  if (scopeId) {
+    console.log(`Scope granted: ${scopeId} — subfolders in this protected folder now work without re-authorizing.`);
+  }
   console.log("The target daemon verified unattended access with its current runtime identity.");
   console.log("Physical access is needed only when the operating system requests interactive approval.");
 }

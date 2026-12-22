@@ -61,7 +61,7 @@ export function remoteLocalApi() {
   return { baseUrl: `http://${urlHost}:${state.localApiPort}`, token };
 }
 
-export async function remoteLocalRequest(path, { method = "GET", body } = {}) {
+export async function remoteLocalRequest(path, { method = "GET", body, timeoutMs } = {}) {
   const api = remoteLocalApi();
   const response = await fetch(`${api.baseUrl}${path}`, {
     method,
@@ -70,11 +70,14 @@ export async function remoteLocalRequest(path, { method = "GET", body } = {}) {
       ...(body == null ? {} : { "Content-Type": "application/json" }),
     },
     body: body == null ? undefined : JSON.stringify(body),
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload.ok === false) {
     const error = new Error(payload.error || `Local service request failed (${response.status})`);
     error.code = payload.reason || "REMOTE_LOCAL_API_FAILED";
+    if (payload.reason_category) error.reasonCategory = payload.reason_category;
+    if (payload.os_settings_hint) error.osSettingsHint = payload.os_settings_hint;
     throw error;
   }
   return payload.data ?? payload;

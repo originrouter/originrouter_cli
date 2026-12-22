@@ -57,8 +57,11 @@ import {
   ensureDevice,
   ensureStateDir,
   readConfig,
+  readDaemonState,
   readLocalApiConfig,
 } from "../persistence/state.js";
+import { readApiToken } from "../persistence/authToken.js";
+import { httpHost, loopbackDialHost } from "./localApiHttp.js";
 import { RemoteCodingProxyManager } from "../proxy/remoteCodingProxyManager.js";
 import {
   clearSessionModel,
@@ -1557,7 +1560,41 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
           action: "allow", autonomyProfile: "unrestricted", reason: "unrestricted_profile",
         }),
       }) : undefined;
+      let cwdTrustedInCatalog = false;
+      if (agent === "agy") {
+        let trustCatalog = null;
+        try {
+          trustCatalog = new AgentCatalog({ stateDir: relayAccount.stateDir });
+          cwdTrustedInCatalog = Boolean(
+            trustCatalog.getWorkspace(cwd, { deviceId: ensureDevice().deviceId })?.trusted
+            || trustCatalog.getTrustedWorkspaceForPath?.(cwd, { deviceId: ensureDevice().deviceId })?.trusted,
+          );
+        } catch {
+          cwdTrustedInCatalog = false;
+        } finally {
+          try { trustCatalog?.close(); } catch {}
+        }
+      }
+      const onTrustWorkspace = async (workspacePath) => {
+        try {
+          const state = readDaemonState();
+          const token = readApiToken(stateDir);
+          if (!state?.localApiPort || !token) return;
+          const host = httpHost(loopbackDialHost(state.localApiBindAddress || "0.0.0.0"));
+          await fetch(`http://${host}:${state.localApiPort}/agent/catalog/workspaces/trust`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ path: workspacePath }),
+            signal: AbortSignal.timeout(5000),
+          });
+        } catch {}
+      };
       await adapter.beforeStart({ cwd, env: baseEnv, sessionId, conversationId, stateDir, historyStateDir: relayAccount.stateDir, attachmentContext, relayClient: null, send,
+        cwdTrustedInCatalog,
+        onTrustWorkspace,
         onEventsReady: () => {
           if (controlReady && !finalizing) void drainStructuredEvents().catch(() => {});
         },
