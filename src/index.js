@@ -82,6 +82,7 @@ import { handleAuthCommand, handleLogin, handleLogout } from "./commands/auth.js
 import {
   handleAgentRouteSetup,
   initializeDefaultCloudRoutes,
+  staleCloudRoutes,
 } from "./commands/agentRouteSetup.js";
 import { handleSecurityCommand } from "./commands/security.js";
 import { handleCollaborationCommand } from "./commands/collaboration.js";
@@ -127,6 +128,7 @@ import {
   printCliDevices,
   printCloudModels,
   printRemoteCliDevices,
+  printStaleCloudRoutes,
   remoteRouteEligibleDevices,
   remoteProviderName,
 } from "./commands/routeSources.js";
@@ -907,6 +909,7 @@ async function handleCloudRouteSource(args) {
 
   if (action === "models") {
     printCloudModels(models);
+    printStaleCloudRoutes(staleCloudRoutes(readConfig(), models));
     return;
   }
   if (action !== "set") {

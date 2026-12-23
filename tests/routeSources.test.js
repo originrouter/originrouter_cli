@@ -4,11 +4,15 @@ import {
   chooseCloudModel,
   chooseRemoteDevice,
   chooseRemoteProvider,
+  formatCloudModel,
+  formatPromotionTag,
   loadCliDeviceDirectory,
   loadCloudModels,
   loadRemoteCliDevices,
   printCliDevices,
+  printCloudModels,
   printRemoteCliDevices,
+  printStaleCloudRoutes,
   remoteRouteEligibleDevices,
   remoteProviderName,
   selectControlBaseUrl,
@@ -166,6 +170,68 @@ const signedIn = async () => makeOAuthCredential();
   });
   assert.equal(remoteProviderName("device-cli-a"), remoteProviderName("device-cli-a"));
   assert.notEqual(remoteProviderName("device-cli-a"), remoteProviderName("device-cli-b"));
+}
+
+{
+  // A promotion rides through the catalogue and is printed after the name;
+  // a model without one prints exactly as it always did.
+  const models = await loadCloudModels({
+    stateDir: "/tmp/route-sources-test",
+    env: { ORIGINROUTER_CODING_BASE_URL: "https://coding.example" },
+    ensureFreshAccessTokenFn: signedIn,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        object: "list",
+        data: [
+          { id: "gemini-4-hydrogen-free", extra_properties: { origin_name: "Gemini", promotion: { percent_off: 100 } } },
+          { id: "grok-4.7", extra_properties: { origin_name: "grok", promotion: { percent_off: 45 } } },
+          { id: "claude-opus-5", extra_properties: { origin_name: "Anthropic" } },
+        ],
+      }),
+    }),
+  });
+  assert.deepEqual(models[0], {
+    id: "gemini-4-hydrogen-free",
+    name: "gemini-4-hydrogen-free",
+    origin: "Gemini",
+    promotion: { percentOff: 100 },
+  });
+  assert.deepEqual(models[2], { id: "claude-opus-5", name: "claude-opus-5", origin: "Anthropic" });
+
+  const lines = [];
+  printCloudModels(models, (line) => lines.push(line));
+  assert.deepEqual(lines, [
+    "gemini-4-hydrogen-free [FREE] · Gemini",
+    "grok-4.7 [-45%] · grok",
+    "claude-opus-5 · Anthropic",
+  ]);
+  assert.equal(
+    formatCloudModel({ id: "claude-1", name: "Claude One", origin: "Anthropic" }),
+    "Claude One (claude-1) · Anthropic",
+  );
+  assert.equal(formatPromotionTag({ percentOff: 0 }), "");
+  assert.equal(formatPromotionTag(undefined), "");
+}
+
+{
+  const lines = [];
+  printStaleCloudRoutes([], (line) => lines.push(line));
+  assert.deepEqual(lines, []);
+  printStaleCloudRoutes(
+    [
+      { agent: "claude", slot: "main", model: "claude-opus-5", replacement: "deepseek-v4.1-flash" },
+      { agent: "codex", slot: "main", model: "gpt-6-sol", replacement: null },
+    ],
+    (line) => lines.push(line),
+  );
+  assert.deepEqual(lines, [
+    "",
+    "These routes name a model this account can no longer use:",
+    "  claude.main: claude-opus-5 — switch with: originrouter route cloud set claude.main --model deepseek-v4.1-flash",
+    "  codex.main: gpt-6-sol",
+  ]);
 }
 
 console.log("route source tests ok");

@@ -92,7 +92,8 @@ async function requestJson(fetchFn, url, options = {}) {
 ///   * `id` — the id a request carries, and the only id the catalogue
 ///     publishes for the coding channel;
 ///   * `origin` — the vendor that runs the model, as the reader reads it;
-///   * `effortLevels` — the reasoning levels the model takes.
+///   * `effortLevels` — the reasoning levels the model takes;
+///   * `promotion` — the promotion the model carries now, when it carries one.
 ///
 /// The catalogue publishes no display name for a model, so the name is the
 /// id: a name the reader can recognise is the App's to draw, and inventing
@@ -134,6 +135,7 @@ export async function fetchCodingModelCatalogue({
             : {}),
         }
       : null;
+    const promotion = parsePromotion(extra.promotion);
     models.push({
       id,
       name: nonEmptyString(entry?.name) || id,
@@ -141,7 +143,22 @@ export async function fetchCodingModelCatalogue({
       originKey,
       effortLevels: effortLevelsFromMetadata(extra),
       ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
+      ...(promotion ? { promotion } : {}),
     });
   }
   return models;
+}
+
+/// The promotion a catalogue entry carries, or null.
+///
+/// A promotion is display only: it says how much the model is marked down,
+/// not what a request is billed — billing is the server's own multiplier.
+/// The server publishes only the active one, as `{ percent_off }`, an integer
+/// from 1 to 100 where 100 is free. Anything else is a payload this CLI does
+/// not understand, and it is shown as no promotion rather than a wrong one.
+export function parsePromotion(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const percentOff = raw.percent_off;
+  if (!Number.isInteger(percentOff) || percentOff < 1 || percentOff > 100) return null;
+  return { percentOff };
 }

@@ -153,6 +153,7 @@ export async function loadCloudModels({
     id: model.id,
     name: model.name,
     origin: model.origin,
+    ...(model.promotion ? { promotion: model.promotion } : {}),
   }));
 }
 
@@ -277,14 +278,27 @@ export function printCliDevices(devices, printFn = console.log) {
   }
 }
 
+// The tag a promoted model carries in a list: `[FREE]` or `[-45%]`.
+export function formatPromotionTag(promotion) {
+  const percentOff = promotion?.percentOff;
+  if (!Number.isInteger(percentOff) || percentOff < 1 || percentOff > 100) return "";
+  return percentOff === 100 ? "[FREE]" : `[-${percentOff}%]`;
+}
+
+// One cloud model as a list line: `name (id) [FREE] · Vendor`.
+export function formatCloudModel(model) {
+  const label = model.name === model.id ? model.id : `${model.name} (${model.id})`;
+  const tag = formatPromotionTag(model.promotion);
+  return `${label}${tag ? ` ${tag}` : ""} · ${model.origin}`;
+}
+
 export function printCloudModels(models, printFn = console.log) {
   if (models.length === 0) {
     printFn("No OriginRouter Cloud coding models are available for this account.");
     return;
   }
   for (const model of models) {
-    const label = model.name === model.id ? model.id : `${model.name} (${model.id})`;
-    printFn(`${label} · ${model.origin}`);
+    printFn(formatCloudModel(model));
   }
 }
 
@@ -350,6 +364,21 @@ export async function chooseFromList(items, {
   }
 }
 
+// The routes whose model the account's catalogue no longer serves, and the
+// command that moves each one to the recommended model.
+export function printStaleCloudRoutes(stale, printFn = console.log) {
+  if (!Array.isArray(stale) || stale.length === 0) return;
+  printFn("");
+  printFn("These routes name a model this account can no longer use:");
+  for (const route of stale) {
+    const target = `${route.agent}.${route.slot}`;
+    const fix = route.replacement
+      ? ` — switch with: originrouter route cloud set ${target} --model ${route.replacement}`
+      : "";
+    printFn(`  ${target}: ${route.model}${fix}`);
+  }
+}
+
 export async function chooseCloudModel(models, modelId, options = {}) {
   if (modelId) {
     const selected = models.find((model) => model.id === modelId);
@@ -358,9 +387,7 @@ export async function chooseCloudModel(models, modelId, options = {}) {
   }
   return chooseFromList(models, {
     label: "an OriginRouter Cloud model",
-    formatItem: (model) => model.name === model.id
-      ? `${model.id} · ${model.origin}`
-      : `${model.name} (${model.id}) · ${model.origin}`,
+    formatItem: formatCloudModel,
     ...options,
   });
 }

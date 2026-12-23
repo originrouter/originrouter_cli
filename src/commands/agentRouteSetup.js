@@ -140,6 +140,48 @@ export function recommendedCloudRouteModels(models) {
   return { claudeMain, claudeHaiku, codexMain };
 }
 
+// The cloud routes whose model this account's catalogue no longer serves.
+//
+// A route keeps the model the reader picked. When the account's catalogue
+// stops serving it — the plan changed, or the model was retired — the route
+// still names it, and its requests either fail or are downgraded on the
+// server without a word. This says which routes are in that state and what
+// the recommendation would put there instead.
+//
+// It only answers a catalogue that was read: an empty list is a catalogue
+// that could not be read, not an account with no models, and says nothing.
+// Nothing is rewritten here — a plan that lapsed may come back, and the
+// model the reader chose is theirs to give up.
+export function staleCloudRoutes(config, models) {
+  if (!Array.isArray(models) || models.length === 0) return [];
+  const cloud = originrouterCloudProviderNames(config);
+  if (cloud.size === 0) return [];
+  let recommended = null;
+  try {
+    recommended = recommendedCloudRouteModels(models);
+  } catch {
+    recommended = null;
+  }
+  const replacementFor = (agent, slot) => {
+    if (!recommended) return null;
+    if (agent === "codex") return recommended.codexMain?.id || null;
+    if (slot === "haiku") return recommended.claudeHaiku?.id || null;
+    return recommended.claudeMain?.id || null;
+  };
+  const stale = [];
+  for (const agent of ROUTE_AGENTS) {
+    const routes = getAgentRoutes(config, agent);
+    for (const slot of ROUTE_DEFS[agent].slots) {
+      const route = routes[slot];
+      const model = String(route?.model || "").trim();
+      if (!model || !cloud.has(route?.provider)) continue;
+      if (models.some((entry) => sameModel(entry?.id, model))) continue;
+      stale.push({ agent, slot, model, replacement: replacementFor(agent, slot) });
+    }
+  }
+  return stale;
+}
+
 export function originrouterCloudProviderNames(config) {
   return new Set(
     Object.entries(config?.providers || {})

@@ -15,6 +15,7 @@ import {
   maybeConfigureAgentRoutesAfterLogin,
   recommendedCloudRouteModels,
   resetCloudRoutesOnLogout,
+  staleCloudRoutes,
 } from "../src/commands/agentRouteSetup.js";
 import { accountStateDir, activateAccount } from "../src/persistence/accounts.js";
 
@@ -477,3 +478,35 @@ test("agent setup --native clears route overrides without deleting Providers", a
   // OriginRouter does not speak for their agents.
   assert.equal(written.agentRouteMode, AGENT_ROUTE_MODE_NATIVE);
 });
+
+test("a cloud route whose model the catalogue no longer serves is reported with its replacement", () => {
+  const config = {
+    providers: {
+      "originrouter-cloud": { name: "originrouter-cloud", type: "originrouter", auth: { type: "oauth" } },
+      local: { name: "local", type: "proxy" },
+    },
+    routes: {
+      claude: {
+        main: { provider: "originrouter-cloud", model: "CLAUDE-SONNET-5" },
+        haiku: { provider: "originrouter-cloud", model: "claude-haiku-retired" },
+        opus: { provider: "local", model: "not-in-the-catalogue" },
+      },
+      codex: { main: { provider: "originrouter-cloud", model: "gpt-retired" } },
+    },
+  };
+  assert.deepEqual(staleCloudRoutes(config, MODELS), [
+    // Matched without regard to case, as the server matches it.
+    { agent: "claude", slot: "haiku", model: "claude-haiku-retired", replacement: "claude-haiku-4-5" },
+    { agent: "codex", slot: "main", model: "gpt-retired", replacement: "gpt-5.6-sol" },
+  ]);
+});
+
+test("an unread catalogue reports no stale route", () => {
+  const config = {
+    providers: { "originrouter-cloud": { name: "originrouter-cloud", type: "originrouter" } },
+    routes: { claude: { main: { provider: "originrouter-cloud", model: "claude-opus-5" } } },
+  };
+  assert.deepEqual(staleCloudRoutes(config, []), []);
+  assert.deepEqual(staleCloudRoutes(config, undefined), []);
+});
+

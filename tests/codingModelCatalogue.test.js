@@ -17,7 +17,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { codingBaseUrl, fetchCodingModelCatalogue } from "../src/runtime/codingModelCatalogue.js";
+import {
+  codingBaseUrl,
+  fetchCodingModelCatalogue,
+  parsePromotion,
+} from "../src/runtime/codingModelCatalogue.js";
 import { makeOAuthCredential } from "./support/oauthCredential.js";
 
 const signedIn = async () => makeOAuthCredential();
@@ -174,3 +178,42 @@ test("the model list is read through the same lens as the App's picker", async (
   assert.equal(models[0].originKey, "openai");
   assert.deepEqual(models[0].effortLevels, ["none", "low", "medium", "high", "xhigh", "max"]);
 });
+
+test("a promotion is read from the extra block, and only a valid one", async () => {
+  const models = await fetchCodingModelCatalogue({
+    stateDir: "/tmp/coding-catalogue-test",
+    env: { ORIGINROUTER_CODING_BASE_URL: "https://coding.example" },
+    ensureFreshAccessTokenFn: signedIn,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        object: "list",
+        data: [
+          { id: "free", extra_properties: { origin_name: "Gemini", promotion: { percent_off: 100 } } },
+          { id: "half", extra_properties: { origin_name: "Gemini", promotion: { percent_off: 45 } } },
+          { id: "bad", extra_properties: { origin_name: "Gemini", promotion: { percent_off: 0 } } },
+          { id: "none", extra_properties: { origin_name: "Gemini" } },
+        ],
+      }),
+    }),
+  });
+  const byId = Object.fromEntries(models.map((model) => [model.id, model]));
+  assert.deepEqual(byId.free.promotion, { percentOff: 100 });
+  assert.deepEqual(byId.half.promotion, { percentOff: 45 });
+  // No promotion, or one this CLI cannot read, leaves the entry as it was.
+  assert.equal("promotion" in byId.bad, false);
+  assert.equal("promotion" in byId.none, false);
+});
+
+test("an unreadable promotion is no promotion rather than a wrong one", () => {
+  for (const raw of [
+    null, undefined, "free", 45, [], {}, { percent_off: 0 }, { percent_off: 101 },
+    { percent_off: -10 }, { percent_off: 50.5 }, { percent_off: "50" }, { percent_off: true },
+  ]) {
+    assert.equal(parsePromotion(raw), null, JSON.stringify(raw));
+  }
+  assert.deepEqual(parsePromotion({ percent_off: 1 }), { percentOff: 1 });
+  assert.deepEqual(parsePromotion({ percent_off: 100, enabled: true }), { percentOff: 100 });
+});
+
