@@ -53,7 +53,7 @@ export class CollaborationApprovalSupervisor {
     const common = { request, workspaceRoot, runtime: agent?.runtime };
     const samePolicy = agentProfile === sessionProfile
       && text(agent?.approval_policy_id, 64) === text(run?.supervisor_policy_id, 64)
-      && !sessionPermissionSnapshot;
+      && (!sessionPermissionSnapshot || (agentProfile === "ai_review" && sessionPermissionSnapshot.profile === "ai_review"));
     const agentResult = await this.evaluateLayer({
       ...common,
       profile: agentProfile,

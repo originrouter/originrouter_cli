@@ -1302,7 +1302,6 @@ function abortableDelay(ms, signal) {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(interruptedError());
@@ -1484,9 +1483,36 @@ async function followAgentWorkspaceCollaboration({
     if (attention) {
       const attentionKey = `${attention.attention_id}:${attention.revision}`;
       handledAttention.add(attentionKey);
+      const isDerived = attention.derived === true || String(attention.attention_id || "").startsWith("derived:");
       const decision = await onAttention(attention, snapshot);
       throwIfAborted(signal);
       if (!decision || decision === "leave") return snapshot;
+      if (isDerived) {
+        if (decision.action === "cancel") {
+          run = (await requestFn(
+            `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/cancel`,
+            { method: "POST", body: {}, signal },
+          )).run;
+          onUpdate({ type: "phase", phase: "cancelled", run });
+          return snapshot;
+        }
+        if (decision.action === "retry" && String(attention.attention_id || "").includes(":resume_state_unknown")) {
+          run = (await requestFn(
+            `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/resume`,
+            { method: "POST", body: {}, signal },
+          )).run;
+          onUpdate({ type: "phase", phase: "executing", run });
+          continue;
+        }
+        if (decision.action === "view_budget" || String(attention.attention_id || "").includes(":budget")) {
+          onUpdate({
+            type: "notice",
+            message: `Budget exhausted. Adjust with: originrouter collaboration budget ${run.run_id} --token-limit <N>`,
+          });
+          return snapshot;
+        }
+        continue;
+      }
       await requestFn(
         `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/attention/${encodeURIComponent(attention.attention_id)}/resolve`,
         {
@@ -1687,18 +1713,32 @@ export async function runAgentWorkspaceCollaboration({
     }
   }
 
-  if (configurationSession?.configuration_id) {
-    await requestFn(
-      `/collaboration/local/configurations/${encodeURIComponent(configurationSession.configuration_id)}/cancel`,
-      { method: "POST", body: {}, signal },
-    );
+  let run;
+  const teamModified = Boolean(
+    configurationSession?.proposal
+    && JSON.stringify(payload.participants || []) !== JSON.stringify(configurationSession.proposal.participants || []),
+  );
+  if (configurationSession?.configuration_id && !teamModified) {
+    const acceptBody = configurationSession.proposal_token
+      ? { expected_proposal_token: configurationSession.proposal_token }
+      : {};
+    run = (await requestFn(
+      `/collaboration/local/configurations/${encodeURIComponent(configurationSession.configuration_id)}/accept`,
+      { method: "POST", body: acceptBody, signal },
+    )).run;
+  } else {
+    if (configurationSession?.configuration_id) {
+      await requestFn(
+        `/collaboration/local/configurations/${encodeURIComponent(configurationSession.configuration_id)}/cancel`,
+        { method: "POST", body: {}, signal },
+      );
+    }
+    run = (await requestFn("/collaboration/local/runs", {
+      method: "POST",
+      body: payload,
+      signal,
+    })).run;
   }
-
-  let run = (await requestFn("/collaboration/local/runs", {
-    method: "POST",
-    body: payload,
-    signal,
-  })).run;
   onRunId(run.run_id);
   onUpdate({ type: "run", run });
   run = (await requestFn(
@@ -2051,11 +2091,104 @@ async function handleCollaborationCommandImpl(args, options = {}) {
   }
   if (action === "attention") {
     const runId = rest[0];
-    if (!runId) throw new Error("Usage: originrouter collaboration attention <run-id>");
+    if (!runId) throw new Error("Usage: originrouter collaboration attention <run-id> [--json]");
     const snapshot = (await request(
       `/collaboration/local/runs/${encodeURIComponent(runId)}/snapshot`,
     )).snapshot;
-    printAttachSnapshot(snapshot);
+    if (json) {
+      console.log(JSON.stringify({ run_id: runId, attention: snapshot.attention || [] }, null, 2));
+    } else {
+      printAttachSnapshot(snapshot);
+    }
+    return;
+  }
+  if (action === "budget") {
+    const runId = rest[0];
+    if (!runId) throw new Error("Usage: originrouter collaboration budget <run-id> [--token-limit N] [--amount-limit D] [--currency C] [--json]");
+    const tokenRaw = value(args, "token-limit");
+    const amountRaw = value(args, "amount-limit");
+    const currencyRaw = value(args, "currency");
+    if (tokenRaw == null && amountRaw == null && !currencyRaw) {
+      const run = (await request(`/collaboration/local/runs/${encodeURIComponent(runId)}`)).run;
+      if (json) console.log(JSON.stringify({ run_id: runId, budget: run.budget, usage: run.usage, budget_revision: run.budget_revision }, null, 2));
+      else printRun(run);
+      return;
+    }
+    const body = {};
+    if (tokenRaw != null) body.token_limit = positiveIntegerOption(tokenRaw, "--token-limit");
+    if (amountRaw != null) body.amount_limit_micros = amountMicrosOption(amountRaw, "--amount-limit");
+    if (currencyRaw) body.currency = String(currencyRaw).trim().toUpperCase();
+    const run = (await request(`/collaboration/local/runs/${encodeURIComponent(runId)}/budget`, { method: "POST", body })).run;
+    printRun(run, { json });
+    return;
+  }
+  if (action === "approval") {
+    const runId = rest[0];
+    const profile = String(value(args, "profile") || "").trim();
+    if (!runId || !profile) {
+      throw new Error("Usage: originrouter collaboration approval <run-id> --profile <manual|guarded|ai_review|custom|unrestricted> [--policy <id>] [--json]");
+    }
+    const body = { supervisor_permission_profile: profile };
+    if (value(args, "policy")) body.supervisor_policy_id = String(value(args, "policy")).trim();
+    const run = (await request(`/collaboration/local/runs/${encodeURIComponent(runId)}/approval`, { method: "POST", body })).run;
+    printRun(run, { json });
+    return;
+  }
+  if (action === "sessions") {
+    const data = await request("/collaboration/local/runs?category=all&page=1&page_size=50");
+    const seen = new Map();
+    for (const run of data.runs || []) {
+      const sessionId = run.workspace_session_id || "";
+      if (!sessionId || seen.has(sessionId)) continue;
+      seen.set(sessionId, {
+        workspace_session_id: sessionId,
+        latest_run_id: run.run_id,
+        state: run.state,
+        objective: run.objective,
+        updated_at: run.updated_at,
+      });
+    }
+    const sessions = [...seen.values()];
+    if (json) console.log(JSON.stringify({ sessions }, null, 2));
+    else if (!sessions.length) console.log("No saved Workspace Sessions yet.");
+    else for (const s of sessions) {
+      console.log(`${s.workspace_session_id}  ${s.latest_run_id}  [${s.state}]  ${String(s.objective || "").slice(0, 72)}`);
+    }
+    return;
+  }
+  if (action === "continue") {
+    const sessionId = rest[0];
+    const objective = rest.slice(1).join(" ").trim() || value(args, "objective") || "";
+    if (!sessionId || !objective) {
+      throw new Error('Usage: originrouter collaboration continue <aws_session_id> "<objective>" [--json]');
+    }
+    const session = (await request(`/collaboration/local/runs?category=all&page=1&page_size=50`)).runs
+      ?.find((run) => run.workspace_session_id === sessionId);
+    if (!session) throw new Error(`Workspace Session '${sessionId}' was not found.`);
+    const created = (await request("/collaboration/local/runs", {
+      method: "POST",
+      body: {
+        objective,
+        workspace_session_id: sessionId,
+        continued_from_run_id: session.run_id,
+        session_continuation: true,
+      },
+    })).run;
+    const started = (await request(`/collaboration/local/runs/${encodeURIComponent(created.run_id)}/start`, { method: "POST", body: {} })).run;
+    printRun(started, { json });
+    if (!has(args, "detach") && !json) await attachRun(started.run_id, args, { signal: options.signal });
+    return;
+  }
+  if (action === "messages") {
+    const runId = rest[0];
+    if (!runId) throw new Error("Usage: originrouter collaboration messages <run-id> [--json]");
+    const snapshot = (await request(`/collaboration/local/runs/${encodeURIComponent(runId)}/snapshot`)).snapshot;
+    const messages = snapshot.messages || [];
+    if (json) console.log(JSON.stringify({ run_id: runId, messages }, null, 2));
+    else if (!messages.length) console.log("No collaboration messages recorded.");
+    else for (const msg of messages) {
+      console.log(`[${msg.created_at || ""}] ${msg.sender?.role || msg.sender?.kind || "system"} → ${msg.recipient?.role || msg.recipient?.kind || "all"} (${msg.type}): ${String(msg.payload?.content || msg.summary || "").slice(0, 200)}`);
+    }
     return;
   }
   if (action === "resolve") {
@@ -2238,7 +2371,10 @@ async function handleCollaborationCommandImpl(args, options = {}) {
       printRun(run || { run_id: payload.run_id || "", state: "unknown", objective: payload.objective }, { json });
       if (run?.state === "failed") process.exitCode = 6;
       if (run?.state === "budget_exhausted") process.exitCode = 7;
-      if (run?.state !== "failed" && !json) console.log(`\nThe Planner is still working. Check later with: originrouter collaboration show ${run?.run_id || "<run-id>"}`);
+      const planningStates = new Set(["designing", "planning", "researching", "decomposing"]);
+      if (planningStates.has(run?.state) && !json) {
+        console.log(`\nThe Planner is still working. Check later with: originrouter collaboration show ${run?.run_id || "<run-id>"}`);
+      }
       return;
     }
     if (json) {
@@ -2264,7 +2400,10 @@ async function handleCollaborationCommandImpl(args, options = {}) {
         printRun(run || { run_id: "", state: "unknown", objective: payload.objective });
         if (run?.state === "failed") process.exitCode = 6;
         if (run?.state === "budget_exhausted") process.exitCode = 7;
-        console.log(`\nThe Planner is still working. Check later with: originrouter collaboration show ${run?.run_id || "<run-id>"}`);
+        const planningStates = new Set(["designing", "planning", "researching", "decomposing"]);
+        if (planningStates.has(run?.state)) {
+          console.log(`\nThe Planner is still working. Check later with: originrouter collaboration show ${run?.run_id || "<run-id>"}`);
+        }
         return;
       }
       printRun(run);
@@ -2280,7 +2419,7 @@ async function handleCollaborationCommandImpl(args, options = {}) {
     }
     return;
   }
-  throw new Error("Usage: originrouter collaboration templates|list|drafts|draft|show|attach|attention|resolve|doctor|create|start|confirm|revise|pause|resume|retry|cancel|archive|delete|export");
+  throw new Error("Usage: originrouter collaboration templates|list|drafts|draft|show|attach|attention|resolve|budget|approval|sessions|continue|messages|doctor|create|start|confirm|revise|pause|resume|retry|cancel|archive|delete|export");
 }
 
 export async function handleCollaborationCommand(args, options = {}) {

@@ -106,6 +106,7 @@ function renderWorkspaceSelection(output, lines) {
   if (!selection?.anchor || !selection?.focus) return;
   let start = selection.anchor;
   let end = selection.focus;
+  if (compareWorkspacePoints(start, end) > 0) [start, end] = [end, start];
   for (let row = start.y; row <= end.y; row += 1) {
     const from = row === start.y ? start.x : 1;
     const to = row === end.y ? end.x : Number(output.columns) || 80;
@@ -130,13 +131,35 @@ export function positionWorkspaceCursor(output, lines) {
   cursorTo(output, column, row);
 }
 
-function copyWorkspaceSelection(text) {
+function copyWorkspaceSelection(text, output = null) {
   if (!text) return;
+  const runPipe = (cmd, args = []) => new Promise((resolve) => {
+    try {
+      const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "ignore"] });
+      child.on("error", () => resolve(false));
+      child.on("close", (code) => resolve(code === 0));
+      child.stdin.end(text);
+    } catch {
+      resolve(false);
+    }
+  });
   if (process.platform === "darwin") {
-    const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
-    child.on("error", () => {});
-    child.stdin.end(text);
+    void runPipe("pbcopy");
+    return;
   }
+  if (process.platform === "win32") {
+    void runPipe("clip");
+    return;
+  }
+  void (async () => {
+    if (await runPipe("wl-copy")) return;
+    if (await runPipe("xclip", ["-selection", "clipboard"])) return;
+    if (await runPipe("xsel", ["--clipboard", "--input"])) return;
+    if (output?.write) {
+      const encoded = Buffer.from(text, "utf8").toString("base64");
+      output.write(`\x1b]52;c;${encoded}\x07`);
+    }
+  })();
 }
 
 export function handleWorkspaceMouseKeypress({ output, state, text, key, runtime = null, render }) {
@@ -172,7 +195,7 @@ export function handleWorkspaceMouseKeypress({ output, state, text, key, runtime
     selection.focus = point;
     selection.dragging = false;
     const copied = workspaceSelectionText(workspaceScreenCache.get(output)?.lines || [], selection);
-    copyWorkspaceSelection(copied);
+    copyWorkspaceSelection(copied, output);
     render?.(true);
   }
   return true;

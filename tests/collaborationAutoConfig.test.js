@@ -316,8 +316,7 @@ test("workspace lifecycle uses the target CLI server session and carries planner
     onConfigurationConfirmation: async () => "confirm",
     requestFn: async (path) => {
       paths.push(path);
-      if (path.endsWith("/cancel")) return { configuration: { state: "cancelled" } };
-      if (path === "/collaboration/local/runs") return { run: { run_id: "acr_server", state: "created" } };
+      if (path.endsWith("/accept")) return { run: { run_id: "acr_server", state: "created" } };
       if (path.endsWith("/start")) return { run: { run_id: "acr_server", state: "designing" } };
       if (path.includes("/snapshot")) {
         return { snapshot: { last_sequence: 0, run: { run_id: "acr_server", state: "completed" }, tasks: [] } };
@@ -328,8 +327,8 @@ test("workspace lifecycle uses the target CLI server session and carries planner
   });
 
   assert.deepEqual(receivedAnswer, { scope: ["system and CLI version"] });
-  assert.equal(paths[0], "/collaboration/local/configurations/ccs_server/cancel");
-  assert.equal(paths[1], "/collaboration/local/runs");
+  assert.equal(paths[0], "/collaboration/local/configurations/ccs_server/accept");
+  assert.equal(paths[1], "/collaboration/local/runs/acr_server/start");
   assert.equal(result.run.state, "completed");
 });
 

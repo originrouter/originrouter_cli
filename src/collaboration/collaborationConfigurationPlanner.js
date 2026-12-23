@@ -31,6 +31,7 @@ export class CollaborationConfigurationPlanner {
     capabilitiesForDevice,
     listDevices = async () => [],
     deviceId = "local",
+    getDeviceId = null,
     stateDir,
     serverClient,
   } = {}) {
@@ -38,8 +39,17 @@ export class CollaborationConfigurationPlanner {
     this.coordinator = coordinator;
     this.capabilitiesForDevice = capabilitiesForDevice;
     this.listDevices = listDevices;
-    this.deviceId = deviceId;
+    this._staticDeviceId = deviceId;
+    this._getDeviceId = typeof getDeviceId === "function" ? getDeviceId : null;
     this.serverClient = serverClient || new CollaborationConfigurationClient({ stateDir });
+  }
+
+  get deviceId() {
+    return (this._getDeviceId ? this._getDeviceId() : this._staticDeviceId) || "local";
+  }
+
+  set deviceId(value) {
+    this._staticDeviceId = value;
   }
 
   async create(input = {}) {
@@ -154,7 +164,8 @@ export class CollaborationConfigurationPlanner {
     const runRequest = normalizeCollaborationCreateRequest({
       ...proposal,
       ...continuation,
-      workspace_mode: "auto",
+      workspace_mode: proposal.workspace_mode || session.request?.workspace_mode || "auto",
+      resolved_workspace_mode: proposal.resolved_workspace_mode || session.request?.resolved_workspace_mode || proposal.workspace_mode || session.request?.workspace_mode || "auto",
       planning_source: "server_model",
       coordinator_runtime: session.coordinator_runtime,
     }, { coordinatorDeviceId: this.deviceId });
@@ -365,8 +376,8 @@ export class CollaborationConfigurationPlanner {
           deviceId: id,
           deviceName: id,
           local: id === this.deviceId,
-          online: true,
-          trustStatus: "trusted",
+          online: id === this.deviceId,
+          trustStatus: id === this.deviceId ? "trusted" : "untrusted",
         });
       }
     }
@@ -515,8 +526,8 @@ export class CollaborationConfigurationPlanner {
       auto_configuration: ["unrestricted", "custom", "ai_review"].includes(supervisorProfile)
         ? { ...normalized.auto_configuration, requires_explicit_confirmation: true, safe_to_skip_confirmation: false }
         : normalized.auto_configuration,
-      workspace_mode: "auto",
-      resolved_workspace_mode: "auto",
+      workspace_mode: session.request?.workspace_mode || normalized.workspace_mode || "auto",
+      resolved_workspace_mode: session.request?.resolved_workspace_mode || normalized.resolved_workspace_mode || session.request?.workspace_mode || normalized.workspace_mode || "auto",
       coordinator_runtime: session.coordinator_runtime,
       planning_source: "server_model",
       supervisor_permission_profile: supervisorProfile,

@@ -140,7 +140,6 @@ import {
   interactionComposer,
   interactionStatus,
   runtimeComposer,
-  runtimePathComposer,
 } from "./agentWorkspace/composerView.js";
 
 export { workspaceInteractionSurface } from "./agentWorkspace/interactionState.js";
@@ -2114,7 +2113,21 @@ async function runWorkspaceObjective({
       render(true);
       return;
     }
+    if (key.ctrl && key.name === "e") {
+      runtime.detailsExpanded = !runtime.detailsExpanded;
+      render(true);
+      return;
+    }
     const suggestions = activeCommandSuggestions();
+    if ((key.name === "tab" || (!runtime.composerBuffer && (text === "[" || text === "]")))
+        && !suggestions.length
+        && (runtime.activityParticipantIds?.length || 0) > 1) {
+      const count = runtime.activityParticipantIds.length;
+      const step = text === "[" || (key.name === "tab" && key.shift) ? -1 : 1;
+      runtime.activitySelection = ((Number(runtime.activitySelection) || 0) + step + count) % count;
+      render(true);
+      return;
+    }
     if (["up", "down"].includes(key.name) && suggestions.length) {
       const offset = key.name === "up" ? -1 : 1;
       runtime.commandSuggestionSelection = (
@@ -2951,7 +2964,7 @@ export async function handleAgentWorkspaceCommand(argv = [], {
       let retryRunId = "";
       let runObjective = line;
       const command = parsedCommand?.command;
-      if (command && ["status", "runs", "resume", "attach", "pause", "retry", "cancel", "agents"].includes(command.name)) {
+      if (command && ["status", "runs", "resume", "attach", "pause", "retry", "cancel", "agents", "new", "mode", "approval", "team", "coordinator"].includes(command.name)) {
         const argument = parsedCommand.argumentText.trim();
         const requireAtMostOneArgument = () => {
           if (parsedCommand.args.length > 1) {
@@ -2959,6 +2972,67 @@ export async function handleAgentWorkspaceCommand(argv = [], {
           }
         };
         try {
+          if (command.name === "new") {
+            requireAtMostOneArgument();
+            continuedConfiguration = null;
+            continuedFromRunId = "";
+            lastRun = null;
+            panel = {
+              title: "New collaboration",
+              lines: ["Cleared previous Run and Session context. Enter a new objective to start fresh."],
+            };
+            redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+            continue;
+          }
+          if (command.name === "mode") {
+            if (!argument) {
+              const selected = await readWorkspaceModePicker({
+                input,
+                output,
+                coordinator,
+                mode,
+                sessionApproval,
+              });
+              if (selected) mode = selected;
+              panel = selected ? teamWorkspacePanel({ coordinator, mode, sessionApproval }) : null;
+            } else {
+              mode = normalizeWorkspaceMode(argument);
+              panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
+            }
+            redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+            continue;
+          }
+          if (command.name === "approval") {
+            if (!argument) {
+              panel = approvalWorkspacePanel();
+            } else {
+              const option = resolveSessionPermission(argument);
+              if (!option) {
+                panel = workspaceCommandErrorPanel("Unknown Session approval. Use /approval to list profiles and installed Rules policies.");
+              } else {
+                sessionApproval = {
+                  profile: option.id,
+                  policyId: option.id === "custom" ? option.policyId || "protected" : "",
+                };
+                panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
+              }
+            }
+            redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+            continue;
+          }
+          if (command.name === "team") {
+            requireAtMostOneArgument();
+            panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
+            redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+            continue;
+          }
+          if (command.name === "coordinator") {
+            if (!argument) throw new Error("Usage: /coordinator <codex|claude>");
+            coordinator = normalizeCoordinator(argument);
+            panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
+            redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+            continue;
+          }
           if (command.name === "status") {
             requireAtMostOneArgument();
             panel = workspaceStatusPanel({ coordinator, mode, sessionApproval, lastRun });
@@ -2977,29 +3051,37 @@ export async function handleAgentWorkspaceCommand(argv = [], {
           if (command.name === "resume") {
             requireAtMostOneArgument();
             let sessionId = argument;
-            if (!sessionId) {
-              const page = await listCollaborationRuns({ category: "recent", limit: 50 });
-              const selected = await readWorkspaceSessionPicker({
-                input,
-                output,
-                coordinator,
-                mode,
-                sessionApproval,
-                sessions: recentWorkspaceSessions(page.runs),
-              });
-              if (!selected?.sessionId) {
-                panel = page.runs.length
-                  ? workspaceCommandErrorPanel("No Workspace Session was selected.")
-                  : workspaceCommandErrorPanel("No saved Workspace Sessions are available yet.");
-                redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
-                continue;
+            if (!sessionId && lastRun?.run_id && ["paused", "budget_exhausted"].includes(lastRun.state)) {
+              existingRunId = lastRun.run_id;
+              runObjective = `Resume collaboration Run ${existingRunId}`;
+            } else if (sessionId && sessionId.startsWith("acr_")) {
+              existingRunId = sessionId;
+              runObjective = `Resume collaboration Run ${existingRunId}`;
+            } else {
+              if (!sessionId) {
+                const page = await listCollaborationRuns({ category: "recent", limit: 50 });
+                const selected = await readWorkspaceSessionPicker({
+                  input,
+                  output,
+                  coordinator,
+                  mode,
+                  sessionApproval,
+                  sessions: recentWorkspaceSessions(page.runs),
+                });
+                if (!selected?.sessionId) {
+                  panel = page.runs.length
+                    ? workspaceCommandErrorPanel("No Workspace Session was selected.")
+                    : workspaceCommandErrorPanel("No saved Workspace Sessions are available yet.");
+                  redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
+                  continue;
+                }
+                sessionId = selected.sessionId;
               }
-              sessionId = selected.sessionId;
+              const restored = await resolveWorkspaceSession(sessionId);
+              existingRunId = restored.latestRunId;
+              lastRun = restored.snapshot?.run || lastRun;
+              runObjective = `Restore Workspace Session ${sessionId}`;
             }
-            const restored = await resolveWorkspaceSession(sessionId);
-            existingRunId = restored.latestRunId;
-            lastRun = restored.snapshot?.run || lastRun;
-            runObjective = `Restore Workspace Session ${sessionId}`;
           }
           if (command.name === "attach") {
             requireAtMostOneArgument();
@@ -3043,58 +3125,6 @@ export async function handleAgentWorkspaceCommand(argv = [], {
           redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
           continue;
         }
-      }
-      if (line === "/mode") {
-        const selected = await readWorkspaceModePicker({
-          input,
-          output,
-          coordinator,
-          mode,
-          sessionApproval,
-        });
-        if (selected) mode = selected;
-        panel = selected ? teamWorkspacePanel({ coordinator, mode, sessionApproval }) : null;
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval, force: true });
-        continue;
-      }
-      if (line.startsWith("/mode ")) {
-        mode = normalizeWorkspaceMode(line.slice(6));
-        panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval });
-        continue;
-      }
-      if (line === "/approval") {
-        panel = approvalWorkspacePanel();
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval });
-        continue;
-      }
-      if (line.startsWith("/approval ")) {
-        const option = resolveSessionPermission(line.slice(10));
-        if (!option) {
-          panel = {
-            title: "Unknown Session approval",
-            lines: ["Use /approval to list profiles and installed Rules policies."],
-          };
-        } else {
-          sessionApproval = {
-            profile: option.id,
-            policyId: option.id === "custom" ? option.policyId || "protected" : "",
-          };
-          panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
-        }
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval });
-        continue;
-      }
-      if (line === "/team") {
-        panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval });
-        continue;
-      }
-      if (line.startsWith("/coordinator ")) {
-        coordinator = normalizeCoordinator(line.slice(13));
-        panel = teamWorkspacePanel({ coordinator, mode, sessionApproval });
-        redrawWorkspaceApp(output, { coordinator, mode, panel, sessionApproval });
-        continue;
       }
       panel = null;
       const runtime = await runWorkspaceObjective({

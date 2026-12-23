@@ -41,8 +41,13 @@ Agent collaboration:
   originrouter collaboration show <run-id> [--json]
   originrouter collaboration attach <run-id> [--plain] [--verbose|--raw]
       [--participant <id>] [--task <id>]
-  originrouter collaboration attention <run-id>
-  originrouter collaboration resolve <run-id> <attention-id> --action <action> [--text <reply>]
+  originrouter collaboration attention <run-id> [--json]
+  originrouter collaboration resolve <run-id> <attention-id> --action <action> [--text <reply>] [--json]
+  originrouter collaboration budget <run-id> [--token-limit N] [--amount-limit D] [--currency C] [--json]
+  originrouter collaboration approval <run-id> --profile <manual|guarded|ai_review|custom|unrestricted> [--policy <id>] [--json]
+  originrouter collaboration sessions [--json]
+  originrouter collaboration continue <aws_session_id> "<objective>" [--detach] [--json]
+  originrouter collaboration messages <run-id> [--json]
   originrouter collaboration doctor <run-id> [--json]
   originrouter collaboration create --objective <text>
       --participant <id:claude|codex:device:workspace> [--participant ...]

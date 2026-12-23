@@ -855,6 +855,13 @@ export class DeviceE2eeRelayTransport {
     let session = type === "collaboration.remote.dispatch"
       ? null
       : sessionId ? this.sessions.get(sessionId) : null;
+    if (!session && type !== "collaboration.remote.dispatch" && explicitTargetDeviceId) {
+      session = await this._ensureTargetSession({
+        targetDeviceId: explicitTargetDeviceId,
+        keys,
+        localIdentity,
+      });
+    }
     if (!session) {
       const targetDeviceId = text(wirePayload.targetDeviceId)
         || text(wirePayload.target_device_id);
@@ -865,6 +872,7 @@ export class DeviceE2eeRelayTransport {
           peer,
         });
         this.sessions.set(session.sessionId, session);
+        this._pruneSessions();
         for (const key of keys) {
           this.routes.delete(key);
           this.routes.set(key, session.sessionId);
@@ -944,6 +952,7 @@ export class DeviceE2eeRelayTransport {
       peer,
     });
     this.sessions.set(session.sessionId, session);
+    this._pruneSessions();
     for (const key of keys) {
       this.routes.delete(key);
       this.routes.set(key, session.sessionId);

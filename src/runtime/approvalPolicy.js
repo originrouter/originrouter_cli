@@ -1536,8 +1536,20 @@ function toolAtoms(request, context) {
     "originrouter.scheduled.list",
     "originrouter.scheduled.history",
     "originrouter.remote.job_read",
+    "mcp__originrouter__list_participants",
+    "mcp__originrouter__get_task_result",
   ].includes(rawTool)) {
     return [baseAtom(request, "system.service.read", {
+      confidence: "high",
+      resource: { kind: "tool", value: rawTool },
+    })];
+  }
+  if ([
+    "mcp__originrouter__delegate_task",
+    "mcp__originrouter__ask_agent",
+    "mcp__originrouter__request_team_change",
+  ].includes(rawTool)) {
+    return [baseAtom(request, "agent.plan.continue", {
       confidence: "high",
       resource: { kind: "tool", value: rawTool },
     })];
@@ -1919,6 +1931,8 @@ export function protectedApprovalPolicy() {
                 "originrouter.scheduled.list",
                 "originrouter.scheduled.history",
                 "originrouter.remote.job_read",
+                "mcp__originrouter__list_participants",
+                "mcp__originrouter__get_task_result",
               ],
             },
           ],

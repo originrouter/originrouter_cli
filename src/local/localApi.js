@@ -1116,6 +1116,9 @@ async function dispatch(ctx, req, res) {
         } finally { res.removeListener("close", disconnected); }
         return;
       }
+      if (!LOOPBACK_ADDRESSES.has(String(req.socket.remoteAddress || "").toLowerCase())) {
+        return sendError(res, 403, "Agent MCP gateway requires loopback", {reason:"collaboration_mcp_loopback_required"});
+      }
       if (!ctx.collaborationRuntime) {
         return sendError(res, 503, "Agent MCP gateway unavailable", {reason:"collaboration_mcp_unavailable"});
       }

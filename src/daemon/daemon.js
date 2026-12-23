@@ -708,11 +708,17 @@ export async function startDaemon(args) {
         agent: result.snapshot.agents[session.agent_type],
       });
       if (result.blocked) {
-        externalAgentRegistry.enqueueCommand(notification.sessionId, {
-          type: "terminal.interrupt",
-          sessionId: notification.sessionId,
-          reason: "agent_budget_exhausted",
-        });
+        const handledByCollab = collaborationRuntime?.handleLocalAgentBudgetExhausted?.(
+          notification.sessionId,
+          result,
+        );
+        if (!handledByCollab) {
+          externalAgentRegistry.enqueueCommand(notification.sessionId, {
+            type: "terminal.interrupt",
+            sessionId: notification.sessionId,
+            reason: "agent_budget_exhausted",
+          });
+        }
       }
     } catch (error) {
       console.error(`[agent-budget] ${error.message}`);
@@ -1714,6 +1720,7 @@ export async function startDaemon(args) {
         currentDeviceE2eeIdentity({ deviceId: effectiveDeviceId });
         localApiCtx.deviceId = effectiveDeviceId;
         sessionManager.deviceId = effectiveDeviceId;
+        collaborationRuntime.deviceId = effectiveDeviceId;
         relayAuthState = relayOptions.authState || "on";
         relayCarriesAuthToken = relayOptions.authState === "on";
         relayAuthError = null;

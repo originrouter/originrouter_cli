@@ -2011,6 +2011,40 @@ export class AgentCatalog {
     return this.getWorkspace(workspace.workspace_id, { deviceId: normalizedDeviceId });
   }
 
+  deleteCollaborationRunRecords(runId, { conversationIds = [], sessionIds = [] } = {}) {
+    const cleanConvIds = [...new Set(conversationIds.map((v) => String(v || "").trim()).filter((v) => (
+      v.startsWith("collaboration:") || v.startsWith("collab-") || v.startsWith("remote-")
+    )))];
+    const cleanSessionIds = [...new Set(sessionIds.map((v) => String(v || "").trim()).filter(Boolean))];
+    const tx = this.db.transaction(() => {
+      let deletedRuns = 0;
+      let deletedConversations = 0;
+      if (cleanSessionIds.length > 0) {
+        const placeholders = cleanSessionIds.map(() => "?").join(", ");
+        deletedRuns += this.db.prepare(
+          `DELETE FROM agent_runs WHERE originrouter_session_id IN (${placeholders})`,
+        ).run(...cleanSessionIds).changes;
+      }
+      if (cleanConvIds.length > 0) {
+        const placeholders = cleanConvIds.map(() => "?").join(", ");
+        this.db.prepare(
+          `DELETE FROM agent_artifacts WHERE conversation_id IN (${placeholders})`,
+        ).run(...cleanConvIds);
+        deletedRuns += this.db.prepare(
+          `DELETE FROM agent_runs WHERE conversation_id IN (${placeholders})`,
+        ).run(...cleanConvIds).changes;
+        this.db.prepare(
+          `DELETE FROM agent_launch_receipts WHERE conversation_id IN (${placeholders})`,
+        ).run(...cleanConvIds);
+        deletedConversations += this.db.prepare(
+          `DELETE FROM agent_conversations WHERE conversation_id IN (${placeholders})`,
+        ).run(...cleanConvIds).changes;
+      }
+      return { run_id: runId, deletedRuns, deletedConversations };
+    });
+    return tx();
+  }
+
   status() {
     const counts = this.db.prepare(`
       SELECT

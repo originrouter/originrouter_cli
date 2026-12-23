@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "terminal_states": ["completed", "failed", "cancelled", "expired"],
+  "attention_states": [
+    "awaiting_confirmation",
+    "awaiting_plan_confirmation",
+    "awaiting_plan_review",
+    "budget_exhausted",
+    "blocked",
+    "revision_requested",
+    "rework_requested",
+    "waiting_approval",
+    "waiting_input",
+    "waiting_device"
+  ],
+  "push_event_by_state": {
+    "awaiting_plan_review": "collaboration_plan_ready",
+    "awaiting_plan_confirmation": "collaboration_plan_ready",
+    "awaiting_confirmation": "collaboration_plan_ready",
+    "completed": "collaboration_completed",
+    "failed": "collaboration_failed",
+    "expired": "collaboration_expired"
+  }
+}

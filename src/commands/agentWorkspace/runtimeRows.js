@@ -524,6 +524,21 @@ function buildRuntimeRows(runtime, columns, maxRows, {
         }
       }
     }
+    if (report.verification_result) {
+      pushIndented(`Verification: ${String(report.verification_result)}`, 2, muted);
+    }
+    if (report.workspace_change_warning) {
+      pushIndented(`Warning: ${String(report.workspace_change_warning)}`, 2, strong);
+    }
+    if (Array.isArray(report.artifacts) && report.artifacts.length > 0) {
+      pushIndented("Artifacts:", 2, strong);
+      for (const artifact of report.artifacts.slice(0, 8)) {
+        const label = typeof artifact === "string"
+          ? artifact
+          : `${artifact.display_name || artifact.kind || "artifact"}${artifact.locator ? ` — ${artifact.locator}` : ""}`;
+        pushIndented(`· ${label}`, 4, muted);
+      }
+    }
   }
   // The title card belongs to the document, rather than to the permanent
   // chrome. This lets a new Run open at its natural first screen, while the

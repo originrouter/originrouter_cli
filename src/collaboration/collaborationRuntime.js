@@ -99,6 +99,7 @@ export class CollaborationRuntime {
       capabilitiesForDevice: (deviceId) => this.capabilitiesForDevice(deviceId),
       listDevices: () => this.configurationDeviceDirectory(),
       deviceId: this.deviceId,
+      getDeviceId: () => this.deviceId,
       stateDir: this.store.stateDir,
     });
     // Confirmation is a short-lived safety boundary, not a durable execution
@@ -107,6 +108,41 @@ export class CollaborationRuntime {
     for (const runId of this.store.expireUnconfirmedPlans()) {
       void this.syncRun(runId);
     }
+    this.maintenanceTimer = setInterval(() => {
+      try {
+        this.runMaintenance();
+      } catch {}
+    }, 15 * 60_000);
+    this.maintenanceTimer.unref?.();
+  }
+
+  runMaintenance() {
+    for (const runId of this.store.expireUnconfirmedPlans()) {
+      void this.syncRun(runId);
+    }
+    this.store.pruneMaintenance?.();
+    for (const key of this.buffers.keys()) {
+      const runId = String(key).split(":")[0];
+      if (!runId || runId === "remote") continue;
+      const run = this.store.getRun(runId, { includeMessages: false });
+      if (!run || TERMINAL_STATES.has(run.state)) this.buffers.delete(key);
+    }
+    if (this.completedEvents.size > 2000) {
+      const entries = [...this.completedEvents];
+      this.completedEvents = new Set(entries.slice(-1000));
+    }
+  }
+
+  handleLocalAgentBudgetExhausted(sessionId, result = {}) {
+    const binding = this.store.findAgentBySession(sessionId);
+    if (!binding?.run_id) return false;
+    const paused = this.store.pauseRunForLocalAgentBudget?.(binding.run_id, {
+      reason: safeText(result?.reason, 64) || "agent_budget_exhausted",
+    });
+    if (!paused) return false;
+    this.invalidateInterruptedInteractions(binding.run_id);
+    void this.syncRun(binding.run_id);
+    return true;
   }
 
   mcpBinding(sessionId) {
@@ -574,7 +610,7 @@ export class CollaborationRuntime {
       input.supervisor_policy_id ?? input.policy_id ?? input.policyId,
       64,
     );
-    if (profile === "custom") readApprovalPolicy(policyId, { stateDir: this.stateDir });
+    if (profile === "custom") readApprovalPolicy(policyId, { stateDir: this.store.stateDir });
     const run = this.store.updateSupervisorApproval(runId, {
       supervisor_permission_profile: profile,
       supervisor_policy_id: policyId,
@@ -869,6 +905,7 @@ export class CollaborationRuntime {
     });
     this.store.updateAgent(run.run_id, role, { status: "blocked" });
     this.store.transition(run.run_id, "blocked");
+    void this.syncRun(run.run_id);
     return this.store.getRun(run.run_id);
   }
 
@@ -906,7 +943,7 @@ export class CollaborationRuntime {
     }
   }
 
-  async superviseInteractionRequest({ run, role, taskId, sessionId, request, createdAt }) {
+  async superviseInteractionRequest({ run, role, taskId, sessionId, request, createdAt, workspaceRootOverride = "" }) {
     const interactionId = safeText(request?.interactionId, 191);
     const agent = run.agents?.[role];
     if (!interactionId || !agent) return { handled: false, decision: null };
@@ -922,11 +959,15 @@ export class CollaborationRuntime {
       if (run.supervisor_snapshot_digest && savedPermission?.digest !== run.supervisor_snapshot_digest) {
         throw Object.assign(new Error("The saved Session permission snapshot is missing or changed."), { code: "COLLABORATION_PERMISSION_SNAPSHOT_INVALID" });
       }
+      const isRemote = agent.device_id && agent.device_id !== this.deviceId && agent.device_id !== "local";
+      const effectiveWorkspaceRoot = (isRemote && safeText(workspaceRootOverride, 4096))
+        ? safeText(workspaceRootOverride, 4096)
+        : this.workspaceRoot(agent);
       decision = await this.approvalSupervisor.evaluate({
         request,
         agent,
         run,
-        workspaceRoot: this.workspaceRoot(agent),
+        workspaceRoot: effectiveWorkspaceRoot,
         sessionPermissionSnapshot: run.supervisor_snapshot_digest ? savedPermission.snapshot : null,
       });
     } catch (error) {
@@ -1169,6 +1210,7 @@ export class CollaborationRuntime {
           userTurn: true,
       resolution: action,
     });
+    void this.syncRun(runId);
     this.store.recordExecutionEvent(runId, {
       type: item.kind === "approval" ? "approval.resolved" : "interaction.resolved",
       taskId: item.task_id,
@@ -1267,7 +1309,7 @@ export class CollaborationRuntime {
           retry: recovery,
           resetAgentIdentity,
         });
-        return this.store.getRun(run.run_id);
+        if (!recovery) return this.store.getRun(run.run_id);
       }
     }
     const tasks = this.store.runnableAdaptiveTasks(run.run_id);
@@ -1283,6 +1325,26 @@ export class CollaborationRuntime {
           });
         }
         return this.store.transition(run.run_id, "completed");
+      }
+      const hasActive = remaining.some((task) => task.state === "active");
+      if (!hasActive) {
+        const byKey = new Map(current.tasks.map((task) => [task.task_key, task]));
+        const unschedulable = remaining.every((task) => {
+          if (["failed", "cancelled", "skipped"].includes(task.state)) return true;
+          const missingWriteWorkspace = task.kind === "workspace_write"
+            && !current.agents?.[task.participant_id]?.workspace_id;
+          const blockedDep = (task.depends_on || []).some((dep) => {
+            const upstream = byKey.get(dep);
+            return !upstream || ["failed", "cancelled", "skipped"].includes(upstream.state);
+          });
+          return missingWriteWorkspace || blockedDep;
+        });
+        if (unschedulable) {
+          const error = new Error("Remaining collaboration tasks cannot be scheduled because an upstream dependency failed or a required workspace is missing.");
+          error.code = "COLLABORATION_DAG_UNSCHEDULABLE";
+          await this.fail(run.run_id, error);
+          return this.store.getRun(run.run_id);
+        }
       }
       return current;
     }
@@ -1818,6 +1880,16 @@ export class CollaborationRuntime {
       // CLI Run must remove that cache as well, otherwise an old pending card
       // can reappear in the App and point at a Run that no longer exists.
       if (deleted) {
+        const conversationIds = [
+          existing?.conversation_id,
+          ...Object.values(existing?.agents || {}).map((agent) => agent?.conversation_id),
+        ].filter(Boolean);
+        const sessionIds = Object.values(existing?.agents || {})
+          .map((agent) => agent?.originrouter_session_id)
+          .filter(Boolean);
+        try {
+          this.catalog?.deleteCollaborationRunRecords?.(runId, { conversationIds, sessionIds });
+        } catch {}
         void this.removeRunProjection(runId, Number(existing?.revision || 0));
       }
       return { deleted, run_id: runId };
@@ -2196,6 +2268,10 @@ export class CollaborationRuntime {
                 sessionId: safeText(payload.sessionId, 64),
                 request: payload.event?.payload?.approval_request,
                 createdAt: payload.createdAt,
+                workspaceRootOverride: safeText(
+                  payload.workspaceRoot || payload.event?.payload?.workspace_root,
+                  4096,
+                ),
               })
             : null;
           if (supervision?.handled) return true;
@@ -2529,6 +2605,14 @@ export class CollaborationRuntime {
       sessionId: notification.sessionId,
       createdAt: event.createdAt,
       event: projectedEvent,
+      ...(event.type === "agent.interaction.requested" ? {
+        workspaceRoot: safeText(
+          this.catalog?.getWorkspace?.(assignment.workspace_id, {
+            deviceId: this.deviceId,
+          })?.canonical_path,
+          4096,
+        ),
+      } : {}),
       }, {
         outboxId: `event:${compactId(`${assignment.assignment_id}-${event.eventId || event.localSequence}`, 160)}`,
       });
@@ -2581,6 +2665,39 @@ export class CollaborationRuntime {
     const completionId = `${notification.sessionId}:${event.eventId || event.id || event.localSequence}`;
     if (this.completedEvents.has(completionId)) return;
     this.completedEvents.add(completionId);
+    const completionStatus = safeText(event.status, 32).toLowerCase();
+    if (
+      event.isError === true
+      || ["failed", "error", "aborted", "cancelled", "canceled"].includes(completionStatus)
+    ) {
+      const message = safeText(event.error?.message || event.message, 2048)
+        || `Remote collaboration Agent command failed${completionStatus ? ` (${completionStatus})` : ""}.`;
+      this.buffers.set(key, []);
+      this.store.updateRemoteAssignment(assignment.assignment_id, { status: "failed" });
+      await this.sendRemoteDurable("collaboration.remote.error", {
+        protocolVersion: "1",
+        sourceDeviceId: this.deviceId,
+        targetDeviceId: assignment.source_device_id,
+        assignmentId: assignment.assignment_id,
+        runId: assignment.run_id,
+        taskId: assignment.task_id,
+        role: assignment.role,
+        attempt: assignment.attempt,
+        fencingToken: assignment.fencing_token,
+        deliveryId: compactId(`failed-${assignment.assignment_id}-${randomUUID()}`, 96),
+        code: safeText(event.code, 96) || "COLLABORATION_AGENT_TURN_FAILED",
+        message,
+      }, {
+        outboxId: `error:${compactId(completionId, 160)}`,
+      });
+      try {
+        this.registry.enqueueCommand(notification.sessionId, {
+          type: "session.stop",
+          sessionId: notification.sessionId,
+        });
+      } catch {}
+      return;
+    }
     const output = safeText(event.result || (this.buffers.get(key) || []).join("\n\n"));
     this.buffers.set(key, []);
     const latest = this.store.updateRemoteAssignment(assignment.assignment_id, { status: "idle" });
@@ -3108,7 +3225,41 @@ export class CollaborationRuntime {
     } catch {
       this.store.transition(runId, "failed", { taskState: "failed" });
     }
+    const remoteCancellations = [];
     for (const [role, agent] of Object.entries(run.agents || {})) {
+      const remote = agent.device_id && agent.device_id !== this.deviceId && agent.device_id !== "local";
+      if (remote && agent.current_task_id && this.relayClient) {
+        const task = run.tasks?.find((item) => item.task_id === agent.current_task_id);
+        const assignmentId = compactId(
+          run.template_id === ADAPTIVE_TEMPLATE_ID
+            ? `assign-${run.run_id}-${role}-${task?.task_key || agent.current_task_id}`
+            : `assign-${run.run_id}-${role}`,
+          96,
+        );
+        const deliveryId = compactId(
+          `cancel-${run.run_id}-${role}-${agent.fencing_token || 0}`,
+          96,
+        );
+        remoteCancellations.push(
+          this.sendRemoteDurable("collaboration.remote.cancel", {
+            protocolVersion: "1",
+            sourceDeviceId: this.deviceId,
+            targetDeviceId: agent.device_id,
+            assignmentId,
+            runId: run.run_id,
+            taskId: agent.current_task_id,
+            role,
+            attempt: agent.attempt,
+            fencingToken: agent.fencing_token,
+            reason: "failed",
+            deliveryId,
+          }, {
+            outboxId: `cancel:${deliveryId}`,
+          }).catch(() => null),
+        );
+        this.store.updateAgent(runId, role, { status: "stopping", currentTaskId: "" });
+        continue;
+      }
       if (!agent.originrouter_session_id) continue;
       try {
         this.registry.enqueueCommand(agent.originrouter_session_id, {
@@ -3118,10 +3269,14 @@ export class CollaborationRuntime {
         this.store.updateAgent(runId, role, { status: "stopping" });
       } catch {}
     }
+    await Promise.all(remoteCancellations);
+    void this.syncRun(runId);
   }
 
   close() {
     this.unsubscribe();
+    if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
+    this.maintenanceTimer = null;
     if (this.outboxRetryTimer) clearTimeout(this.outboxRetryTimer);
     this.outboxRetryTimer = null;
     for (const pending of this.mcpRequests.values()) {

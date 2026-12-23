@@ -26,11 +26,14 @@ export function calculateConfiguredUsageCost(pricing, usage = {}) {
   const output = count(usage.outputTokens);
   const reasoning = Math.min(output, count(usage.reasoningTokens));
   const cacheRead = Math.min(input, count(usage.cacheReadInputTokens));
-  const cacheWrite5m = count(usage.cacheWrite5mInputTokens);
-  const cacheWrite1h = count(usage.cacheWrite1hInputTokens);
+  const rawCacheWrite5m = count(usage.cacheWrite5mInputTokens);
+  const rawCacheWrite1h = count(usage.cacheWrite1hInputTokens);
   const explicitCacheWrite = count(usage.cacheWriteInputTokens);
+  const maxCacheWrite = Math.max(0, input - cacheRead);
+  const cacheWrite5m = Math.min(maxCacheWrite, rawCacheWrite5m);
+  const cacheWrite1h = Math.min(Math.max(0, maxCacheWrite - cacheWrite5m), rawCacheWrite1h);
   const cacheWrite = Math.min(
-    Math.max(0, input - cacheRead),
+    maxCacheWrite,
     Math.max(explicitCacheWrite, cacheWrite5m + cacheWrite1h),
   );
   const ordinaryInput = Math.max(0, input - cacheRead - cacheWrite);

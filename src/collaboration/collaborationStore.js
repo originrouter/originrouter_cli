@@ -405,21 +405,28 @@ export class CollaborationStore {
         ?? input.auto_configuration?.continued_from_run_id,
       195,
     );
+    const retryOfRunId = safeText(
+      input.retry_of_run_id ?? input.retryOfRunId,
+      195,
+    );
     const continuedFromRun = continuedFromRunId
       ? this.getRun(continuedFromRunId, { includeMessages: false })
       : null;
     if (continuedFromRunId && !continuedFromRun) throw new Error("continued collaboration Run was not found");
+    const explicitSessionContinuation = (
+      input.session_continuation === true
+      || input.sessionContinuation === true
+      || input.auto_configuration?.session_continuation === true
+    );
+    const continuationRequested = Boolean(
+      !retryOfRunId && (continuedFromRun || explicitSessionContinuation)
+      || (retryOfRunId && explicitSessionContinuation),
+    );
     const workspaceSessionId = continuedFromRun?.workspace_session_id
       || safeText(input.workspace_session_id ?? input.workspaceSessionId, 195)
       || id("aws");
     const currentSession = this.getWorkspaceSession(workspaceSessionId);
-    const continuationRequested = Boolean(
-      continuedFromRun
-      || input.session_continuation === true
-      || input.sessionContinuation === true
-      || input.auto_configuration?.session_continuation === true,
-    );
-    if (currentSession && !continuationRequested) {
+    if (currentSession && !continuationRequested && !retryOfRunId) {
       const error = new Error("an existing Workspace Session can only continue from its latest Run");
       error.code = "COLLABORATION_SESSION_CONTINUATION_REQUIRED";
       throw error;
@@ -431,6 +438,7 @@ export class CollaborationStore {
     }
     const sessionContinuation = Boolean(
       currentSession
+      && explicitSessionContinuation
       && continuationRequested,
     );
     const requestedSupervisorProfile = safeText(
@@ -564,7 +572,15 @@ export class CollaborationStore {
         createdAt,
       );
     })();
-    this.setWorkspaceSessionLatestRun(workspaceSessionId, runId);
+    const updateLatestSessionRun = !(
+      retryOfRunId
+      && currentSession
+      && currentSession.latest_run_id
+      && currentSession.latest_run_id !== retryOfRunId
+    );
+    if (updateLatestSessionRun) {
+      this.setWorkspaceSessionLatestRun(workspaceSessionId, runId);
+    }
     this.recordExecutionEvent(runId, {
       type: "run.created",
       summary: "The collaboration was created.",
@@ -1189,6 +1205,48 @@ export class CollaborationStore {
     }
     return this.db.prepare("DELETE FROM collaboration_runs WHERE run_id = ?")
       .run(run.run_id).changes > 0;
+  }
+
+  pruneMaintenance({ outboxMaxAgeMs = 7 * 86_400_000, configMaxAgeMs = 24 * 3_600_000 } = {}) {
+    const nowMs = this.now().getTime();
+    const outboxCutoff = iso(nowMs - outboxMaxAgeMs);
+    const configCutoff = iso(nowMs - configMaxAgeMs);
+    const outbox = this.db.prepare(
+      "DELETE FROM collaboration_outbox WHERE state = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ?",
+    ).run(outboxCutoff).changes;
+    const configs = this.db.prepare(
+      "DELETE FROM collaboration_configuration_sessions WHERE expires_at < ?",
+    ).run(configCutoff).changes;
+    return { outbox, configs };
+  }
+
+  pauseRunForLocalAgentBudget(runId, { reason = "agent_budget_exhausted" } = {}) {
+    const run = this.getRun(runId, { includeMessages: false });
+    if (!run || ["completed", "failed", "cancelled", "expired"].includes(run.state)) return null;
+    if (run.state === "budget_exhausted") return run;
+    const updatedAt = iso(this.now());
+    const resumeState = run.state === "paused" ? (run.resume_state || "executing") : run.state;
+    this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE collaboration_runs
+        SET state = 'budget_exhausted', phase = 'execution', pause_reason = 'budget_exhausted',
+            resume_state = CASE WHEN resume_state = '' THEN ? ELSE resume_state END,
+            updated_at = ?, revision = revision + 1
+        WHERE run_id = ?
+      `).run(resumeState, updatedAt, runId);
+      this.db.prepare(
+        "UPDATE collaboration_tasks SET state = 'paused', updated_at = ? WHERE run_id = ? AND state IN ('active', 'pending')",
+      ).run(updatedAt, runId);
+    })();
+    this.recordExecutionEvent(runId, {
+      type: "budget.exhausted",
+      severity: "error",
+      summary: "Paused because a local Agent budget limit was reached.",
+      payload: { reason },
+      idempotencyKey: `local-budget-exhausted:${runId}:${Number(run.budget_revision || 0)}:${updatedAt}`,
+      createdAt: updatedAt,
+    });
+    return this.getRun(runId);
   }
 
   listActiveRuns({ limit = 100 } = {}) {
@@ -2250,7 +2308,7 @@ export class CollaborationStore {
         severity: "error",
         summary: "The collaboration budget was exhausted.",
         payload: { ratio: maxRatio },
-        idempotencyKey: `budget-exhausted:${runId}`,
+        idempotencyKey: `budget-exhausted:${runId}:${Number(run.budget_revision || 0)}`,
         createdAt: updatedAt,
       });
     } else if (warning) {
@@ -2366,7 +2424,7 @@ export class CollaborationStore {
       this.recordExecutionEvent(runId, {
         type: "run.resumed",
         summary: "The collaboration resumed after its budget was updated.",
-        idempotencyKey: `budget-resumed:${updatedAt}`,
+        idempotencyKey: `budget-resumed:${runId}:${Number(run.budget_revision || 0) + 1}`,
         createdAt: updatedAt,
       });
     }
@@ -2669,12 +2727,20 @@ export class CollaborationStore {
     const createRetry = (input) => pinnedPermission
       ? this.createRunWithPermissionSnapshot(input, pinnedPermission.snapshot)
       : this.createRun(input);
+    const currentSession = this.getWorkspaceSession(source.workspace_session_id);
+    const retryingLatest = Boolean(
+      currentSession && currentSession.latest_run_id === source.run_id,
+    );
+    const targetWorkspaceSessionId = retryingLatest ? source.workspace_session_id : id("aws");
+    const inheritSessionContinuation = source.session_continuation === true && retryingLatest;
     let created;
     if (source.template_id === ADAPTIVE_TEMPLATE_ID) {
       created = createRetry({
         objective: source.objective,
-        workspace_session_id: source.workspace_session_id,
-        continued_from_run_id: source.run_id,
+        workspace_session_id: targetWorkspaceSessionId,
+        ...(inheritSessionContinuation ? { continued_from_run_id: source.run_id } : {}),
+        session_continuation: inheritSessionContinuation,
+        retry_of_run_id: source.run_id,
         preferences: source.preferences,
         coordination_prompt: source.coordination_prompt,
         workflow_template_id: source.workflow_template_id,
@@ -2721,8 +2787,10 @@ export class CollaborationStore {
       };
       created = createRetry({
         objective: source.objective,
-        workspace_session_id: source.workspace_session_id,
-        continued_from_run_id: source.run_id,
+        workspace_session_id: targetWorkspaceSessionId,
+        ...(inheritSessionContinuation ? { continued_from_run_id: source.run_id } : {}),
+        session_continuation: inheritSessionContinuation,
+        retry_of_run_id: source.run_id,
         coordinator_device_id: source.coordinator_device_id,
         supervisor_permission_profile: source.supervisor_permission_profile,
         supervisor_policy_id: source.supervisor_policy_id,
@@ -3253,13 +3321,14 @@ export class CollaborationStore {
         runId,
       );
       if (taskState || taskPhase) {
+        const terminalTask = ["failed", "cancelled", "skipped"].includes(taskState);
         this.db.prepare(`
           UPDATE collaboration_tasks
           SET state = COALESCE(?, state), phase = COALESCE(?, phase),
               started_at = CASE WHEN ? = 'active' THEN COALESCE(started_at, ?) ELSE started_at END,
-              finished_at = CASE WHEN ? IN ('completed','failed','cancelled','skipped') THEN ? ELSE finished_at END,
+              finished_at = CASE WHEN ? IN ('completed','failed','cancelled','skipped') THEN COALESCE(finished_at, ?) ELSE finished_at END,
               updated_at = ?
-          WHERE run_id = ?
+          WHERE run_id = ?${terminalTask ? " AND state NOT IN ('completed', 'failed', 'cancelled', 'skipped')" : ""}
         `).run(taskState, taskPhase, taskState, updatedAt, taskState, updatedAt, updatedAt, runId);
       }
       // A terminal Run can no longer accept approval, input, or recovery

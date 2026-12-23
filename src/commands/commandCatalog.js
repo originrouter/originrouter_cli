@@ -198,10 +198,27 @@ export const COMMAND_CATALOG = [
         positional: ["<run-id>"],
         options: ["--plain", "--verbose", "--raw", "--participant", "--task"],
       }),
-      leaf("attention", "List items needing attention", { positional: ["<run-id>"] }),
+      leaf("attention", "List items needing attention", { positional: ["<run-id>"], options: ["--json"] }),
       leaf("resolve", "Resolve an attention item", {
         positional: ["<run-id>", "<attention-id>"],
-        options: ["--action", "--text"],
+        options: ["--action", "--text", "--json"],
+      }),
+      leaf("budget", "Inspect or update a collaboration run budget", {
+        positional: ["<run-id>"],
+        options: ["--token-limit", "--amount-limit", "--currency", "--json"],
+      }),
+      leaf("approval", "Update Session approval policy for a collaboration run", {
+        positional: ["<run-id>"],
+        options: ["--profile", "--policy", "--json"],
+      }),
+      leaf("sessions", "List Workspace Sessions", { options: ["--json"] }),
+      leaf("continue", "Continue a Workspace Session with a new objective", {
+        positional: ["<aws_session_id>", "<objective>"],
+        options: ["--detach", "--json"],
+      }),
+      leaf("messages", "List collaboration messages for a run", {
+        positional: ["<run-id>"],
+        options: ["--json"],
       }),
       leaf("doctor", "Diagnose a collaboration run", { positional: ["<run-id>"], options: ["--json"] }),
       leaf("create", "Create a collaboration", {
