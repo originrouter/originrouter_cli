@@ -53,6 +53,7 @@ import {
   printRun,
   TERMINAL_VIEW_STATES,
 } from "./collaborationOutput.js";
+import { askAnswerSteps } from "./collaborationAnswerSteps.js";
 
 export { autoConfigurationView } from "./collaborationOutput.js";
 
@@ -1030,10 +1031,16 @@ function positionalObjective(rest) {
 // Auto team design is deliberately executed by the selected daemon, not by
 // this command process. This keeps terminal, local App, and remote App flows
 // on the same model/session, capability, and safety-validation path.
+// Session profiles the target CLI can plan with from a bare name. `custom`
+// and `ai_review` need a pinned policy snapshot that only the App builds, so
+// the CLI plans with the default and applies them when it creates the Run.
+const PLANNABLE_SUPERVISOR_PROFILES = new Set(["manual", "guarded", "unrestricted"]);
+
 export async function configureOnTargetCli({
   objective,
   workspaceMode,
   coordinator,
+  supervisorPermissionProfile = "",
   prompt,
   signal,
   requestFn = request,
@@ -1047,6 +1054,9 @@ export async function configureOnTargetCli({
       objective,
       workspace_mode: workspaceMode || "auto",
       coordinator_runtime: coordinator || "codex",
+      ...(PLANNABLE_SUPERVISOR_PROFILES.has(supervisorPermissionProfile)
+        ? { supervisor_permission_profile: supervisorPermissionProfile }
+        : {}),
       candidate_device_ids: [],
     },
   });
@@ -1666,6 +1676,7 @@ export async function runAgentWorkspaceCollaboration({
       objective,
       workspaceMode,
       coordinator,
+      supervisorPermissionProfile,
       signal,
       requestFn,
       onQuestions: onConfigurationQuestions,
@@ -1714,9 +1725,17 @@ export async function runAgentWorkspaceCollaboration({
   }
 
   let run;
-  const teamModified = Boolean(
-    configurationSession?.proposal
-    && JSON.stringify(payload.participants || []) !== JSON.stringify(configurationSession.proposal.participants || []),
+  // Accepting replays the proposal exactly as planned, so it is only correct
+  // when nothing the user changed would be lost. Both sides are normalised
+  // first: a proposal without a profile was planned as `guarded`, and a
+  // non-custom payload drops the policy id while the proposal carries "".
+  const proposal = configurationSession?.proposal;
+  const normalized = (value) => String(value ?? "").trim();
+  const teamModified = Boolean(proposal) && (
+    JSON.stringify(payload.participants || []) !== JSON.stringify(proposal.participants || [])
+    || normalized(payload.supervisor_permission_profile)
+      !== (normalized(proposal.supervisor_permission_profile) || "guarded")
+    || normalized(payload.supervisor_policy_id) !== normalized(proposal.supervisor_policy_id)
   );
   if (configurationSession?.configuration_id && !teamModified) {
     const acceptBody = configurationSession.proposal_token
@@ -1895,28 +1914,39 @@ async function resolveAttentionCommand(runId, attentionId, args) {
   const interactionKind = String(item.payload?.kind || item.kind || "input");
   const needsText = ["input", "questions", "form"].includes(interactionKind);
   let reply = String(value(args, "text") || "").trim();
+  let stepResponse = null;
   if (needsText && action === "submit" && !reply && input.isTTY && output.isTTY) {
     const prompt = createInterface({ input, output });
     try {
-      reply = await askRequired(
-        prompt,
-        interactionKind === "questions"
-          ? "Answers (JSON keyed by question ID)"
-          : interactionKind === "form"
-            ? "Form values (JSON)"
-            : "Reply to the Agent",
-      );
+      if (interactionKind === "questions" || interactionKind === "form") {
+        const request = item.payload?.request || {};
+        const localOnly = interactionKind === "questions"
+          ? (request.questions || []).some((question) => question.requires_local_entry)
+          : (request.form_fields || []).some((field) => field.requires_local_entry);
+        if (localOnly) {
+          throw new Error(interactionKind === "questions"
+            ? "Sensitive question answers must be entered on the executing device."
+            : "Sensitive form values must be entered on the executing device.");
+        }
+        // One question or field at a time; `--text` still takes a JSON
+        // object for scripts.
+        stepResponse = await askAnswerSteps(prompt, interactionKind, request);
+      } else {
+        reply = await askRequired(prompt, "Reply to the Agent");
+      }
     } finally {
       prompt.close();
     }
   }
-  if (needsText && action === "submit" && !reply) {
+  if (needsText && action === "submit" && !reply && !stepResponse) {
     throw new Error(interactionKind === "input"
       ? "This input request requires --text <reply>."
       : `This ${interactionKind} request requires --text with a JSON response.`);
   }
-  let response = {};
-  if (reply) {
+  let response = stepResponse || {};
+  if (stepResponse) {
+    // Already validated step by step.
+  } else if (reply) {
     if (interactionKind === "questions") {
       const questions = (item.payload?.request?.questions || []).filter((question) => !question.requires_local_entry);
       if ((item.payload?.request?.questions || []).some((question) => question.requires_local_entry)) {
@@ -2158,19 +2188,24 @@ async function handleCollaborationCommandImpl(args, options = {}) {
   }
   if (action === "continue") {
     const sessionId = rest[0];
-    const objective = rest.slice(1).join(" ").trim() || value(args, "objective") || "";
+    // Stop at the first option so `--json` or `--detach` never become part of
+    // the objective sent to the Agents.
+    const objective = positionalObjective(rest.slice(1)) || value(args, "objective") || "";
     if (!sessionId || !objective) {
       throw new Error('Usage: originrouter collaboration continue <aws_session_id> "<objective>" [--json]');
     }
-    const session = (await request(`/collaboration/local/runs?category=all&page=1&page_size=50`)).runs
-      ?.find((run) => run.workspace_session_id === sessionId);
-    if (!session) throw new Error(`Workspace Session '${sessionId}' was not found.`);
+    // Read the Session itself rather than searching recent Runs: an older
+    // Session would not be in the first page, and the Session is what owns
+    // the Team and the latest Run this turn continues from.
+    const { session } = await request(`/collaboration/local/sessions/${encodeURIComponent(sessionId)}`);
+    if (!session?.latest_run_id) throw new Error(`Workspace Session '${sessionId}' has no Run to continue.`);
     const created = (await request("/collaboration/local/runs", {
       method: "POST",
       body: {
         objective,
+        participants: session.team?.participants || [],
         workspace_session_id: sessionId,
-        continued_from_run_id: session.run_id,
+        continued_from_run_id: session.latest_run_id,
         session_continuation: true,
       },
     })).run;
@@ -2182,8 +2217,16 @@ async function handleCollaborationCommandImpl(args, options = {}) {
   if (action === "messages") {
     const runId = rest[0];
     if (!runId) throw new Error("Usage: originrouter collaboration messages <run-id> [--json]");
-    const snapshot = (await request(`/collaboration/local/runs/${encodeURIComponent(runId)}/snapshot`)).snapshot;
-    const messages = snapshot.messages || [];
+    const messages = [];
+    for (let after = 0; ;) {
+      const page = (await request(
+        `/collaboration/local/runs/${encodeURIComponent(runId)}/messages?after=${after}&limit=500`,
+      )).messages || [];
+      messages.push(...page);
+      const last = Number(page.at(-1)?.sequence || 0);
+      if (page.length < 500 || last <= after) break;
+      after = last;
+    }
     if (json) console.log(JSON.stringify({ run_id: runId, messages }, null, 2));
     else if (!messages.length) console.log("No collaboration messages recorded.");
     else for (const msg of messages) {

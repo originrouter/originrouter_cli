@@ -51,23 +51,52 @@ export class CollaborationApprovalSupervisor {
     const agentProfile = text(agent?.permission_profile, 64) || "manual";
     const sessionProfile = text(run?.supervisor_permission_profile, 64) || "guarded";
     const common = { request, workspaceRoot, runtime: agent?.runtime };
-    const samePolicy = agentProfile === sessionProfile
-      && text(agent?.approval_policy_id, 64) === text(run?.supervisor_policy_id, 64)
-      && (!sessionPermissionSnapshot || (agentProfile === "ai_review" && sessionPermissionSnapshot.profile === "ai_review"));
-    const agentResult = await this.evaluateLayer({
+    const agentPolicyId = text(agent?.approval_policy_id, 64);
+    const sessionPolicyId = text(run?.supervisor_policy_id, 64);
+    const sameLayer = agentProfile === sessionProfile && agentPolicyId === sessionPolicyId;
+    const applicability = sessionPermissionSnapshot?.aiReviewPolicy?.applicability || {};
+    const applicable = (!applicability.device_id || applicability.device_id === agent?.device_id)
+      && (!applicability.workspace_reference || [agent?.workspace_id, workspaceRoot].includes(applicability.workspace_reference));
+    const evaluateAgent = () => this.evaluateLayer({
       ...common,
       profile: agentProfile,
       policyId: agent?.approval_policy_id,
     });
-    const applicability = sessionPermissionSnapshot?.aiReviewPolicy?.applicability || {};
-    const applicable = (!applicability.device_id || applicability.device_id === agent?.device_id)
-      && (!applicability.workspace_reference || [agent?.workspace_id, workspaceRoot].includes(applicability.workspace_reference));
-    const sessionResult = !applicable ? ASK : samePolicy ? agentResult : await this.evaluateLayer({
-      ...common,
-      profile: sessionProfile,
-      policyId: run?.supervisor_policy_id,
-      policySnapshot: sessionPermissionSnapshot,
-    });
+    let agentResult;
+    let sessionResult;
+    if (sameLayer && agentProfile === "ai_review"
+        && (!sessionPermissionSnapshot || sessionPermissionSnapshot.profile === "ai_review")) {
+      if (sessionPermissionSnapshot && !applicable) {
+        // The locked review policy does not cover this device or workspace,
+        // so the Session layer asks while the Agent layer reviews as usual.
+        agentResult = await evaluateAgent();
+        sessionResult = ASK;
+      } else {
+        // One review serves both layers. With a locked snapshot that review
+        // must use the snapshot, never the live environment policy; a
+        // stricter live policy takes effect by refreshing the Session's
+        // approval, which replaces the snapshot.
+        agentResult = await this.evaluateLayer({
+          ...common,
+          profile: "ai_review",
+          policyId: agent?.approval_policy_id,
+          policySnapshot: sessionPermissionSnapshot,
+        });
+        sessionResult = agentResult;
+      }
+    } else if (sameLayer && !sessionPermissionSnapshot) {
+      // Identical non-AI layers resolve deterministically to the same answer.
+      agentResult = await evaluateAgent();
+      sessionResult = agentResult;
+    } else {
+      agentResult = await evaluateAgent();
+      sessionResult = !applicable ? ASK : await this.evaluateLayer({
+        ...common,
+        profile: sessionProfile,
+        policyId: run?.supervisor_policy_id,
+        policySnapshot: sessionPermissionSnapshot,
+      });
+    }
     const layers = [
       evidence("agent", agentProfile, agentResult),
       evidence("session", sessionProfile, sessionResult),

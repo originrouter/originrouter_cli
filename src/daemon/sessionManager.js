@@ -118,6 +118,7 @@ export class SessionManager {
     this.scheduledTaskScheduler = scheduledTaskScheduler;
     this.remoteEnvironmentService = remoteEnvironmentService;
     this.onLocalControlChanged = onLocalControlChanged;
+    this.onAgentBudgetsChanged = null;
     this.stateDir = stateDir;
     this.compatibilityAutomaticUpdates = compatibilityAutomaticUpdates;
     this.updatesInstallContextFn = updatesInstallContextFn;
@@ -709,6 +710,7 @@ export class SessionManager {
       if (!persisted || typeof persisted !== "object") {
         throw new Error("Agent budget policies did not persist");
       }
+      this.onAgentBudgetsChanged?.();
       await this.onLocalControlChanged?.();
       return { action: "agent_budgets.set", persisted: true };
     }

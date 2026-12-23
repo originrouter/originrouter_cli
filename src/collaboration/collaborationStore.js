@@ -8,6 +8,7 @@ import { ensureStateDir } from "../persistence/state.js";
 import { activeAccountStateDir } from "../persistence/accounts.js";
 import { redactDisplayText, redactDisplayValue } from "../security/displayRedaction.js";
 import { ADAPTIVE_TEMPLATE_ID, normalizeParticipants } from "./adaptivePlan.js";
+import { ATTENTION_RUN_STATES, TERMINAL_RUN_STATES, sqlStateList } from "./collaborationStateRules.js";
 import {
   assertNoSecretFields,
   id,
@@ -57,6 +58,10 @@ const RUN_STATES = new Set([
   "waiting_approval", "waiting_input", "waiting_device", "budget_exhausted",
   "paused", "blocked", "failed", "cancelled", "expired",
 ]);
+const RESENDABLE_OUTBOX_TYPES = new Set([
+  "collaboration.remote.cancel",
+  "collaboration.remote.interaction.resolve",
+]);
 const SUPERVISOR_PERMISSION_PROFILES = new Set([
   "manual", "guarded", "ai_review", "custom", "unrestricted",
 ]);
@@ -68,8 +73,14 @@ export class CollaborationStore {
     telemetryQueue = null,
     telemetryUploader = null,
     telemetryContextProvider = null,
+    isLocalAgentBudgetBlocked = null,
   } = {}) {
     this.stateDir = activeAccountStateDir(stateDir);
+    // `(run) => boolean`: whether this device's own Agent budget still holds
+    // the Run. The daemon supplies it; a store without one never blocks.
+    this.isLocalAgentBudgetBlocked = typeof isLocalAgentBudgetBlocked === "function"
+      ? isLocalAgentBudgetBlocked
+      : () => false;
     this.dbPath = dbPath || join(this.stateDir, "collaboration.sqlite3");
     this.now = now;
     this.telemetryQueue = telemetryQueue;
@@ -239,7 +250,7 @@ export class CollaborationStore {
     if (!objective) throw new Error("configuration objective is required");
     const configurationId = safeText(input.configuration_id, 195) || id("ccs");
     const createdAt = iso(this.now());
-    const expiresAt = iso(Date.now() + Math.max(60_000, Number(input.ttl_ms) || 30 * 60_000));
+    const expiresAt = iso(new Date(this.now()).getTime() + Math.max(60_000, Number(input.ttl_ms) || 30 * 60_000));
     this.db.prepare(`
       INSERT INTO collaboration_configuration_sessions (
         configuration_id, state, objective, coordinator_device_id, coordinator_runtime,
@@ -282,7 +293,7 @@ export class CollaborationStore {
     `).get(safeText(configurationId, 195));
     if (!row) return null;
     if (["planning", "awaiting_input"].includes(row.state)
-        && row.expires_at && Date.parse(row.expires_at) < Date.now()) {
+        && row.expires_at && Date.parse(row.expires_at) < new Date(this.now()).getTime()) {
       this.db.prepare(`UPDATE collaboration_configuration_sessions
         SET state = 'failed', model_error = 'configuration_session_expired', updated_at = ?
         WHERE configuration_id = ?`).run(iso(this.now()), row.configuration_id);
@@ -324,7 +335,11 @@ export class CollaborationStore {
   createRun(input = {}) {
     const objective = safeText(input.objective, 16_000);
     if (!objective) throw new Error("objective is required");
-    if (Array.isArray(input.participants)) return this.createAdaptiveRun(input, objective);
+    // A Session continuation is always an adaptive Run on the Session's
+    // Team, even when the caller did not repeat the participants.
+    if (Array.isArray(input.participants) || input.session_continuation === true) {
+      return this.createAdaptiveRun(input, objective);
+    }
     const continuedFromRunId = safeText(
       input.continued_from_run_id
         ?? input.continuedFromRunId
@@ -1086,8 +1101,10 @@ export class CollaborationStore {
     pageSize = 5,
     includeArchived = false,
   } = {}) {
-    const terminal = "('completed','failed','cancelled','expired')";
-    const attentionStates = "('awaiting_plan_confirmation','budget_exhausted','revision_requested','rework_requested','waiting_approval','waiting_input','blocked')";
+    const terminal = sqlStateList(TERMINAL_RUN_STATES);
+    // Only persisted states can match a row; view-only states such as
+    // `awaiting_confirmation` exist in the projection, not in this table.
+    const attentionStates = sqlStateList([...ATTENTION_RUN_STATES].filter((state) => RUN_STATES.has(state)));
     const pendingAttention = `EXISTS (
       SELECT 1 FROM collaboration_attention_items attention
       WHERE attention.run_id = collaboration_runs.run_id
@@ -1161,7 +1178,7 @@ export class CollaborationStore {
   archiveRun(runId, archived = true) {
     const run = this.getRun(runId, { includeMessages: false });
     if (!run) throw new Error("collaboration run not found");
-    if (!["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (!TERMINAL_RUN_STATES.has(run.state)) {
       throw new Error("only finished collaboration runs can be archived");
     }
     const updatedAt = iso(this.now());
@@ -1174,12 +1191,12 @@ export class CollaborationStore {
 
   autoArchiveRuns({ maxAgeDays = 7 } = {}) {
     const ageDays = Math.max(1, Number(maxAgeDays) || 7);
-    const cutoff = Date.now() - ageDays * 24 * 60 * 60 * 1000;
+    const cutoff = new Date(this.now()).getTime() - ageDays * 24 * 60 * 60 * 1000;
     const candidates = this.db.prepare(`
       SELECT run_id, updated_at, finished_at
       FROM collaboration_runs
       WHERE archived_at IS NULL
-        AND state IN ('completed','failed','cancelled','expired')
+        AND state IN ${sqlStateList(TERMINAL_RUN_STATES)}
     `).all();
     const archivedAt = iso(this.now());
     const update = this.db.prepare(
@@ -1200,7 +1217,7 @@ export class CollaborationStore {
   deleteRun(runId) {
     const run = this.getRun(runId, { includeMessages: false });
     if (!run) return false;
-    if (!["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (!TERMINAL_RUN_STATES.has(run.state)) {
       throw new Error("only finished collaboration runs can be deleted");
     }
     return this.db.prepare("DELETE FROM collaboration_runs WHERE run_id = ?")
@@ -1214,16 +1231,31 @@ export class CollaborationStore {
     const outbox = this.db.prepare(
       "DELETE FROM collaboration_outbox WHERE state = 'delivered' AND delivered_at IS NOT NULL AND delivered_at < ?",
     ).run(outboxCutoff).changes;
+    // An empty expires_at means "no expiry recorded"; in SQLite '' sorts
+    // before every timestamp, so it must be excluded explicitly.
     const configs = this.db.prepare(
-      "DELETE FROM collaboration_configuration_sessions WHERE expires_at < ?",
+      "DELETE FROM collaboration_configuration_sessions WHERE expires_at <> '' AND expires_at < ?",
     ).run(configCutoff).changes;
+    this.db.prepare(`
+      UPDATE collaboration_outbox SET payload_json = '{}'
+      WHERE state = 'delivered' AND payload_json <> '{}' AND delivered_at < ?
+    `).run(iso(nowMs - 60_000));
     return { outbox, configs };
+  }
+
+  localAgentBudgetBlocked(run) {
+    try {
+      return Boolean(run && this.isLocalAgentBudgetBlocked(run));
+    } catch {
+      // An unreadable budget store must not let a held Run start work.
+      return true;
+    }
   }
 
   pauseRunForLocalAgentBudget(runId, { reason = "agent_budget_exhausted" } = {}) {
     const run = this.getRun(runId, { includeMessages: false });
-    if (!run || ["completed", "failed", "cancelled", "expired"].includes(run.state)) return null;
-    if (run.state === "budget_exhausted") return run;
+    if (!run || TERMINAL_RUN_STATES.has(run.state)) return null;
+    if (run.state === "budget_exhausted") return { run, changed: false };
     const updatedAt = iso(this.now());
     const resumeState = run.state === "paused" ? (run.resume_state || "executing") : run.state;
     this.db.transaction(() => {
@@ -1246,7 +1278,66 @@ export class CollaborationStore {
       idempotencyKey: `local-budget-exhausted:${runId}:${Number(run.budget_revision || 0)}:${updatedAt}`,
       createdAt: updatedAt,
     });
+    return { run: this.getRun(runId), changed: true };
+  }
+
+  // Restore a Run that the local Agent budget alone was holding, once that
+  // budget is available again. Account and task budgets keep their own
+  // restore paths; this one only covers the device-local hold.
+  restoreRunFromLocalAgentBudget(runId) {
+    const run = this.getRun(runId, { includeMessages: false });
+    if (!run || run.state !== "budget_exhausted" || run.account_budget_blocked) return null;
+    if (this.taskBudgetExhausted(run) || this.localAgentBudgetBlocked(run)) return null;
+    const restoredState = this.budgetRestoreState(run);
+    const updatedAt = iso(this.now());
+    this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE collaboration_runs
+        SET state = ?, resume_state = '', pause_reason = '',
+            updated_at = ?, revision = revision + 1
+        WHERE run_id = ? AND state = 'budget_exhausted'
+      `).run(restoredState, updatedAt, runId);
+      this.db.prepare("UPDATE collaboration_tasks SET state = ?, updated_at = ? WHERE run_id = ? AND state = 'paused'")
+        .run(run.template_id === ADAPTIVE_TEMPLATE_ID ? "pending" : "active", updatedAt, runId);
+      if (run.template_id === ADAPTIVE_TEMPLATE_ID) {
+        this.db.prepare("UPDATE collaboration_agents SET current_task_id = '', status = 'idle', updated_at = ? WHERE run_id = ?")
+          .run(updatedAt, runId);
+      }
+    })();
+    this.recordExecutionEvent(runId, {
+      type: "run.resumed",
+      summary: "The collaboration resumed after the local Agent budget became available.",
+      idempotencyKey: `local-budget-resumed:${runId}:${updatedAt}`,
+      createdAt: updatedAt,
+    });
     return this.getRun(runId);
+  }
+
+  taskBudgetExhausted(run) {
+    return Boolean(
+      (run.budget.token_limit && Number(run.usage.sampled_tokens || 0) >= Number(run.budget.token_limit))
+      || (run.budget.amount_limit_micros && Number(run.usage.amount_micros || 0) >= Number(run.budget.amount_limit_micros)),
+    );
+  }
+
+  budgetRestoreState(run) {
+    const stored = safeText(run.resume_state, 64);
+    if (stored && RUN_STATES.has(stored) && !["paused", "budget_exhausted"].includes(stored)
+        && !TERMINAL_RUN_STATES.has(stored)) {
+      return stored;
+    }
+    return {
+      research: "researching", planning: "planning", plan_review: "awaiting_plan_review",
+      implementation: "implementing", verification: "awaiting_verification",
+    }[run.tasks[0]?.phase] || "waiting_input";
+  }
+
+  listLocalBudgetHeldRunIds() {
+    return this.db.prepare(`
+      SELECT run_id FROM collaboration_runs
+      WHERE state = 'budget_exhausted' AND account_budget_blocked = 0
+      ORDER BY run_id ASC
+    `).all().map((row) => row.run_id);
   }
 
   listActiveRuns({ limit = 100 } = {}) {
@@ -2065,13 +2156,50 @@ export class CollaborationStore {
 
   markOutboxDelivered(outboxId) {
     const now = iso(this.now());
+    const item = this.getOutbox(outboxId);
+    // A delivered cancel or interaction answer keeps its payload briefly:
+    // if the peer then reports that it forgot the E2EE session the frame was
+    // sealed for, the frame can be sent once more on a fresh session.
+    const keepPayload = item && RESENDABLE_OUTBOX_TYPES.has(item.message_type)
+      && Number(item.resend_count || 0) < 1;
     this.db.prepare(`
       UPDATE collaboration_outbox
-      SET state = 'delivered', payload_json = '{}', last_error = '',
-          updated_at = ?, delivered_at = ?
+      SET state = 'delivered', payload_json = CASE WHEN ? THEN payload_json ELSE '{}' END,
+          last_error = '', updated_at = ?, delivered_at = ?
       WHERE outbox_id = ?
-    `).run(now, now, safeText(outboxId, 191));
+    `).run(keepPayload ? 1 : 0, now, now, safeText(outboxId, 191));
     return this.getOutbox(outboxId);
+  }
+
+  // Return recently delivered cancel and interaction-answer frames for
+  // `targetDeviceId` to the pending queue, each at most once. Both frames are
+  // idempotent on the receiver (fencing token and attempt), so a resend can
+  // only repeat an effect, never add one.
+  requeueOutboxAfterPeerReset(targetDeviceId, { windowMs = 60_000 } = {}) {
+    const deviceId = safeText(targetDeviceId, 191);
+    if (!deviceId) return [];
+    const cutoff = iso(new Date(this.now()).getTime() - Math.max(0, Number(windowMs) || 0));
+    const types = [...RESENDABLE_OUTBOX_TYPES];
+    const rows = this.db.prepare(`
+      SELECT outbox_id FROM collaboration_outbox
+      WHERE target_device_id = ? AND state = 'delivered' AND resend_count < 1
+        AND delivered_at >= ? AND payload_json <> '{}'
+        AND message_type IN (${types.map(() => "?").join(", ")})
+      ORDER BY rowid ASC
+    `).all(deviceId, cutoff, ...types);
+    const now = iso(this.now());
+    const requeue = this.db.prepare(`
+      UPDATE collaboration_outbox
+      SET state = 'pending', resend_count = resend_count + 1, delivered_at = NULL, updated_at = ?
+      WHERE outbox_id = ? AND state = 'delivered' AND resend_count < 1
+    `);
+    const requeued = [];
+    this.db.transaction(() => {
+      for (const row of rows) {
+        if (requeue.run(now, row.outbox_id).changes) requeued.push(row.outbox_id);
+      }
+    })();
+    return requeued.map((outboxId) => this.getOutbox(outboxId));
   }
 
   getRemoteAssignment(assignmentId) {
@@ -2288,7 +2416,7 @@ export class CollaborationStore {
       // Usage can arrive after a manual pause while an agent is stopping.
       // Keep that pause and its original resume state; resumeRun checks the
       // latest usage before allowing the user to continue.
-      if (exhausted && !["paused", "completed", "failed", "cancelled", "expired"].includes(run.state)) {
+      if (exhausted && run.state !== "paused" && !TERMINAL_RUN_STATES.has(run.state)) {
         const resumeState = run.state === "budget_exhausted"
           ? safeText(run.resume_state, 64)
           : run.state;
@@ -2316,7 +2444,7 @@ export class CollaborationStore {
         type: "budget.warning",
         summary: "The collaboration has used at least 80% of its budget.",
         payload: { ratio: maxRatio },
-        idempotencyKey: `budget-warning:${runId}`,
+        idempotencyKey: `budget-warning:${runId}:${Number(run.budget_revision || 0)}`,
         createdAt: updatedAt,
       });
     }
@@ -2334,7 +2462,7 @@ export class CollaborationStore {
     if (guarded && expectedRevision !== run.budget_revision) {
       throw Object.assign(new Error("The collaboration budget changed. Review it again."), { code: "COLLABORATION_BUDGET_REVISION_CONFLICT" });
     }
-    if (guarded && ["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (guarded && TERMINAL_RUN_STATES.has(run.state)) {
       throw Object.assign(new Error("A finished collaboration budget cannot be changed."), { code: "COLLABORATION_BUDGET_INVALID" });
     }
     if (input.currency != null) {
@@ -2383,11 +2511,12 @@ export class CollaborationStore {
     let nextState = run.state;
     let nextResumeState = safeText(run.resume_state, 64);
     let restoredState = null;
-    const terminal = ["completed", "failed", "cancelled", "expired"].includes(run.state);
+    const terminal = TERMINAL_RUN_STATES.has(run.state);
     if (taskBudgetExhausted && !terminal && run.state !== "paused") {
       if (run.state !== "budget_exhausted") nextResumeState = run.state;
       nextState = "budget_exhausted";
-    } else if (run.state === "budget_exhausted" && !run.account_budget_blocked) {
+    } else if (run.state === "budget_exhausted" && !run.account_budget_blocked
+        && !this.localAgentBudgetBlocked(run)) {
       const phase = run.tasks[0]?.phase;
       restoredState = nextResumeState || {
         research: "researching", planning: "planning", plan_review: "awaiting_plan_review",
@@ -2498,7 +2627,7 @@ export class CollaborationStore {
 
   setAccountBudgetBlocked(runId, blocked) {
     const run = this.getRun(runId, { includeMessages: false });
-    if (!run || ["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (!run || TERMINAL_RUN_STATES.has(run.state)) {
       return { run: this.getRun(runId), changed: false, restored: false };
     }
     const nextBlocked = Boolean(blocked);
@@ -2537,7 +2666,7 @@ export class CollaborationStore {
           : 0,
       ];
       const taskBudgetExhausted = Math.max(0, ...ratios.filter(Number.isFinite)) >= 1;
-      if (!taskBudgetExhausted && run.state === "budget_exhausted") {
+      if (!taskBudgetExhausted && run.state === "budget_exhausted" && !this.localAgentBudgetBlocked(run)) {
         const phase = run.tasks[0]?.phase;
         restoredState = safeText(run.resume_state, 64) || {
           research: "researching", planning: "planning", plan_review: "awaiting_plan_review",
@@ -2585,7 +2714,7 @@ export class CollaborationStore {
   pauseRun(runId, { reason = "user_requested" } = {}) {
     const run = this.getRun(runId, { includeMessages: false });
     if (!run) throw new Error("collaboration run not found");
-    if (["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (TERMINAL_RUN_STATES.has(run.state)) {
       throw new Error("finished collaboration runs cannot be paused");
     }
     if (run.state === "paused") return run;
@@ -2627,14 +2756,21 @@ export class CollaborationStore {
   resumeRun(runId) {
     const run = this.getRun(runId, { includeMessages: false });
     if (!run) throw new Error("collaboration run not found");
-    if (run.state !== "paused") throw new Error("collaboration run is not paused");
+    if (run.state !== "paused" && run.state !== "budget_exhausted") throw new Error("collaboration run is not paused");
     if (run.account_budget_blocked) throw new Error("account budget still prevents this collaboration from resuming");
-    if ((run.budget.token_limit && Number(run.usage.sampled_tokens || 0) >= Number(run.budget.token_limit))
-        || (run.budget.amount_limit_micros && Number(run.usage.amount_micros || 0) >= Number(run.budget.amount_limit_micros))) {
+    if (this.taskBudgetExhausted(run)) {
       throw Object.assign(new Error("The collaboration budget must be increased before resuming."), { code: "COLLABORATION_BUDGET_EXHAUSTED" });
     }
-    const nextState = safeText(run.resume_state, 64) || (run.template_id === ADAPTIVE_TEMPLATE_ID ? "executing" : "researching");
-    if (!RUN_STATES.has(nextState) || ["paused", "budget_exhausted", "completed", "failed", "cancelled", "expired"].includes(nextState)) {
+    if (this.localAgentBudgetBlocked(run)) {
+      throw Object.assign(
+        new Error("This device's Agent budget is exhausted. Raise the local budget before resuming."),
+        { code: "COLLABORATION_LOCAL_BUDGET_EXHAUSTED" },
+      );
+    }
+    const nextState = run.state === "budget_exhausted"
+      ? this.budgetRestoreState(run)
+      : safeText(run.resume_state, 64) || (run.template_id === ADAPTIVE_TEMPLATE_ID ? "executing" : "researching");
+    if (!RUN_STATES.has(nextState) || ["paused", "budget_exhausted"].includes(nextState) || TERMINAL_RUN_STATES.has(nextState)) {
       throw Object.assign(new Error("The original collaboration state is unavailable; inspect the Run before continuing."), { code: "COLLABORATION_RESUME_STATE_UNKNOWN" });
     }
     const projected = runViewState(nextState);
@@ -2672,7 +2808,7 @@ export class CollaborationStore {
     if (!run || run.template_id !== ADAPTIVE_TEMPLATE_ID) {
       throw new Error("adaptive collaboration run not found");
     }
-    if (["completed", "failed", "cancelled", "expired"].includes(run.state)) {
+    if (TERMINAL_RUN_STATES.has(run.state)) {
       throw new Error("retrying a task in a finished run requires a new collaboration run");
     }
     const reference = safeText(taskReference, 195);
@@ -3280,7 +3416,7 @@ export class CollaborationStore {
   persistFinalReport(runId) {
     const run = this.getRun(runId, { includeMessages: true });
     if (!run) throw new Error("collaboration run not found");
-    if (!new Set(["completed", "failed", "cancelled", "expired"]).has(run.state)) return null;
+    if (!TERMINAL_RUN_STATES.has(run.state)) return null;
     if (run.final_report) return run.final_report;
     const report = buildFinalReport(run);
     this.db.prepare(`
@@ -3297,7 +3433,7 @@ export class CollaborationStore {
     if (!run) throw new Error("collaboration run not found");
     const counters = { ...run.counters };
     if (counter) counters[counter] = Number(counters[counter] || 0) + 1;
-    const terminal = ["completed", "failed", "cancelled", "expired"].includes(nextState);
+    const terminal = TERMINAL_RUN_STATES.has(nextState);
     const finishedAt = terminal ? iso(this.now()) : null;
     const updatedAt = iso(this.now());
     const projected = runViewState(nextState);

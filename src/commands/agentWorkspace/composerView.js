@@ -291,26 +291,27 @@ function interactionComposer(runtime, columns, {
       "D detaches · Esc stays with Run",
     ];
   } else if (kind === "attention_reply") {
-    const replyPrompt = attentionReplyPrompt(runtime.attention);
+    const [replyHeading, ...replyDetails] = attentionReplyPrompt(runtime.attention, runtime.answerStepIndex).split("\n");
+    const replyHint = "Enter answers this step · { … } answers all as JSON · Ctrl+U clears · Esc back to actions";
     if (!focusedInteraction) {
       const question = attentionRequestContext(runtime.attention, runtime)
         .filter((item) => ["Requested by", "Request"].includes(item.label))
         .map((item) => `${item.label}: ${item.value}`);
       return [
         wrappedInteractionLines([
-          `? ${replyPrompt}`,
+          `? ${replyHeading}`,
+          ...replyDetails,
           ...question,
-        ], columns, 6),
+        ], columns, 12),
         composerLine(runtime.decisionBuffer || "", runtime.decisionCursor || 0, columns),
-        wrappedInteractionLines([
-          "Enter submits · Ctrl+U clears · Esc back to actions · Shift+Tab approval",
-        ], columns, 2),
+        wrappedInteractionLines([replyHint], columns, 2),
       ].join("\n");
     }
     lines = [
-      `? ${replyPrompt}`,
+      `? ${replyHeading}`,
+      ...replyDetails,
       composerLine(runtime.decisionBuffer || "", runtime.decisionCursor || 0, columns),
-      "Enter submits · Ctrl+U clears · Esc back to actions · Shift+Tab approval",
+      replyHint,
     ];
   } else if (kind === "paused") {
     lines = [

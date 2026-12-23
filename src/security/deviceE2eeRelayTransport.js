@@ -272,6 +272,15 @@ export class DeviceE2eeRelayTransport {
     this.groupSessions = new Map();
     this.sendTails = new Map();
     this.inboundTail = Promise.resolve();
+    this.peerResetListeners = new Set();
+  }
+
+  // `listener(deviceId)` runs after a peer reports that it has forgotten its
+  // sessions with this device, so a caller can resend frames that were sealed
+  // for the forgotten session.
+  onPeerSessionReset(listener) {
+    this.peerResetListeners.add(listener);
+    return () => this.peerResetListeners.delete(listener);
   }
 
   setLocalIdentity(identity) {
@@ -639,8 +648,11 @@ export class DeviceE2eeRelayTransport {
     if (payload.type === DEVICE_E2EE_SESSION_RESET_TYPE) {
       // The peer has forgotten us. Drop our half before anything else looks at
       // the payload, so the very next envelope from it opens a clean session.
-      this.discardPeerSessions(session.peer?.device_id
-        || envelope.source_device_id);
+      const resetDeviceId = session.peer?.device_id || envelope.source_device_id;
+      this.discardPeerSessions(resetDeviceId);
+      for (const listener of this.peerResetListeners) {
+        try { listener(text(resetDeviceId)); } catch {}
+      }
       return null;
     }
     const keys = routeKeys(payload, envelope.routing);
@@ -929,7 +941,10 @@ export class DeviceE2eeRelayTransport {
 
   async _ensureTargetSession({ targetDeviceId, keys = [], localIdentity }) {
     const peer = await this.currentPeer(targetDeviceId);
-    const existing = [...this.sessions.values()].find((candidate) =>
+    // Newest first: after the peer restarts, a fresh dispatch opens a new
+    // session while the one from before the restart may still be cached. Only
+    // the newest one is a session the peer can still open.
+    const existing = [...this.sessions.values()].reverse().find((candidate) =>
       candidate?.peer?.device_id === targetDeviceId
         && candidate?.peer?.key_id === peer.key_id,
     );

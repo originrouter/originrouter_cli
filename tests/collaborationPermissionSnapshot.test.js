@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { compileApprovalPolicy, protectedApprovalPolicy } from "../src/runtime/approvalPolicy.js";
+import { encodeAiReviewPolicyEnvironment } from "../src/runtime/aiReviewPolicy.js";
 import { collaborationPermissionSnapshotDigest, normalizeCollaborationPermissionSnapshot, resolveCollaborationPermissionSnapshot } from "../src/collaboration/collaborationPermissionSnapshot.js";
 import { CollaborationStore } from "../src/collaboration/collaborationStore.js";
 import { CollaborationApprovalSupervisor } from "../src/collaboration/collaborationApprovalSupervisor.js";
@@ -262,4 +263,79 @@ test("switching an Agent permission away and back invalidates a pending review",
   assert.equal(result.decision.reason, "session_permission_changed");
   runtime.close();
   store.close();
+});
+
+function planSnapshot(instructions, extra = {}) {
+  const template = { allowed_scopes: ["plan_continue"], applicability: {}, instructions, name: "Plan", protocol_version: "1", template_id: "ait_review_plan", ...extra };
+  const canonical = (value) => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])])) : value;
+  return { profile: "ai_review", aiReviewPolicy: { ...template, version: 1, content_hash: createHash("sha256").update(JSON.stringify(canonical(template))).digest("hex") } };
+}
+
+function reviewingSupervisor(reviews) {
+  return new CollaborationApprovalSupervisor({ aiReviewer: { async review(input) { reviews.push(input); return { decision: "allow", risk: "low", confidence: 0.95 }; } } });
+}
+
+const planRequest = (id) => ({ interactionId: id, kind: "confirm", title: "Continue?" });
+
+test("two ai_review layers share one review that uses the locked snapshot, not the live policy", async () => {
+  const previous = process.env.ORIGINROUTER_AI_REVIEW_POLICY_B64;
+  process.env.ORIGINROUTER_AI_REVIEW_POLICY_B64 = encodeAiReviewPolicyEnvironment(
+    planSnapshot("Live environment policy.").aiReviewPolicy,
+  );
+  try {
+    const snapshot = planSnapshot("Locked Session policy.");
+    const reviews = [];
+    const decision = await reviewingSupervisor(reviews).evaluate({
+      request: planRequest("plan-shared"),
+      agent: { runtime: "codex", permission_profile: "ai_review" },
+      run: { supervisor_permission_profile: "ai_review" },
+      workspaceRoot: process.cwd(),
+      sessionPermissionSnapshot: snapshot,
+    });
+    assert.equal(decision.effect, "allow");
+    assert.deepEqual(decision.layers.map((layer) => layer.profile), ["ai_review", "ai_review"]);
+    assert.equal(reviews.length, 1, "the shared layer is reviewed once");
+    assert.equal(reviews[0].aiReviewPolicy.instructions, "Locked Session policy.");
+    assert.equal(reviews[0].aiReviewPolicy.content_hash, snapshot.aiReviewPolicy.content_hash);
+
+    // Without a snapshot the live policy is the only policy, reviewed once.
+    const live = [];
+    await reviewingSupervisor(live).evaluate({
+      request: planRequest("plan-live"),
+      agent: { runtime: "codex", permission_profile: "ai_review" },
+      run: { supervisor_permission_profile: "ai_review" },
+      workspaceRoot: process.cwd(),
+    });
+    assert.equal(live.length, 1);
+    assert.equal(live[0].aiReviewPolicy.instructions, "Live environment policy.");
+  } finally {
+    if (previous === undefined) delete process.env.ORIGINROUTER_AI_REVIEW_POLICY_B64;
+    else process.env.ORIGINROUTER_AI_REVIEW_POLICY_B64 = previous;
+  }
+});
+
+test("a locked ai_review snapshot outside its scope makes the Session layer ask", async () => {
+  const reviews = [];
+  const decision = await reviewingSupervisor(reviews).evaluate({
+    request: planRequest("plan-outside"),
+    agent: { runtime: "codex", permission_profile: "ai_review", device_id: "device-2" },
+    run: { supervisor_permission_profile: "ai_review" },
+    workspaceRoot: process.cwd(),
+    sessionPermissionSnapshot: planSnapshot("Scoped.", { applicability: { device_id: "device-1" } }),
+  });
+  assert.equal(decision.layers[1].effect, "ask");
+  assert.equal(decision.effect, "ask");
+});
+
+test("different ai_review policy ids are evaluated per layer", async () => {
+  const reviews = [];
+  await reviewingSupervisor(reviews).evaluate({
+    request: planRequest("plan-split"),
+    agent: { runtime: "codex", permission_profile: "ai_review", approval_policy_id: "agent-review" },
+    run: { supervisor_permission_profile: "ai_review", supervisor_policy_id: "session-review" },
+    workspaceRoot: process.cwd(),
+    sessionPermissionSnapshot: planSnapshot("Session layer."),
+  });
+  assert.equal(reviews.length, 2);
+  assert.equal(reviews[1].aiReviewPolicy.instructions, "Session layer.");
 });

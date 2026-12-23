@@ -1,4 +1,4 @@
-const TERMINAL_RUN_STATES = new Set(["completed", "failed", "cancelled", "expired"]);
+import { TERMINAL_RUN_STATES } from "./collaborationStateRules.js";
 
 const RUN_STATE_MAP = Object.freeze({
   created: { state: "created", phase: "preparing" },

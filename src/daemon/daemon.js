@@ -383,6 +383,17 @@ export async function startDaemon(args) {
   const agentBudgetStore = new AgentBudgetStore({ stateDir });
   const collaborationStore = new CollaborationStore({
     stateDir,
+    // Only this device's participants spend this device's Agent budget;
+    // a remote participant is governed by its own device.
+    isLocalAgentBudgetBlocked: (run) => {
+      const local = Object.values(run?.agents || {}).filter((agent) => (
+        agent?.device_id === effectiveDeviceId || agent?.device_id === "local"
+      ));
+      if (local.length === 0) return false;
+      if (agentBudgetStore.status("device")?.blocked) return true;
+      return [...new Set(local.map((agent) => agent.runtime).filter(Boolean))]
+        .some((runtime) => agentBudgetStore.status("agent", runtime)?.blocked);
+    },
     telemetryQueue: telemetry.queue,
     telemetryUploader: telemetry.uploader,
     telemetryContextProvider: (run, event, input) => {
@@ -1311,6 +1322,7 @@ export async function startDaemon(args) {
       namespace: ensureDeviceE2eeDirectoryCacheMigrated(stateDir, credential),
     });
   };
+  sessionManager.onAgentBudgetsChanged = () => collaborationRuntime.syncLocalBudgetRuns();
   sessionManager.onLocalControlChanged = async () => {
     if (!relayConnected) return;
     await reportLocalControlHeartbeat();

@@ -1,5 +1,6 @@
 import { redactDisplayText } from "../security/displayRedaction.js";
 import { workspaceModeDefinition } from "../collaboration/workspaceModes.js";
+import { TERMINAL_RUN_STATES } from "../collaboration/collaborationStateRules.js";
 
 export function autoConfigurationView(payload) {
   return {
@@ -86,7 +87,7 @@ export function printRun(run, { json = false } = {}) {
   if (run.plan) printPlan(run);
 }
 
-export const TERMINAL_VIEW_STATES = new Set(["completed", "failed", "cancelled", "expired"]);
+export const TERMINAL_VIEW_STATES = TERMINAL_RUN_STATES;
 
 function compactNumber(value) {
   const number = Math.max(0, Number(value) || 0);

@@ -17,6 +17,7 @@ import {
   workspaceRuntimeOptions,
 } from "./attentionHelpers.js";
 import { ANSI, accent, muted, strong, styled } from "./panels.js";
+import { TERMINAL_RUN_STATES } from "../../collaboration/collaborationStateRules.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -128,7 +129,7 @@ function buildRuntimeRows(runtime, columns, maxRows, {
       push(`${index === 0 ? "› " : "  "}${line}`, index === 0 ? strong : null);
     }
     push("");
-    const terminal = ["completed", "failed", "cancelled", "expired"].includes(runtime.snapshot?.run?.state);
+    const terminal = TERMINAL_RUN_STATES.has(runtime.snapshot?.run?.state);
     const spinner = terminal || ["needs_setup", "error"].includes(runtime.phase)
       ? (runtime.snapshot?.run?.state === "completed" ? "✓" : "!")
       : SPINNER_FRAMES[Number(runtime.animationFrame || 0) % SPINNER_FRAMES.length];
