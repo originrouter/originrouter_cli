@@ -1,5 +1,6 @@
 import { derivedAttentionItems, runViewState, taskViewState } from "./collaborationView.js";
 import { iso, parseJson, safeText } from "./collaborationStorePrimitives.js";
+import { TERMINAL_RUN_STATES } from "./collaborationStateRules.js";
 
 export function getSnapshot(store, runId) {
     const run = store.getRun(runId, { includeMessages: false });
@@ -16,7 +17,7 @@ export function getSnapshot(store, runId) {
     const derived = derivedAttentionItems(run)
       .filter((item) => !storedAttention.some((stored) => stored.kind === item.kind));
     const attention = [...storedAttention, ...derived];
-    const terminal = ["completed", "failed", "cancelled", "expired"].includes(projected.state);
+    const terminal = TERMINAL_RUN_STATES.has(projected.state);
     const retryableTask = tasks.some((task) =>
       ["failed", "cancelled", "blocked", "paused"].includes(task.state),
     );
@@ -52,10 +53,11 @@ export function getSnapshot(store, runId) {
           item.status === "pending" && Array.isArray(item.actions) && item.actions.length > 0,
         ),
         can_pause: ["planning", "queued", "running", "blocked"].includes(projected.state),
-        can_resume: run.state === "paused" && !run.account_budget_blocked
-          && !["budget_exhausted", "resume_state_unknown"].includes(run.resume_state)
-          && (!run.budget.token_limit || Number(run.usage.sampled_tokens || 0) < Number(run.budget.token_limit))
-          && (!run.budget.amount_limit_micros || Number(run.usage.amount_micros || 0) < Number(run.budget.amount_limit_micros)),
+        can_resume: (run.state === "paused" || run.state === "budget_exhausted")
+          && !run.account_budget_blocked
+          && !store.taskBudgetExhausted(run)
+          && !store.localAgentBudgetBlocked(run)
+          && !["budget_exhausted", "resume_state_unknown"].includes(run.resume_state),
         can_cancel: !terminal,
         can_retry_task: !terminal && retryableTask,
         can_retry_run: ["failed", "cancelled", "expired"].includes(projected.state),

@@ -32,6 +32,11 @@ import {
   objectiveMentionsRemoteTarget,
   workspaceRequiresPlanReview,
 } from "../src/collaboration/workspaceModes.js";
+import { workspaceDirectoryName } from "../src/commands/agentWorkspace/panels.js";
+
+// The app screen is disabled on a dumb terminal, and CI often reports one.
+// These cases exercise the app screen, so they pin a capable terminal.
+process.env.TERM = "xterm-256color";
 
 assert.deepEqual(
   parseAgentWorkspaceArgs(["-c", "claude", "--mode", "build-review", "fix", "login"]),
@@ -1697,7 +1702,7 @@ const firstScrollScreen = buildWorkspaceAppScreen({
   rows: 16,
   runtime: scrollingHeaderRuntime,
 }).replace(/\x1b\[[0-9;]*m/g, "");
-assert.match(firstScrollScreen, /OriginRouter · originrouter-cli/, "a Run keeps a lightweight workspace header");
+assert.ok(firstScrollScreen.includes(`OriginRouter · ${workspaceDirectoryName()}`), "a Run keeps a lightweight workspace header");
 assert.match(firstScrollScreen, /↑\/↓ history.*PgDn latest/, "scroll controls appear while detached from the live tail");
 assert.equal(scrollRuntimeContent(scrollingHeaderRuntime, 1, 100), true);
 const laterScrollScreen = buildWorkspaceAppScreen({
@@ -1707,7 +1712,7 @@ const laterScrollScreen = buildWorkspaceAppScreen({
   rows: 16,
   runtime: scrollingHeaderRuntime,
 }).replace(/\x1b\[[0-9;]*m/g, "");
-assert.match(laterScrollScreen, /OriginRouter · originrouter-cli/, "the workspace header stays fixed");
+assert.ok(laterScrollScreen.includes(`OriginRouter · ${workspaceDirectoryName()}`), "the workspace header stays fixed");
 assert.doesNotMatch(laterScrollScreen, /↑\/↓ history.*PgDn latest/, "scroll controls hide again at the live tail");
 
 const scrollRuntime = {

@@ -1,6 +1,7 @@
 import { listApprovalPolicies } from "../../runtime/approvalPolicyStore.js";
 import { WORKSPACE_MODES } from "../../collaboration/workspaceModes.js";
 import { workspaceInputSuggestions } from "../workspaceCommands.js";
+import { answerStepPrompt, answerSteps } from "../collaborationAnswerSteps.js";
 
 export function workspaceEditorDevice(configuration, participant) {
   return configuration?._workspace_editor?.devices?.find(
@@ -189,15 +190,13 @@ export function attentionActionLabel(action, attention = null) {
   }[action] || String(action || "").replaceAll("_", " ");
 }
 
-export function attentionReplyPrompt(attention) {
+export function attentionReplyPrompt(attention, stepIndex = 0) {
   const kind = attentionRequestKind(attention);
-  if (kind === "questions") {
-    const questions = (attention?.payload?.request?.questions || [])
-      .filter((question) => !question.requires_local_entry);
-    if (questions.length === 1) return "Enter an answer, or a JSON object keyed by question ID";
-    return "Enter a JSON object keyed by question ID";
+  const steps = answerSteps(kind, attention?.payload?.request || {});
+  if (steps.length) {
+    const index = Math.min(Math.max(0, Number(stepIndex) || 0), steps.length - 1);
+    return answerStepPrompt(steps[index], index, steps.length);
   }
-  if (kind === "form") return "Enter a JSON object containing the form fields";
   return "Reply to the Agent";
 }
 

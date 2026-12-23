@@ -34,10 +34,15 @@ import {
   interactionAttentionActions,
   interactionAttentionKind,
 } from "./collaborationRuntimeProjections.js";
+import { TERMINAL_RUN_STATES } from "./collaborationStateRules.js";
 
 export { executionEventProjection } from "./collaborationExecutionProjection.js";
 
-const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "expired"]);
+const TERMINAL_STATES = TERMINAL_RUN_STATES;
+// A remote assignment returns to `idle` after its turn completes; its buffer
+// was already flushed by then, so an idle buffer is a leftover.
+const FINISHED_REMOTE_ASSIGNMENT_STATES = new Set(["idle", "failed", "cancelled"]);
+const MAX_OUTPUT_BUFFERS = 500;
 const COMPLETE_EVENTS = new Set(["agent.task.complete", "agent.task.completed"]);
 const FAILED_EVENTS = new Set(["agent.task.failed", "agent.task.aborted"]);
 
@@ -46,6 +51,36 @@ function validUsageAmount(rawAmount) {
     ? Number(rawAmount) : NaN;
   return Number.isSafeInteger(amount) && amount >= 0 ? amount : null;
 }
+const DEAD_TASK_STATES = new Set(["failed", "cancelled", "skipped"]);
+
+// Whether `task` can still complete: its own participant and workspace exist
+// and every task upstream of it, however many hops away, can complete too. A
+// dependency cycle, a missing dependency, or a dead task anywhere upstream
+// makes it unreachable. Blocked or paused tasks still count as finishable,
+// because a person can unblock or retry them.
+export function adaptiveTaskCanFinish(run, task, memo = new Map(), visiting = new Set()) {
+  const key = task.task_key;
+  if (memo.has(key)) return memo.get(key);
+  if (visiting.has(key)) return false;
+  let result;
+  if (task.state === "completed") {
+    result = true;
+  } else if (DEAD_TASK_STATES.has(task.state) || !run.agents?.[task.participant_id]) {
+    result = false;
+  } else if (task.kind === "workspace_write" && !run.agents[task.participant_id].workspace_id) {
+    result = false;
+  } else {
+    visiting.add(key);
+    result = (task.depends_on || []).every((dependency) => {
+      const upstream = run.tasks.find((item) => item.task_key === dependency);
+      return Boolean(upstream) && adaptiveTaskCanFinish(run, upstream, memo, visiting);
+    });
+    visiting.delete(key);
+  }
+  memo.set(key, result);
+  return result;
+}
+
 export class CollaborationRuntime {
   constructor({
     store,
@@ -93,6 +128,9 @@ export class CollaborationRuntime {
     this.workspaceBrowseRequests = new Map();
     this.retryStarts = new Map();
     this.unsubscribe = registry?.subscribe?.((notification) => this.enqueue(notification)) || (() => {});
+    this.unsubscribePeerReset = relayClient?.onPeerSessionReset?.(
+      (deviceId) => { void this.resendAfterPeerReset(deviceId).catch(() => {}); },
+    ) || (() => {});
     this.configurationPlanner = new CollaborationConfigurationPlanner({
       store: this.store,
       coordinator: this.coordinator,
@@ -121,28 +159,75 @@ export class CollaborationRuntime {
       void this.syncRun(runId);
     }
     this.store.pruneMaintenance?.();
+    // A daily or weekly local limit also lifts at its period boundary, with
+    // no policy write to announce it.
+    try { this.syncLocalBudgetRuns(); } catch {}
     for (const key of this.buffers.keys()) {
-      const runId = String(key).split(":")[0];
-      if (!runId || runId === "remote") continue;
-      const run = this.store.getRun(runId, { includeMessages: false });
+      const [scope, assignmentId] = String(key).split(":");
+      if (scope === "remote") {
+        // A worker-side buffer belongs to a remote assignment. Drop it once
+        // that assignment is gone or has stopped for good.
+        const assignment = this.store.getRemoteAssignment?.(assignmentId);
+        if (!assignment || FINISHED_REMOTE_ASSIGNMENT_STATES.has(assignment.status)) this.buffers.delete(key);
+        continue;
+      }
+      if (!scope) continue;
+      const run = this.store.getRun(scope, { includeMessages: false });
       if (!run || TERMINAL_STATES.has(run.state)) this.buffers.delete(key);
     }
+    this.trimBuffers();
     if (this.completedEvents.size > 2000) {
       const entries = [...this.completedEvents];
       this.completedEvents = new Set(entries.slice(-1000));
     }
   }
 
+  // Each buffer holds at most 32 text fragments; the map itself must also
+  // stay bounded when assignments end without a completion event.
+  trimBuffers(limit = MAX_OUTPUT_BUFFERS) {
+    while (this.buffers.size > limit) {
+      const oldest = this.buffers.keys().next().value;
+      if (oldest === undefined) break;
+      this.buffers.delete(oldest);
+    }
+  }
+
   handleLocalAgentBudgetExhausted(sessionId, result = {}) {
     const binding = this.store.findAgentBySession(sessionId);
     if (!binding?.run_id) return false;
+    const before = this.store.getRun(binding.run_id, { includeMessages: false });
     const paused = this.store.pauseRunForLocalAgentBudget?.(binding.run_id, {
       reason: safeText(result?.reason, 64) || "agent_budget_exhausted",
     });
     if (!paused) return false;
-    this.invalidateInterruptedInteractions(binding.run_id);
-    void this.syncRun(binding.run_id);
+    if (paused.changed) {
+      // The hold must stop the work it reports, local and remote alike;
+      // otherwise the Run reads as paused while its Agents keep spending.
+      this.invalidateInterruptedInteractions(binding.run_id);
+      void this.interruptBudgetAgents(before);
+      void this.syncRun(binding.run_id);
+    } else {
+      // Already held: a late usage event means this one session is still
+      // running. Stop it without re-sending every remote cancellation.
+      try {
+        this.registry.enqueueCommand(sessionId, { type: "terminal.interrupt", sessionId });
+      } catch {}
+    }
     return true;
+  }
+
+  // After the device-local Agent budget changes, release every Run that it
+  // alone was holding, the same way account and task budgets restore theirs.
+  syncLocalBudgetRuns() {
+    const restored = [];
+    for (const runId of this.store.listLocalBudgetHeldRunIds?.() || []) {
+      const run = this.store.restoreRunFromLocalAgentBudget(runId);
+      if (!run) continue;
+      restored.push(runId);
+      void this.syncRun(runId);
+      void this.dispatchForState(runId, { recovery: true }).catch((error) => this.fail(runId, error));
+    }
+    return restored;
   }
 
   mcpBinding(sessionId) {
@@ -1096,6 +1181,9 @@ export class CollaborationRuntime {
       });
       const resumeState = safeText(item.payload?.resume_state, 64) || "executing";
       this.store.transition(runId, resumeState);
+      // The adaptive branch dispatches directly, never through
+      // dispatchForState, so publish the resumed state here.
+      void this.syncRun(runId);
       if (run.template_id === ADAPTIVE_TEMPLATE_ID && item.task_id) {
         const task = run.tasks.find((candidate) => candidate.task_id === item.task_id);
         if (!task) throw new Error("Agent recovery task was not found");
@@ -1172,6 +1260,8 @@ export class CollaborationRuntime {
         });
         await this.dispatchForState(runId);
       }
+      // The team and Run state changed even when no task is dispatched.
+      void this.syncRun(runId);
       return resolved;
     }
     if (["approval", "confirm", "confirmation", "questions", "form", "url", "input"].includes(item.kind)) {
@@ -1328,19 +1418,9 @@ export class CollaborationRuntime {
       }
       const hasActive = remaining.some((task) => task.state === "active");
       if (!hasActive) {
-        const byKey = new Map(current.tasks.map((task) => [task.task_key, task]));
-        const unschedulable = remaining.every((task) => {
-          if (["failed", "cancelled", "skipped"].includes(task.state)) return true;
-          const missingWriteWorkspace = task.kind === "workspace_write"
-            && !current.agents?.[task.participant_id]?.workspace_id;
-          const blockedDep = (task.depends_on || []).some((dep) => {
-            const upstream = byKey.get(dep);
-            return !upstream || ["failed", "cancelled", "skipped"].includes(upstream.state);
-          });
-          return missingWriteWorkspace || blockedDep;
-        });
+        const unschedulable = remaining.every((task) => !adaptiveTaskCanFinish(current, task));
         if (unschedulable) {
-          const error = new Error("Remaining collaboration tasks cannot be scheduled because an upstream dependency failed or a required workspace is missing.");
+          const error = new Error("Remaining collaboration tasks cannot be scheduled because an upstream dependency failed, the plan has a dependency cycle, or a required participant or workspace is missing.");
           error.code = "COLLABORATION_DAG_UNSCHEDULABLE";
           await this.fail(run.run_id, error);
           return this.store.getRun(run.run_id);
@@ -3042,7 +3122,7 @@ export class CollaborationRuntime {
     this.store.appendMessage(runId, {
       task_id: run.task_ids[0],
       type: "task.progress",
-      idempotency_key: `budget-${result.warning}-${runId}`,
+      idempotency_key: `budget-${result.warning}-${runId}:${Number(run.budget_revision || 0)}`,
       sender: { kind: "coordinator", device_id: this.deviceId },
       recipient: { kind: "user" },
       payload: {
@@ -3131,7 +3211,7 @@ export class CollaborationRuntime {
     if (typeof this.store.autoArchiveRuns === "function") {
       this.store.autoArchiveRuns({ maxAgeDays: 7 });
     }
-    const terminalStates = new Set(["completed", "failed", "cancelled", "expired"]);
+    const terminalStates = TERMINAL_RUN_STATES;
     const terminalCutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
     let page = 1;
     let synced = 0;
@@ -3273,8 +3353,29 @@ export class CollaborationRuntime {
     void this.syncRun(runId);
   }
 
+  // A peer that restarted has forgotten the session a recent cancel or
+  // interaction answer was sealed for. Send those frames once more, but only
+  // while the Run still needs them.
+  async resendAfterPeerReset(deviceId) {
+    const requeued = this.store.requeueOutboxAfterPeerReset?.(deviceId) || [];
+    const deliveries = [];
+    for (const item of requeued) {
+      const run = this.store.getRun(item.run_id, { includeMessages: false });
+      const stillNeeded = run && (item.message_type === "collaboration.remote.cancel"
+        || !TERMINAL_STATES.has(run.state));
+      if (!stillNeeded) {
+        this.store.cancelOutbox(item.outbox_id, "peer_reset_run_finished");
+        continue;
+      }
+      deliveries.push(this.deliverOutbox(item).catch(() => null));
+    }
+    await Promise.all(deliveries);
+    return requeued.length;
+  }
+
   close() {
     this.unsubscribe();
+    this.unsubscribePeerReset();
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
     this.maintenanceTimer = null;
     if (this.outboxRetryTimer) clearTimeout(this.outboxRetryTimer);

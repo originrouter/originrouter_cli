@@ -998,3 +998,90 @@ test("cloud capability projection contains no secrets or absolute workspace path
   assert.match(encoded, /workspace-ready/);
   assert.doesNotMatch(encoded, /workspace-needs-target-auth/);
 });
+
+async function routeAfterConfiguration({ supervisorPermissionProfile = "", supervisorPolicyId = "", proposal: proposalOverrides = {} } = {}) {
+  const calls = [];
+  const seenConfigure = [];
+  const proposal = {
+    objective: "Inspect the project",
+    workspace_mode: "auto",
+    resolved_workspace_mode: "solo",
+    planning_source: "server_model",
+    supervisor_permission_profile: "guarded",
+    supervisor_policy_id: "",
+    participants: [{ participant_id: "coordinator", device_id: "local" }],
+    auto_configuration: { safe_to_skip_confirmation: true },
+    ...proposalOverrides,
+  };
+  const controller = new AbortController();
+  await runAgentWorkspaceCollaboration({
+    objective: "Inspect the project",
+    confirmation: "always_auto",
+    supervisorPermissionProfile,
+    supervisorPolicyId,
+    signal: controller.signal,
+    configureOnTargetCliFn: async (input) => {
+      seenConfigure.push(input);
+      return { configuration_id: "ccs_1", proposal_token: "token-1", proposal };
+    },
+    requestFn: async (path, options = {}) => {
+      calls.push([path, options.body]);
+      if (path.endsWith("/start")) {
+        controller.abort();
+        return { run: { run_id: "acr_1", state: "planning" } };
+      }
+      return { run: { run_id: "acr_1", state: "created" } };
+    },
+  }).catch((error) => { if (error?.name !== "AbortError" && !controller.signal.aborted) throw error; });
+  return { calls: calls.map(([path]) => path), bodies: calls, configure: seenConfigure[0] };
+}
+
+test("an unchanged guarded proposal is accepted with its proposal token", async () => {
+  const { calls, bodies, configure } = await routeAfterConfiguration();
+  assert.equal(calls[0], "/collaboration/local/configurations/ccs_1/accept");
+  assert.deepEqual(bodies[0][1], { expected_proposal_token: "token-1" });
+  assert.equal(configure.supervisorPermissionProfile, "");
+});
+
+test("a plannable profile is planned with and still accepted", async () => {
+  const { calls, configure } = await routeAfterConfiguration({
+    supervisorPermissionProfile: "manual",
+    proposal: { supervisor_permission_profile: "manual" },
+  });
+  assert.equal(configure.supervisorPermissionProfile, "manual");
+  assert.equal(calls[0], "/collaboration/local/configurations/ccs_1/accept");
+});
+
+test("a profile change after planning cancels the proposal and creates the Run", async () => {
+  const { calls, bodies } = await routeAfterConfiguration({ supervisorPermissionProfile: "unrestricted" });
+  assert.deepEqual(calls.slice(0, 2), [
+    "/collaboration/local/configurations/ccs_1/cancel",
+    "/collaboration/local/runs",
+  ]);
+  assert.equal(bodies[1][1].supervisor_permission_profile, "unrestricted");
+});
+
+test("custom and ai_review are never sent to planning and always create the Run", async () => {
+  for (const profile of ["custom", "ai_review"]) {
+    const { calls, bodies, configure } = await routeAfterConfiguration({
+      supervisorPermissionProfile: profile,
+      supervisorPolicyId: profile === "custom" ? "team-policy" : "",
+    });
+    assert.equal(configure.supervisorPermissionProfile, profile, "the flag reaches configure, which filters it");
+    assert.equal(calls[1], "/collaboration/local/runs");
+    assert.equal(bodies[1][1].supervisor_permission_profile, profile);
+  }
+});
+
+test("configuring on the target CLI sends only plannable Session profiles", async () => {
+  const bodies = [];
+  const requestFn = async (_path, options) => {
+    bodies.push(options.body);
+    return { configuration: { configuration_id: "ccs_x", state: "proposal_ready", proposal: {} } };
+  };
+  for (const profile of ["manual", "guarded", "unrestricted", "custom", "ai_review", ""]) {
+    await configureOnTargetCli({ objective: "x", supervisorPermissionProfile: profile, requestFn });
+  }
+  assert.deepEqual(bodies.map((body) => body.supervisor_permission_profile ?? null),
+    ["manual", "guarded", "unrestricted", null, null, null]);
+});

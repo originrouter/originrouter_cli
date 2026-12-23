@@ -392,6 +392,7 @@ export function installCollaborationSchema(store) {
     store.ensureColumn("collaboration_configuration_sessions", "server_proposal_json", "TEXT NOT NULL DEFAULT '{}'");
     store.ensureColumn("collaboration_configuration_sessions", "planning_source", "TEXT NOT NULL DEFAULT 'server_model'");
     store.ensureColumn("collaboration_configuration_sessions", "planner_invocation_json", "TEXT NOT NULL DEFAULT '{}'");
+    store.ensureColumn("collaboration_outbox", "resend_count", "INTEGER NOT NULL DEFAULT 0");
     store.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_collaboration_runs_workspace_session
         ON collaboration_runs(workspace_session_id, created_at ASC, run_id ASC);

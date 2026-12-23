@@ -1,3 +1,4 @@
+import { TERMINAL_RUN_STATES } from "./collaborationStateRules.js";
 const ALLOWED = Object.freeze({
   created: new Set(["designing", "executing", "researching", "cancelled"]),
   designing: new Set(["awaiting_plan_confirmation", "waiting_input", "cancelled", "failed"]),
@@ -89,7 +90,7 @@ export class PlanImplementVerifyCoordinator {
       error.code = "COLLABORATION_RUN_NOT_FOUND";
       throw error;
     }
-    if (["completed", "failed", "cancelled", "expired"].includes(run.state)) return this.store.getRun(runId);
+    if (TERMINAL_RUN_STATES.has(run.state)) return this.store.getRun(runId);
     return this.store.transition(runId, "cancelled", { taskState: "cancelled" });
   }
 }

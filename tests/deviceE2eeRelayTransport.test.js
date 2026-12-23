@@ -351,8 +351,8 @@ assert.deepEqual(sanitized.values, ["present", null, { retained: "nested" }]);
 // A conflict result carries both the logical session and the losing App's
 // device id. The explicit device target must win over the session's latest
 // subscriber route, otherwise the wrong App can receive the error. An explicit
-// target opens its own session to that device rather than reusing the
-// subscriber route, so read the frame on that session.
+// target reuses the newest live session to that device (here the one
+// app-device-2 opened itself), so the frame is sealed to that App alone.
 await transport.send("agent.interaction.result", {
   sessionId: "agent-session-1",
   interactionId: "permission-1",
@@ -360,9 +360,9 @@ await transport.send("agent.interaction.result", {
   targetDeviceId: "app-device-2",
 });
 const conflictFrame = sent.at(-1);
-const targetedConflict = DeviceE2eeSession.accept({
-  local: app2, peer: cli.public_identity, firstEnvelope: conflictFrame,
-}).firstPayload;
+assert.equal(conflictFrame.target_device_id, "app-device-2");
+assert.equal(conflictFrame.session_id, app2Session.sessionId);
+const targetedConflict = latestFor(app2Session);
 assert.equal(targetedConflict.payload.targetDeviceId, "app-device-2");
 
 const inboundCollaboration = appSession.seal("collaboration.remote.dispatch", {
@@ -806,6 +806,45 @@ assert.equal(
   });
   assert.ok(frame, "a trusted target is reachable");
   await revoked.announceSessionReset("worker-device", "device.revoked");
+}
+
+// A worker that restarts has forgotten every session. The Coordinator's next
+// dispatch opens a fresh session S2 while the pre-restart S1 is still cached;
+// a later cancel to the same worker must ride S2, the only one it can open.
+{
+  const frames = [];
+  const coordinator = new DeviceE2eeRelayTransport({
+    relayClient: {
+      send: async () => {},
+      sendEnvelope: async (envelope) => { frames.push(envelope); return { accepted: true }; },
+    },
+    localIdentity: cli,
+    stateDir,
+    controlBaseUrl: "https://example.invalid",
+    credentialProvider: async () => credential,
+  });
+  const base = { sourceDeviceId: "cli-device", targetDeviceId: "worker-device", protocolVersion: "1", runId: "run-restart", taskId: "task", role: "worker" };
+  await coordinator.send("collaboration.remote.dispatch", { ...base, assignmentId: "a-1", prompt: "first" });
+  const s1 = frames.at(-1).session_id;
+  await coordinator.send("collaboration.remote.dispatch", { ...base, assignmentId: "a-2", prompt: "after restart" });
+  const s2 = frames.at(-1).session_id;
+  assert.notEqual(s1, s2, "every dispatch opens its own initialised session");
+  assert.equal(coordinator.sessions.has(s1), true, "the older session is kept for in-flight replies");
+  await coordinator.send("collaboration.remote.cancel", { ...base, assignmentId: "a-2", deliveryId: "cancel-1" });
+  assert.equal(frames.at(-1).session_id, s2, "the cancel must use the newest session");
+
+  // A reset from the worker drops both sessions and tells listeners once.
+  const resets = [];
+  const stop = coordinator.onPeerSessionReset((deviceId) => resets.push(deviceId));
+  const workerSession = DeviceE2eeSession.initiate({ local: worker, peer: cli.public_identity, sessionId: "e2s_worker_reset" });
+  const consumed = await coordinator.handleInbound(workerSession.seal("e2ee.sessions.reset", {
+    target_device_id: "cli-device",
+    reason: "session_unknown",
+  }, { routing: { directory_head: deviceE2eeDirectoryHead(cachedDirectory) } }));
+  assert.equal(consumed, null);
+  assert.deepEqual(resets, ["worker-device"]);
+  assert.equal([...coordinator.sessions.values()].some((item) => item.peer?.device_id === "worker-device"), false);
+  stop();
 }
 
 console.log("device E2EE relay transport tests ok");

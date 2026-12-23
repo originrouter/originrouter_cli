@@ -150,8 +150,10 @@ export {
 } from "./agentWorkspace/terminalSelection.js";
 
 export { parseAgentWorkspaceArgs } from "./agentWorkspace/args.js";
+import { acceptAnswerStep, answerSteps, responseFromAnswers } from "./collaborationAnswerSteps.js";
+import { TERMINAL_RUN_STATES } from "../collaboration/collaborationStateRules.js";
 
-const TERMINAL_WORKSPACE_RUN_STATES = new Set(["completed", "failed", "cancelled", "expired"]);
+const TERMINAL_WORKSPACE_RUN_STATES = TERMINAL_RUN_STATES;
 
 // Coalesce background state changes into one terminal frame. Input-driven
 // changes can still request an immediate frame when the cursor must feel
@@ -1251,18 +1253,38 @@ async function readRuntimeDecision({
               runtime.interactionKind = "attention_reply";
               runtime.decisionBuffer = "";
               runtime.decisionCursor = 0;
+              runtime.answerStepIndex = 0;
+              runtime.answerStepValues = {};
               render(true);
               return;
             }
             finish({ action, response: attentionRequestKind(runtime.attention) === "form" ? { values: {} } : {} });
           } else if (kind === "attention_reply") {
             const reply = String(runtime.decisionBuffer || "").trim();
-            if (!reply) {
-              runtime.notice = "Enter a response before submitting";
-              render(true);
-              return;
-            }
+            const replyKind = attentionRequestKind(runtime.attention);
+            const steps = answerSteps(replyKind, runtime.attention?.payload?.request || {});
             try {
+              // A JSON object still answers everything at once; otherwise
+              // each question or form field is its own step.
+              if (steps.length && !reply.startsWith("{")) {
+                const index = runtime.answerStepIndex || 0;
+                runtime.answerStepValues = acceptAnswerStep(steps[index], reply, runtime.answerStepValues || {});
+                if (index + 1 < steps.length) {
+                  runtime.answerStepIndex = index + 1;
+                  runtime.decisionBuffer = "";
+                  runtime.decisionCursor = 0;
+                  runtime.notice = "";
+                  render(true);
+                  return;
+                }
+                finish({ action: "submit", response: responseFromAnswers(replyKind, runtime.answerStepValues) });
+                return;
+              }
+              if (!reply) {
+                runtime.notice = "Enter a response before submitting";
+                render(true);
+                return;
+              }
               finish({ action: "submit", response: attentionResponseFromText(runtime.attention, reply) });
             } catch (error) {
               runtime.notice = String(error?.message || error);
@@ -2692,7 +2714,7 @@ async function runWorkspaceObjective({
           completedInputResolve = null;
           return runtime;
         }
-        while (["completed", "failed", "cancelled", "expired"].includes(runtime.phase) && !runtime.queuedObjective) {
+        while (TERMINAL_RUN_STATES.has(runtime.phase) && !runtime.queuedObjective) {
           const decision = await readRuntimeDecision({ input, runtime, render, kind: "completion" });
           if (decision !== "retry" || !runtime.runId) break;
           runtime.phase = "planning";

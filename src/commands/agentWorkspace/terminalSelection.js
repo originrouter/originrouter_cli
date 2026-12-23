@@ -131,34 +131,60 @@ export function positionWorkspaceCursor(output, lines) {
   cursorTo(output, column, row);
 }
 
-function copyWorkspaceSelection(text, output = null) {
-  if (!text) return;
+const CLIPBOARD_TIMEOUT_MS = 2000;
+const OSC52_MAX_BYTES = 65536;
+
+// Copy `text` with the platform clipboard tool, falling back to an OSC 52
+// escape the terminal itself can honour. Every failure is silent: a missing
+// tool, a broken pipe or a tool that never exits must not crash or hang the
+// workspace on a headless Linux or SSH session.
+export function copyWorkspaceSelection(text, output = null, {
+  spawnFn = spawn,
+  platform = process.platform,
+  env = process.env,
+  timeoutMs = CLIPBOARD_TIMEOUT_MS,
+} = {}) {
+  if (!text) return Promise.resolve(false);
   const runPipe = (cmd, args = []) => new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(ok);
+    };
     try {
-      const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "ignore"] });
-      child.on("error", () => resolve(false));
-      child.on("close", (code) => resolve(code === 0));
+      const child = spawnFn(cmd, args, { stdio: ["pipe", "ignore", "ignore"] });
+      timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        done(false);
+      }, timeoutMs);
+      timer.unref?.();
+      child.on("error", () => done(false));
+      child.on("close", (code) => done(code === 0));
+      // EPIPE from a tool that exited early arrives here, not on the child.
+      child.stdin?.on?.("error", () => done(false));
       child.stdin.end(text);
     } catch {
-      resolve(false);
+      done(false);
     }
   });
-  if (process.platform === "darwin") {
-    void runPipe("pbcopy");
-    return;
-  }
-  if (process.platform === "win32") {
-    void runPipe("clip");
-    return;
-  }
-  void (async () => {
-    if (await runPipe("wl-copy")) return;
-    if (await runPipe("xclip", ["-selection", "clipboard"])) return;
-    if (await runPipe("xsel", ["--clipboard", "--input"])) return;
-    if (output?.write) {
-      const encoded = Buffer.from(text, "utf8").toString("base64");
-      output.write(`\x1b]52;c;${encoded}\x07`);
+  const osc52 = () => {
+    if (!output?.write || !output.isTTY || Buffer.byteLength(text, "utf8") > OSC52_MAX_BYTES) return false;
+    output.write(`\x1b]52;c;${Buffer.from(text, "utf8").toString("base64")}\x07`);
+    return true;
+  };
+  if (platform === "darwin") return runPipe("pbcopy");
+  if (platform === "win32") return runPipe("clip");
+  return (async () => {
+    // Without a display server the X and Wayland tools can only fail or hang.
+    if (env.WAYLAND_DISPLAY || env.DISPLAY) {
+      if (await runPipe("wl-copy")) return true;
+      if (await runPipe("xclip", ["-selection", "clipboard"])) return true;
+      if (await runPipe("xsel", ["--clipboard", "--input"])) return true;
     }
+    return osc52();
   })();
 }
 
@@ -195,7 +221,7 @@ export function handleWorkspaceMouseKeypress({ output, state, text, key, runtime
     selection.focus = point;
     selection.dragging = false;
     const copied = workspaceSelectionText(workspaceScreenCache.get(output)?.lines || [], selection);
-    copyWorkspaceSelection(copied, output);
+    void copyWorkspaceSelection(copied, output).catch(() => {});
     render?.(true);
   }
   return true;

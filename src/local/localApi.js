@@ -1003,7 +1003,9 @@ async function dispatch(ctx, req, res) {
         const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
         if (body.__error) return sendError(res, 400, body.__error);
         try {
-          return sendOk(res, { budgets: ctx.agentBudgetStore.setPolicies(body) });
+          const budgets = ctx.agentBudgetStore.setPolicies(body);
+          ctx.collaborationRuntime?.syncLocalBudgetRuns?.();
+          return sendOk(res, { budgets });
         } catch (error) {
           return sendError(res, 400, error.message || "invalid Agent budget policy");
         }

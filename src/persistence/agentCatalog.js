@@ -2012,10 +2012,13 @@ export class AgentCatalog {
   }
 
   deleteCollaborationRunRecords(runId, { conversationIds = [], sessionIds = [] } = {}) {
-    const cleanConvIds = [...new Set(conversationIds.map((v) => String(v || "").trim()).filter((v) => (
+    // Only collaboration-owned identities may be removed here; a regular
+    // single-Agent conversation or session must never match.
+    const collaborationOwned = (v) => (
       v.startsWith("collaboration:") || v.startsWith("collab-") || v.startsWith("remote-")
-    )))];
-    const cleanSessionIds = [...new Set(sessionIds.map((v) => String(v || "").trim()).filter(Boolean))];
+    );
+    const cleanConvIds = [...new Set(conversationIds.map((v) => String(v || "").trim()).filter(collaborationOwned))];
+    const cleanSessionIds = [...new Set(sessionIds.map((v) => String(v || "").trim()).filter(collaborationOwned))];
     const tx = this.db.transaction(() => {
       let deletedRuns = 0;
       let deletedConversations = 0;
