@@ -207,7 +207,7 @@ writeConfig({
   providers: baseConfig.providers,
   routes: {},
 });
-assert.equal(resolver()("originrouter-claude-model"), "claude-sonnet-5");
+assert.equal(resolver()("originrouter-claude-model"), "deepseek-v4.1-flash");
 // The model the session started on still wins over the device default: it is
 // what this session is demonstrably running.
 assert.equal(

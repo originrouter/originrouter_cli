@@ -351,13 +351,13 @@ test("the first operational CLI command writes bundled Cloud defaults once", asy
     const first = await runCli(home, ["route", "list"]);
     assert.equal(first.code, 0, first.stderr);
     const seeded = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
-    assert.equal(seeded.routes.claude.main.model, "claude-sonnet-5");
+    assert.equal(seeded.routes.claude.main.model, "deepseek-v4.1-flash");
     // The Haiku family is the device's cheap model, so it is written as its
     // own slot. The remaining auxiliary families start out inheriting the
     // primary model, so no other auxiliary slot is written at all.
-    assert.equal(seeded.routes.claude.haiku.model, "claude-haiku-4-5");
+    assert.equal(seeded.routes.claude.haiku.model, "deepseek-v4.1-flash");
     assert.equal(seeded.routes.claude.opus, undefined);
-    assert.equal(seeded.routes.codex.main.model, "gpt-5.6-sol");
+    assert.equal(seeded.routes.codex.main.model, "deepseek-v4.1-flash");
 
     seeded.routes.codex.main.model = "user-selected-model";
     writeFileSync(join(home, "config.json"), JSON.stringify(seeded));

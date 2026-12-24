@@ -20,17 +20,17 @@ import {
 import { accountStateDir, activateAccount } from "../src/persistence/accounts.js";
 
 const MODELS = [
-  { id: "claude-opus-5", name: "Claude Opus 5", origin: "Anthropic" },
-  { id: "claude-sonnet-5", name: "Claude Sonnet 5", origin: "Anthropic" },
-  { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", origin: "Anthropic" },
-  { id: "gpt-5.6-sol", name: "GPT 5.6 Sol", origin: "OpenAI" },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", origin: "Anthropic" },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", origin: "Anthropic" },
+  { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", origin: "Anthropic" },
+  { id: "gpt-6.2-sol", name: "GPT 6.2 Sol", origin: "OpenAI" },
 ];
 
 test("recommended Cloud setup chooses separate Claude and Codex defaults", () => {
   const selected = recommendedCloudRouteModels(MODELS);
-  assert.equal(selected.claudeMain.id, "claude-sonnet-5");
-  assert.equal(selected.claudeHaiku.id, "claude-haiku-4-5");
-  assert.equal(selected.codexMain.id, "gpt-5.6-sol");
+  assert.equal(selected.claudeMain.id, "claude-sonnet-5-5");
+  assert.equal(selected.claudeHaiku.id, "claude-haiku-5-5");
+  assert.equal(selected.codexMain.id, "gpt-6.2-sol");
 });
 
 test("recommended Cloud setup falls back within compatible model families", () => {
@@ -49,26 +49,21 @@ test("recommended Cloud setup falls back within compatible model families", () =
 // fallback both come up empty — the low tier is what is left, and it is the
 // right answer, because those are the models the account's requests run on.
 const LOW_TIER_MODELS = [
-  { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", origin: "Google" },
-  { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite", origin: "Google" },
   { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", origin: "DeepSeek" },
   { id: "GLM-5.3-flash", name: "GLM 5.3 Flash", origin: "Zhipu" },
   { id: "MiniMax-M3.1-Flash", name: "MiniMax M3.1 Flash", origin: "MiniMax" },
   { id: "gpt-6-luna", name: "GPT 6 Luna", origin: "OpenAI" },
   { id: "composer-2.5", name: "Composer 2.5", origin: "Cursor" },
+  { id: "grok-4.7", name: "Grok 4.7", origin: "xAI" },
 ];
 
 test("a low-tier catalogue resolves to the cheap models instead of failing", () => {
   const selected = recommendedCloudRouteModels(LOW_TIER_MODELS);
-  // DeepSeek heads the low tier, and a low-tier account has no Claude model
-  // to prefer over it.
+  // DeepSeek is the fallback in every preference list and heads the low tier,
+  // so a low-tier account resolves all three slots to it.
   assert.equal(selected.claudeMain.id, "deepseek-v4.1-flash");
-  // The Haiku slot is the cheap slot, so it inherits the cheap primary.
   assert.equal(selected.claudeHaiku.id, "deepseek-v4.1-flash");
-  // Codex has no `gpt-5.*` here, but `gpt-6-luna` is a `gpt-` model and runs
-  // on a low-tier account, so the family fallback finds it before the low
-  // tier does.
-  assert.equal(selected.codexMain.id, "gpt-6-luna");
+  assert.equal(selected.codexMain.id, "deepseek-v4.1-flash");
 });
 
 test("a low-tier catalogue with no Claude or Codex family still resolves", () => {
@@ -82,10 +77,10 @@ test("a low-tier catalogue with no Claude or Codex family still resolves", () =>
 test("a paid model beats the low tier on an account that has one", () => {
   const selected = recommendedCloudRouteModels([
     ...LOW_TIER_MODELS,
-    { id: "claude-sonnet-5", name: "Claude Sonnet 5", origin: "Anthropic" },
+    { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", origin: "Anthropic" },
   ]);
-  assert.equal(selected.claudeMain.id, "claude-sonnet-5");
-  assert.equal(selected.claudeHaiku.id, "claude-sonnet-5");
+  assert.equal(selected.claudeMain.id, "claude-sonnet-5-5");
+  assert.equal(selected.claudeHaiku.id, "deepseek-v4.1-flash");
 });
 
 test("model ids are matched without regard to case", () => {
@@ -107,11 +102,11 @@ test("applying recommended Cloud setup atomically configures every Agent slot", 
   // would make it cost the same.
   assert.deepEqual(result.config.routes, {
     claude: {
-      main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-      haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+      main: { provider: "originrouter-cloud", model: "claude-sonnet-5-5" },
+      haiku: { provider: "originrouter-cloud", model: "claude-haiku-5-5" },
     },
     codex: {
-      main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" },
+      main: { provider: "originrouter-cloud", model: "gpt-6.2-sol" },
     },
   });
 });
@@ -120,11 +115,11 @@ test("fresh CLI defaults are bundled exact Cloud route values", () => {
   const result = applyDefaultCloudRoutes();
   assert.deepEqual(result.config.routes, {
     claude: {
-      main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-      haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+      main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
+      haiku: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
     codex: {
-      main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" },
+      main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
   });
 });
@@ -137,7 +132,7 @@ test("default Cloud routes are seeded only while config.json is absent", async (
     writeConfigFn: (config) => { written = config; },
   });
   assert.equal(initial.status, "initialized");
-  assert.equal(written.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(written.routes.codex.main.model, "deepseek-v4.1-flash");
 
   let asked = false;
   const existing = await initializeDefaultCloudRoutes({
@@ -146,10 +141,10 @@ test("default Cloud routes are seeded only while config.json is absent", async (
     readConfigFn: () => ({
       routes: {
         claude: {
-          main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-          haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+          main: { provider: "originrouter-cloud", model: "claude-sonnet-5-5" },
+          haiku: { provider: "originrouter-cloud", model: "claude-haiku-5-5" },
         },
-        codex: { main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" } },
+        codex: { main: { provider: "originrouter-cloud", model: "gpt-6.2-sol" } },
       },
     }),
     hasCredentialFn: () => ({ accessToken: "a-token" }),
@@ -177,7 +172,7 @@ test("a fresh install is seeded with the models its account may run", async () =
       haiku: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
     codex: {
-      main: { provider: "originrouter-cloud", model: "gpt-6-luna" },
+      main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
   });
   assert.equal(written.providers["originrouter-cloud"].model, "deepseek-v4.1-flash");
@@ -194,7 +189,7 @@ test("before login a fresh install is seeded with the bundled profile", async ()
     writeConfigFn: (config) => { written = config; },
   });
   assert.equal(asked, false);
-  assert.equal(written.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(written.routes.codex.main.model, "deepseek-v4.1-flash");
 });
 
 test("a catalogue that cannot be reached still leaves the agent a model", async () => {
@@ -210,7 +205,7 @@ test("a catalogue that cannot be reached still leaves the agent a model", async 
   // profile is a better answer than none, and the next `agent setup` fixes
   // it with the catalogue in hand.
   assert.equal(result.status, "initialized");
-  assert.equal(written.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(written.routes.codex.main.model, "deepseek-v4.1-flash");
 });
 
 test("default Cloud routes preserve an existing active-account config", async (t) => {
@@ -249,11 +244,11 @@ test("the device default is carried over to an agent with no route", () => {
   assert.equal(result.changed, true);
   assert.deepEqual(result.config.routes, {
     claude: {
-      main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-      haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+      main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
+      haiku: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
     codex: {
-      main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" },
+      main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
     },
   });
   assert.equal(result.config.providers["originrouter-cloud"].type, "originrouter");
@@ -282,7 +277,7 @@ test("a route the person set is never touched by the carry-over", () => {
     model: "qwen3-coder",
   });
   // The agent that has no route at all still gets the default.
-  assert.equal(result.config.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(result.config.routes.codex.main.model, "deepseek-v4.1-flash");
 });
 
 test("a device that asked for the native environment keeps that answer", () => {
@@ -313,9 +308,9 @@ test("an upgraded device gets the default the alias map needs", async () => {
     writeConfigFn: (config) => { written = config; },
   });
   assert.equal(result.status, "carried");
-  assert.equal(written.routes.claude.main.model, "claude-sonnet-5");
-  assert.equal(written.routes.claude.haiku.model, "claude-haiku-4-5");
-  assert.equal(written.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(written.routes.claude.main.model, "deepseek-v4.1-flash");
+  assert.equal(written.routes.claude.haiku.model, "deepseek-v4.1-flash");
+  assert.equal(written.routes.codex.main.model, "deepseek-v4.1-flash");
 });
 
 test("an upgraded low-tier device is carried over to models it can run", async () => {
@@ -426,7 +421,7 @@ test("interactive login defaults to Cloud only when no routes exist", async () =
   });
   assert.equal(defaultYes, true);
   assert.equal(result.status, "configured");
-  assert.equal(written.routes.codex.main.model, "gpt-5.6-sol");
+  assert.equal(written.routes.codex.main.model, "gpt-6.2-sol");
 });
 
 test("interactive login protects existing private routes by default", async () => {
@@ -487,7 +482,7 @@ test("a cloud route whose model the catalogue no longer serves is reported with 
     },
     routes: {
       claude: {
-        main: { provider: "originrouter-cloud", model: "CLAUDE-SONNET-5" },
+        main: { provider: "originrouter-cloud", model: "CLAUDE-SONNET-5-5" },
         haiku: { provider: "originrouter-cloud", model: "claude-haiku-retired" },
         opus: { provider: "local", model: "not-in-the-catalogue" },
       },
@@ -496,8 +491,8 @@ test("a cloud route whose model the catalogue no longer serves is reported with 
   };
   assert.deepEqual(staleCloudRoutes(config, MODELS), [
     // Matched without regard to case, as the server matches it.
-    { agent: "claude", slot: "haiku", model: "claude-haiku-retired", replacement: "claude-haiku-4-5" },
-    { agent: "codex", slot: "main", model: "gpt-retired", replacement: "gpt-5.6-sol" },
+    { agent: "claude", slot: "haiku", model: "claude-haiku-retired", replacement: "claude-haiku-5-5" },
+    { agent: "codex", slot: "main", model: "gpt-retired", replacement: "gpt-6.2-sol" },
   ]);
 });
 

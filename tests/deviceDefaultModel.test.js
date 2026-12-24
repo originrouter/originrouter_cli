@@ -45,32 +45,32 @@ function writeConfig(config) {
 // --- the profile -------------------------------------------------------
 
 assert.deepEqual(defaultRouteSlots("claude"), {
-  main: "claude-sonnet-5",
-  haiku: "claude-haiku-4-5",
+  main: "deepseek-v4.1-flash",
+  haiku: "deepseek-v4.1-flash",
 });
-assert.deepEqual(defaultRouteSlots("codex"), { main: "gpt-5.6-sol" });
+assert.deepEqual(defaultRouteSlots("codex"), { main: "deepseek-v4.1-flash" });
 
 // A family the profile does not pin inherits the primary model, so its
 // default is the primary default.
-assert.equal(defaultModelForSlot("claude", "main"), "claude-sonnet-5");
-assert.equal(defaultModelForSlot("claude", "haiku"), "claude-haiku-4-5");
-assert.equal(defaultModelForSlot("claude", "opus"), "claude-sonnet-5");
-assert.equal(defaultModelForSlot("claude", "sonnet"), "claude-sonnet-5");
-assert.equal(defaultModelForSlot("claude", "fable"), "claude-sonnet-5");
-assert.equal(defaultModelForSlot("codex", "main"), "gpt-5.6-sol");
+assert.equal(defaultModelForSlot("claude", "main"), "deepseek-v4.1-flash");
+assert.equal(defaultModelForSlot("claude", "haiku"), "deepseek-v4.1-flash");
+assert.equal(defaultModelForSlot("claude", "opus"), "deepseek-v4.1-flash");
+assert.equal(defaultModelForSlot("claude", "sonnet"), "deepseek-v4.1-flash");
+assert.equal(defaultModelForSlot("claude", "fable"), "deepseek-v4.1-flash");
+assert.equal(defaultModelForSlot("codex", "main"), "deepseek-v4.1-flash");
 assert.equal(defaultModelForSlot("codex", "haiku"), null);
 
 // The bundled values are the ones the device default is made of.
-assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.claudeMain, "claude-sonnet-5");
-assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.claudeHaiku, "claude-haiku-4-5");
-assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.codexMain, "gpt-5.6-sol");
+assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.claudeMain, "deepseek-v4.1-flash");
+assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.claudeHaiku, "deepseek-v4.1-flash");
+assert.equal(DEFAULT_CLOUD_ROUTE_MODELS.codexMain, "deepseek-v4.1-flash");
 
 // --- the default reaches the device ------------------------------------
 
 const seeded = applyDefaultCloudRoutes().config;
-assert.equal(seeded.routes.claude.main.model, "claude-sonnet-5");
-assert.equal(seeded.routes.claude.haiku.model, "claude-haiku-4-5");
-assert.equal(seeded.routes.codex.main.model, "gpt-5.6-sol");
+assert.equal(seeded.routes.claude.main.model, "deepseek-v4.1-flash");
+assert.equal(seeded.routes.claude.haiku.model, "deepseek-v4.1-flash");
+assert.equal(seeded.routes.codex.main.model, "deepseek-v4.1-flash");
 
 // --- the map's initial value is the device default ---------------------
 
@@ -80,10 +80,10 @@ const resolve = createAgentModelResolver({
   agents: ["claude", "codex"],
   stateDir,
 });
-assert.equal(resolve("originrouter-claude-model"), "claude-sonnet-5");
-assert.equal(resolve("originrouter-claude-haiku"), "claude-haiku-4-5");
-assert.equal(resolve("originrouter-claude-opus"), "claude-sonnet-5");
-assert.equal(resolve("originrouter-codex-model"), "gpt-5.6-sol");
+assert.equal(resolve("originrouter-claude-model"), "deepseek-v4.1-flash");
+assert.equal(resolve("originrouter-claude-haiku"), "deepseek-v4.1-flash");
+assert.equal(resolve("originrouter-claude-opus"), "deepseek-v4.1-flash");
+assert.equal(resolve("originrouter-codex-model"), "deepseek-v4.1-flash");
 
 // --- and a session's own choice replaces it ----------------------------
 
@@ -99,15 +99,15 @@ const forA = createAgentModelResolver({
 });
 assert.equal(forA("originrouter-claude-model"), "claude-opus-5");
 // The device's other sessions are untouched: the change is the session's.
-assert.equal(resolve("originrouter-claude-model"), "claude-sonnet-5");
+assert.equal(resolve("originrouter-claude-model"), "deepseek-v4.1-flash");
 
 // --- a device with no route is given the default -----------------------
 
 const carried = carryOverDefaultRoutes({ providers: {} }, { hasCredential: true });
 assert.equal(carried.changed, true);
-assert.equal(carried.config.routes.claude.main.model, "claude-sonnet-5");
-assert.equal(carried.config.routes.claude.haiku.model, "claude-haiku-4-5");
-assert.equal(carried.config.routes.codex.main.model, "gpt-5.6-sol");
+assert.equal(carried.config.routes.claude.main.model, "deepseek-v4.1-flash");
+assert.equal(carried.config.routes.claude.haiku.model, "deepseek-v4.1-flash");
+assert.equal(carried.config.routes.codex.main.model, "deepseek-v4.1-flash");
 
 // The map now has an initial value on a device that had none.
 writeConfig(carried.config);
@@ -116,7 +116,7 @@ const afterCarry = createAgentModelResolver({
   agents: ["claude", "codex"],
   stateDir,
 });
-assert.equal(afterCarry("originrouter-claude-model"), "claude-sonnet-5");
-assert.equal(afterCarry("originrouter-codex-model"), "gpt-5.6-sol");
+assert.equal(afterCarry("originrouter-claude-model"), "deepseek-v4.1-flash");
+assert.equal(afterCarry("originrouter-codex-model"), "deepseek-v4.1-flash");
 
 rmSync(stateDir, { recursive: true, force: true });

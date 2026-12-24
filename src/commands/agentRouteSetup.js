@@ -41,21 +41,16 @@ export { DEFAULT_CLOUD_ROUTE_MODELS };
 // back to a compatible family when a recommendation has been retired.
 export const RECOMMENDED_CLOUD_MODELS = Object.freeze({
   claudeMain: Object.freeze([
-    "claude-sonnet-5",
-    "claude-sonnet-4-6",
-    "claude-sonnet-4-5",
-    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "deepseek-v4.1-flash",
   ]),
   claudeHaiku: Object.freeze([
-    "claude-haiku-4-5",
-    "claude-sonnet-4-6",
-    "claude-sonnet-4-5",
+    "claude-haiku-5-5",
+    "deepseek-v4.1-flash",
   ]),
   codexMain: Object.freeze([
-    "gpt-5.6-sol",
-    "gpt-5.3-codex",
-    "gpt-5.4",
-    "gpt-5.4-2026-03-05",
+    "gpt-6.2-sol",
+    "deepseek-v4.1-flash",
   ]),
 });
 
@@ -74,10 +69,17 @@ export const LOW_TIER_CLOUD_MODELS = Object.freeze([
   "deepseek-v4.1-flash",
   "MiniMax-M3.1-Flash",
   "gpt-6-luna",
-  "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
-  "glm-5.3-flash",
+  "GLM-5.3-flash",
   "composer-2.5",
+  "grok-4.7",
+  "grok-4.6",
+  "grok-4.5",
+  "deepseek-v4.1-flash-free",
+  "minimax-m3.1-flash-free",
+  "composer-2.5-free",
+  "grok-4.7-free",
+  "grok-4.6-free",
+  "grok-4.5-free",
 ]);
 
 // The models are matched without regard to case.

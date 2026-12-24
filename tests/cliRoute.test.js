@@ -59,8 +59,7 @@ try {
   // ---- 2. fresh CLI state has bundled Cloud routes ----
   {
     const r = await runCli(["route", "list"], { env });
-    assert.match(r.stdout, /originrouter-cloud \/ claude-sonnet-5/);
-    assert.match(r.stdout, /originrouter-cloud \/ gpt-5.6-sol/);
+    assert.match(r.stdout, /originrouter-cloud \/ deepseek-v4\.1-flash/);
   }
 
   // ---- 3. atomic Claude profile set ----
@@ -238,7 +237,7 @@ try {
     assert.match(r.stdout, /cleared routes\.claude\.main/);
     const cfg = readConfig(home);
     assert.deepEqual(cfg.routes, {
-      codex: { main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" } },
+      codex: { main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" } },
     });
     assert.equal(cfg.providers.moonshot, undefined);
   }
@@ -251,7 +250,7 @@ try {
     assert.match(r.stdout, /cleared routes\.claude\.main/);
     const cfg = readConfig(home);
     assert.deepEqual(cfg.routes, {
-      codex: { main: { provider: "originrouter-cloud", model: "gpt-5.6-sol" } },
+      codex: { main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" } },
     }, "the bundled Codex route remains after the Claude profile is cleared");
     assert.equal(cfg.providers.deepseek, undefined);
   }
@@ -329,8 +328,8 @@ try {
     const cfg = readConfig(home);
     assert.deepEqual(cfg.routes, {
       claude: {
-        main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-        haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+        main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
+        haiku: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
       },
     });
   }
@@ -344,8 +343,8 @@ try {
     const cfg = readConfig(home);
     assert.deepEqual(cfg.routes, {
       claude: {
-        main: { provider: "originrouter-cloud", model: "claude-sonnet-5" },
-        haiku: { provider: "originrouter-cloud", model: "claude-haiku-4-5" },
+        main: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
+        haiku: { provider: "originrouter-cloud", model: "deepseek-v4.1-flash" },
       },
     });
     assert.equal(cfg.providers.openai_codex, undefined);

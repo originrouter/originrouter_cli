@@ -16,9 +16,9 @@ import { ROUTE_DEFS } from "./routes.js";
 // lists in `commands/agentRouteSetup.js` are the catalogue-aware preferences
 // an explicit `agent setup --cloud` adapts to; these are the bundled values.
 export const DEFAULT_CLOUD_ROUTE_MODELS = Object.freeze({
-  claudeMain: "claude-sonnet-5",
-  claudeHaiku: "claude-haiku-4-5",
-  codexMain: "gpt-5.6-sol",
+  claudeMain: "deepseek-v4.1-flash",
+  claudeHaiku: "deepseek-v4.1-flash",
+  codexMain: "deepseek-v4.1-flash",
 });
 
 /**
