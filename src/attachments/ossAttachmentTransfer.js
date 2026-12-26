@@ -194,4 +194,14 @@ export class AttachmentRelayTransfers {
     const { oss, encoding } = await transfer;
     return this.store.updateOssMeta(conversationKey, attachmentId, oss, encoding).ref;
   }
+
+  async fetchWorkspaceFile(conversationKey, cwd, filePath, sessionId) {
+    const staged = this.store.stageWorkspaceFile({ conversationKey, filePath, cwd });
+    const attachment = await this.fetch(conversationKey, staged.item.ref.attachmentId, sessionId);
+    return {
+      attachment,
+      relativePath: staged.relativePath,
+      mtimeMs: staged.mtimeMs,
+    };
+  }
 }

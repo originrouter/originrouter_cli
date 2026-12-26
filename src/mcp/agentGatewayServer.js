@@ -13,15 +13,32 @@ import { optionValue } from "../commands/shared/cliArgs.js";
 // How the device tools are meant to be used, across calls. MCP clients do not
 // have to show this to the model, so the same guidance also lives in the
 // descriptions of the tools themselves.
-const DEVICE_TOOL_INSTRUCTIONS = [
+const REMOTE_ENV_INSTRUCTIONS = [
   "For work on a remote SSH host, prefer the OriginRouter remote_env_* tools when they are available and match the user's intent.",
   "First call remote_env_list and identify the intended configured host; use its returned id, not its display name, with remote_env_open.",
   "If no host matches or the target is ambiguous, ask the user instead of guessing. The user configures hosts and credentials in OriginRouter; never request saved passwords or private keys from these tools.",
   "Reuse the returned handle for commands in this Agent session, then close it when the remote work is complete. The tools follow the current permission and approval settings.",
   "Commands use the session directory, but shell state such as cd and exported variables does not persist between commands. Use remote_env_chdir to change the session directory.",
   "For long commands use runInBackground and read their output with remote_env_job_read. If a command's outcome is unknown after interruption, timeout, or disconnection, do not replay it; inspect the host independently before closing the affected session or opening another.",
-  "If these tools cannot support the requested operation, explain the limitation and follow the user's instructions and existing approval policy for any alternative.",
+];
+
+const DRIVE_TOOL_INSTRUCTIONS = [
+  "Use drive_* tools only for account-level Cloud Drive operations: reading or downloading files the user stored in Cloud Drive, or saving/exporting deliverables for cross-device access, offline retention, or reuse across conversations.",
+  "OriginRouter already previews local workspace files directly in the user's App while this CLI is online, so do not upload ordinary workspace edits, intermediate drafts, or local files just to show them unless the user asks to save, export, or transfer them to Cloud Drive.",
+  "After drive_upload succeeds, include the returned app_uri (originrouter://drive/file/{id}) in your reply.",
+  "Never upload secrets, credentials, or private keys.",
 ].join(" ");
+
+function buildDeviceToolInstructions(groups) {
+  const parts = [];
+  if (groups.has("remote_env")) parts.push(...REMOTE_ENV_INSTRUCTIONS);
+  if (groups.has("drive")) parts.push(DRIVE_TOOL_INSTRUCTIONS);
+  if (!parts.length) return undefined;
+  parts.push(
+    "If these tools cannot support the requested operation, explain the limitation and follow the user's instructions and existing approval policy for any alternative.",
+  );
+  return parts.join(" ");
+}
 
 function localApi() {
   const stateDir = ensureStateDir();
@@ -82,16 +99,17 @@ export async function runAgentGatewayMcpServer(args = process.argv.slice(2)) {
   const sessionId = String(optionValue(args, "--originrouter-session") || "").trim();
   const selected = optionValue(args, "--device-tool-groups");
   const deviceTools = args.includes("--device-tools") || selected != null;
-  const groups = new Set((selected ?? "remote_env,scheduled").split(","));
-  if (deviceTools && (!groups.size || [...groups].some((group) => !["remote_env", "scheduled"].includes(group)))) {
+  const groups = new Set((selected ?? "remote_env,scheduled,drive").split(",").filter(Boolean));
+  if (deviceTools && (!groups.size || [...groups].some((group) => !["remote_env", "scheduled", "drive"].includes(group)))) {
     throw new Error("Invalid device tool groups");
   }
   if (!sessionId) throw new Error("--originrouter-session is required");
 
+  const instructions = deviceTools ? buildDeviceToolInstructions(groups) : undefined;
   const server = new McpServer({
     name: "originrouter-agent-gateway",
     version: "0.1.0",
-  }, deviceTools && groups.has("remote_env") ? {instructions: DEVICE_TOOL_INSTRUCTIONS} : undefined);
+  }, instructions ? { instructions } : undefined);
 
   if (!deviceTools) {
   server.registerTool("list_participants", {
@@ -179,7 +197,7 @@ export async function runAgentGatewayMcpServer(args = process.argv.slice(2)) {
       deviceTool("scheduled_list", "List scheduled Agent tasks on this CLI device. Existing permission rules apply.", {}, "scheduled.list");
       deviceTool("scheduled_history", "Read recent executions of an Agent schedule on this device.", {taskId:id.optional()}, "scheduled.history");
       deviceTool("scheduled_save", "Create or update a scheduled Agent task on this CLI device. Scheduled launches follow the specified permission profile; this operation is reviewed under the current session's permissions. AI approval requires a user-selected template in the App and cannot be configured with this tool. Times require explicit UTC offsets; weekly times use the given IANA timezone.", {
-        task:z.object({id:id.optional(), name:z.string().min(1).max(120), enabled:z.boolean().optional(), schedule,
+        task:z.object({id:id.optional(), name:z.string().min(1).max(120), enabled:z.boolean().optional(), archiveOutputToDrive:z.boolean().optional(), schedule,
           launch:z.object({agentType:z.enum(["claude","codex"]),workspaceId:id,initialMessage:z.string().min(1).max(8192),
             permissionProfile:z.enum(["manual","guarded","unrestricted"]).optional(),provider:id.optional(),model:id.optional()}).strict(),
         }).strict(), baseRevision:z.number().int().min(0).optional(),
@@ -203,6 +221,39 @@ export async function runAgentGatewayMcpServer(args = process.argv.slice(2)) {
       }, "remote.job_kill");
       deviceTool("remote_env_chdir", "Change the working directory for later commands in this logical SSH session; path must be absolute. A cd inside remote_env_exec changes only that command's shell and does not update the session directory.", {handle,path:z.string().min(1).max(4096).describe("Absolute remote directory for later commands in this session.")}, "remote.chdir");
       deviceTool("remote_env_close", "Close this logical SSH session when finished. Other sessions may continue to use the underlying connection. Device settings determine whether closing requests termination of remote processes. Closing or a lost close receipt does not prove every remote process stopped; inspect the host independently if an outcome is unknown.", {handle}, "remote.close");
+    }
+    if (groups.has("drive")) {
+      deviceTool("drive_list", "List folders and files in the user's account-level Cloud Drive. Use folderId to browse a directory or view ('all', 'recent', 'auto_output', 'expiring') for filtered views.", {
+        folderId: id.optional().describe("Folder ID to open; omit for root directory."),
+        view: z.enum(["all", "recent", "auto_output", "expiring"]).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      }, "drive.list");
+      deviceTool("drive_search", "Search files across the user's Cloud Drive by filename or extension.", {
+        query: z.string().min(1).max(120),
+        limit: z.number().int().min(1).max(100).optional(),
+      }, "drive.search");
+      deviceTool("drive_read", "Read the text/code/markdown preview of a Cloud Drive file by fileId.", {
+        fileId: id,
+        maxBytes: z.number().int().min(1024).max(262144).optional(),
+      }, "drive.read");
+      deviceTool("drive_upload", "Upload a local file to the user's persistent account-level Cloud Drive for cross-device access, offline retention, or reuse in other chats. Use only when the user asks to save, export, or send a file to Cloud Drive or another device, or when persistent cloud storage is explicitly needed. Do NOT use for routine local code edits, temporary files, or ordinary workspace previews. Include the returned app_uri in your reply; sensitive credential/secret files are blocked.", {
+        localPath: z.string().min(1).max(4096),
+        folderId: id.optional(),
+        name: z.string().min(1).max(255).optional(),
+        retentionPolicy: z.enum(["temp_30d", "temp_90d", "permanent"]).optional(),
+        replaceFileId: id.optional().describe("Optional existing Cloud Drive file id to overwrite in place when updating a file already stored in Cloud Drive, avoiding duplicates."),
+      }, "drive.upload");
+      deviceTool("drive_download", "Download a Cloud Drive file by fileId to a local path in the workspace.", {
+        fileId: id,
+        targetPath: z.string().min(1).max(4096),
+      }, "drive.download");
+      deviceTool("drive_mkdir", "Create a new folder in the user's Cloud Drive.", {
+        name: z.string().min(1).max(191),
+        parentId: id.optional(),
+      }, "drive.mkdir");
+      deviceTool("drive_delete", "Move a Cloud Drive file to trash (recoverable in the App).", {
+        fileId: id,
+      }, "drive.delete");
     }
   }
 

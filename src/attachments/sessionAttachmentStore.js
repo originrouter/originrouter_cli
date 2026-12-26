@@ -44,6 +44,66 @@ function insideRealDirectory(directory, file) {
   try { return isWithin(realpathSync(directory), file); } catch { return false; }
 }
 
+const WORKSPACE_FILE_MIME_BY_EXT = {
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.css': 'text/css',
+  '.json': 'application/json',
+  '.jsonl': 'application/json',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.xml': 'application/xml',
+  '.toml': 'text/plain',
+  '.txt': 'text/plain',
+  '.log': 'text/plain',
+  '.pdf': 'application/pdf',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.cjs': 'text/javascript',
+  '.jsx': 'text/javascript',
+  '.ts': 'text/plain',
+  '.tsx': 'text/plain',
+  '.py': 'text/x-python',
+  '.dart': 'text/plain',
+  '.go': 'text/plain',
+  '.rs': 'text/plain',
+  '.java': 'text/plain',
+  '.kt': 'text/plain',
+  '.swift': 'text/plain',
+  '.sql': 'text/plain',
+  '.sh': 'text/plain',
+  '.bash': 'text/plain',
+  '.zsh': 'text/plain',
+  '.c': 'text/plain',
+  '.h': 'text/plain',
+  '.cpp': 'text/plain',
+  '.hpp': 'text/plain',
+  '.rb': 'text/plain',
+  '.php': 'text/plain',
+};
+
+export function resolveWorkspaceFileMime(filePath) {
+  return WORKSPACE_FILE_MIME_BY_EXT[extname(String(filePath || '')).toLowerCase()] || 'application/octet-stream';
+}
+
+function isPlausibleSvgBytes(header) {
+  if (!Buffer.isBuffer(header) || header.length < 5) return false;
+  const sample = header.subarray(0, Math.min(header.length, 8192)).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (!/^(?:<\?xml\b|<!--|<!doctype\s+svg\b|<svg\b)/i.test(sample)) return false;
+  return /<svg[\s>]/i.test(sample);
+}
+
 function resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNativeDir } = {}) {
   if (typeof filePath !== 'string' || !filePath || /[\u0000-\u001f\u007f]/u.test(filePath)) return null;
   try {
@@ -57,7 +117,7 @@ function resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNati
     if (components.some(part => ['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.git', '.gemini', '.claude', '.codex',
       '.originrouter', '.docker', '.pki', '.password-store', 'keychains'].includes(part))
         && !inSession && !inNative) return null;
-    if (/^(?:\.env(?:\.|$)|\.npmrc$|\.netrc$|id_(?:rsa|ed25519|ecdsa)(?:\.|$))/i.test(basename(path))) return null;
+    if (/^(?:\.env(?:\.|$)|.*\.env$|\.envrc$|\.npmrc$|\.netrc$|\.pypirc$|\.git-credentials$|\.pgpass$|\.my\.cnf$|\.htpasswd$|\.yarnrc\.yml$|id_(?:rsa|dsa|ed25519|ecdsa)(?:\.|$)|.*\.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|ovpn)$)/i.test(basename(path))) return null;
     const stat = statSync(path);
     return stat.isFile() && stat.size <= MAX_ATTACHMENT_BYTES ? { path, stat, inSession } : null;
   } catch { return null; }
@@ -96,7 +156,10 @@ function safeRmSync(target, { recursive = false } = {}) {
 
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 const manifestCacheLimit = 32;
-const sourceKey = ({ path, mtimeMs, size }) => `${path}\0${mtimeMs}\0${size}`;
+const sourceKey = ({ path, ino = 0, ctimeMs = 0, mtimeMs, size }) =>
+  `${path}\0${ino}\0${ctimeMs}\0${mtimeMs}\0${size}`;
+const ALWAYS_REHASH_WORKSPACE_BYTES = 1024 * 1024;
+const MAX_RETAINED_ARTIFACT_REVISIONS_PER_FILE = 2;
 
 export class SessionAttachmentStore {
   #manifestCache = new Map();
@@ -113,6 +176,7 @@ export class SessionAttachmentStore {
 
   ensureSessionDir(conversationKey) {
     privateDirectory(this.root);
+    try { this.root = realpathSync(this.root); } catch {}
     const dir = this.sessionDir(conversationKey);
     privateDirectory(dir);
     return dir;
@@ -191,25 +255,35 @@ export class SessionAttachmentStore {
     if (!ATTACHMENT_ID.test(attachmentId)) throw new Error('invalid_attachment_id');
     const name = sanitizeAttachmentName(options.name);
     const image = probeImageDimensions(bytes.header);
-    const mime = image?.mime || (ATTACHMENT_MIME.test(options.mime) && !/^image\//i.test(options.mime)
-      ? options.mime.toLowerCase() : 'application/octet-stream');
+    const allowSvg = options.source === 'artifact' && options.mime === 'image/svg+xml' && isPlausibleSvgBytes(bytes.header);
+    const mime = image?.mime || (allowSvg
+      ? 'image/svg+xml'
+      : (ATTACHMENT_MIME.test(options.mime) && !/^image\//i.test(options.mime)
+        ? options.mime.toLowerCase() : 'application/octet-stream'));
     const localPath = join(dir, `${attachmentId}_${name}`);
+    const normalizedSource = options.source === 'artifact'
+      ? 'artifact'
+      : (options.source === 'tui' ? 'tui' : 'app');
     const ref = {
-      version: 1, attachmentId, kind: image ? 'image' : 'file', name, mime,
+      version: 1, attachmentId, kind: (image || allowSvg) ? 'image' : 'file', name, mime,
       size: bytes.size, sha256: bytes.hash, ...(image ? { width: image.width, height: image.height } : {}),
-      source: options.source === 'tui' ? 'tui' : 'app',
+      source: normalizedSource,
       messageId: options.messageId ?? null,
       createdAt: new Date().toISOString(), encoding: options.encoding || 'raw',
-      previewDataUrl: image && options.source === 'tui' && bytes.size <= MAX_PREVIEW_BYTES
+      previewDataUrl: image && normalizedSource === 'tui' && bytes.size <= MAX_PREVIEW_BYTES
         ? `data:${mime};base64,${bytes.header.toString('base64')}` : null,
-      transport: options.oss ? 'oss-e2ee' : options.source === 'tui' ? 'lazy' : 'local',
+      transport: options.oss ? 'oss-e2ee' : normalizedSource !== 'app' ? 'lazy' : 'local',
       oss: options.oss || null,
     };
     return this.#update(dir, entries => {
       const existing = entries[attachmentId];
       if (existing && existing.ref.sha256 !== ref.sha256) throw new Error('attachment_id_conflict');
       const source = options.sourceFile;
-      if (existing) return source ? entries[attachmentId] = { ...existing, source } : existing;
+      if (existing) {
+        let onDisk = false;
+        try { onDisk = lstatSync(existing.localPath).isFile(); } catch {}
+        if (onDisk) return source ? entries[attachmentId] = { ...existing, source } : existing;
+      }
       const item = { ref, localPath, ...(source ? { source } : {}) };
       try {
         commit(localPath);
@@ -306,6 +380,99 @@ export class SessionAttachmentStore {
       attachmentId: `att_${sha256(`${messageId || ''}\0${hash}`).slice(0, 32)}`,
     }, { header: bytes, size: bytes.length, hash },
     target => writeFileSync(target, bytes, { flag: 'wx', mode }));
+  }
+
+  /**
+   * Stages the current disk contents of a controlled file inside [cwd] for
+   * on-demand Native Remote Artifact inspection.
+   *
+   * Unlike [registerLocalFile], staged artifacts use `source: 'artifact'` and
+   * `messageId: null` so they never pollute user chat attachments, preserve
+   * SVG MIME types when content is verified XML/SVG, and automatically create
+   * a fresh revision whenever the underlying file's mtime/size changes.
+   */
+  stageWorkspaceFile({ conversationKey, filePath, cwd }) {
+    if (typeof cwd !== 'string' || !cwd.trim() || typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4096) {
+      throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+    }
+    const sessionDir = this.sessionDir(conversationKey);
+    const file = resolveControlledWorkspaceFile(filePath, { cwd, sessionDir });
+    if (!file || file.inSession) {
+      throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+    }
+    const { path, stat } = file;
+    const realCwd = realpathSync(cwd);
+    const relativePath = relative(realCwd, path).split(sep).join('/');
+    const manifest = this.#read(sessionDir);
+    // For files <= 1 MB, always read & re-hash so same-ms / same-length edits
+    // (such as changing a hex color in an SVG) never serve stale cached bytes.
+    const existing = stat.size > ALWAYS_REHASH_WORKSPACE_BYTES
+      ? manifest?.bySource.get(sourceKey({
+        path, ino: stat.ino, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs, size: stat.size,
+      }))
+      : null;
+    if (existing && existing.ref.source === 'artifact') {
+      try {
+        if (lstatSync(existing.localPath).isFile()) {
+          return { item: existing, relativePath, mtimeMs: Math.round(stat.mtimeMs) };
+        }
+      } catch {}
+    }
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+    let bytes;
+    let sourceFile;
+    let mtimeMs = stat.mtimeMs;
+    try {
+      const before = fstatSync(fd);
+      if (!before.isFile() || before.size > MAX_ATTACHMENT_BYTES) {
+        throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+      }
+      bytes = readFileSync(fd);
+      const after = fstatSync(fd);
+      if (bytes.length > MAX_ATTACHMENT_BYTES) {
+        throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+      }
+      mtimeMs = after.mtimeMs;
+      if (before.mtimeMs === after.mtimeMs && before.size === after.size && after.size === bytes.length) {
+        sourceFile = { path, ino: after.ino, ctimeMs: after.ctimeMs, mtimeMs: after.mtimeMs, size: after.size };
+      }
+    } finally { closeSync(fd); }
+    const hash = sha256(bytes);
+    const dir = this.ensureSessionDir(conversationKey);
+    const mode = process.platform === 'win32' ? 0o600 : 0o400;
+    const item = this.#stage(dir, {
+      source: 'artifact',
+      sourceFile,
+      messageId: null,
+      name: basename(path),
+      mime: resolveWorkspaceFileMime(path),
+      attachmentId: `att_ws_${sha256(`${relativePath}\0${hash}`).slice(0, 28)}`,
+    }, { header: bytes, size: bytes.length, hash },
+    target => writeFileSync(target, bytes, { flag: 'wx', mode }));
+    this.#pruneOldArtifactRevisions(dir, path, item.ref.attachmentId);
+    return { item, relativePath, mtimeMs: Math.round(mtimeMs) };
+  }
+
+  #pruneOldArtifactRevisions(dir, sourcePath, keepAttachmentId) {
+    try {
+      const manifest = this.#read(dir);
+      if (!manifest) return;
+      const sameFile = Object.values(manifest.entries)
+        .filter(entry => entry.ref.source === 'artifact' && entry.source?.path === sourcePath)
+        .sort((a, b) => Date.parse(b.ref.createdAt || '') - Date.parse(a.ref.createdAt || ''));
+      if (sameFile.length <= MAX_RETAINED_ARTIFACT_REVISIONS_PER_FILE) return;
+      const toRemove = sameFile
+        .slice(MAX_RETAINED_ARTIFACT_REVISIONS_PER_FILE)
+        .filter(entry => entry.ref.attachmentId !== keepAttachmentId);
+      if (!toRemove.length) return;
+      const removeIds = new Set(toRemove.map(entry => entry.ref.attachmentId));
+      this.#update(dir, entries => {
+        for (const id of removeIds) delete entries[id];
+      });
+      for (const entry of toRemove) {
+        try { safeRmSync(entry.localPath); } catch {}
+      }
+    } catch {}
   }
 
   listAttachments(conversationKey) {

@@ -1536,6 +1536,9 @@ function toolAtoms(request, context) {
     "originrouter.scheduled.list",
     "originrouter.scheduled.history",
     "originrouter.remote.job_read",
+    "originrouter.drive.list",
+    "originrouter.drive.search",
+    "originrouter.drive.read",
     "mcp__originrouter__list_participants",
     "mcp__originrouter__get_task_result",
   ].includes(rawTool)) {

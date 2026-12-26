@@ -15,7 +15,7 @@ export function agentGatewayMcpConfig(sessionId, {deviceTools = false, deviceToo
       "--originrouter-session",
       value,
       ...(deviceTools ? ["--device-tools"] : []),
-      ...(deviceTools && deviceToolGroups && deviceToolGroups.join(",") !== "remote_env,scheduled"
+      ...(deviceTools && deviceToolGroups && deviceToolGroups.join(",") !== "remote_env,scheduled,drive"
         ? [`--device-tool-groups=${deviceToolGroups.join(",")}`] : []),
     ],
   };

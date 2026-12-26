@@ -178,12 +178,12 @@ export class ScheduledTaskStore {
     return row ? this.updateExecution(row.id, status, detail, {from:allowed}) : false;
   }
   activeExecutionForSession(sessionId) {
-    return this.database().prepare(`SELECT id, status, detail FROM executions
+    return this.database().prepare(`SELECT id, task_id AS taskId, session_id AS sessionId, status, detail FROM executions
       WHERE session_id=? AND status IN (${ACTIVE.map(() => '?').join(',')})
       ORDER BY created_ms DESC, rowid DESC LIMIT 1`).get(sessionId, ...ACTIVE) || null;
   }
   settlingExecutions() {
-    return this.database().prepare("SELECT id, session_id AS sessionId, detail, updated_ms AS updatedMs FROM executions WHERE status='settling'").all();
+    return this.database().prepare("SELECT id, task_id AS taskId, session_id AS sessionId, detail, updated_ms AS updatedMs FROM executions WHERE status='settling'").all();
   }
   markInterruptedExecutionsUncertain() {
     return this.database().prepare("UPDATE executions SET status='uncertain', detail='daemon restarted before the execution outcome was confirmed', updated_ms=? WHERE status IN ('running','waiting_approval','waiting_input','settling')").run(this.now()).changes;

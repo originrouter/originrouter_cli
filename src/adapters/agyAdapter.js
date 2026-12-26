@@ -39,6 +39,8 @@ const ORIGINROUTER_NATIVE_DEVICE_TOOLS = new Set([
   'scheduled_list', 'scheduled_history', 'scheduled_save', 'scheduled_run', 'scheduled_delete',
   'remote_env_list', 'remote_env_open', 'remote_env_exec', 'remote_env_job_read',
   'remote_env_job_kill', 'remote_env_chdir', 'remote_env_close',
+  'drive_list', 'drive_search', 'drive_read', 'drive_upload',
+  'drive_download', 'drive_mkdir', 'drive_delete',
 ]);
 
 export function isOriginRouterDeviceMcpToolCall(payload) {

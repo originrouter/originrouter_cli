@@ -7,12 +7,12 @@ import {
   sessionTurnPrompt,
   taskPrompt,
 } from "./adaptivePlan.js";
-import { browseAgentWorkspaces } from "../daemon/workspaceBrowser.js";
-import { readApprovalPolicy } from "../runtime/approvalPolicyStore.js";
 import {
-  assessRegisteredWorkspaceForUnattended,
-  requireRemoteWorkspacePathPreflight,
-} from "../runtime/unattendedWorkspaceReadiness.js";
+  browseAgentWorkspaces,
+  requireRegisteredOrSafeWorkspacePath,
+} from "../daemon/workspaceBrowser.js";
+import { readApprovalPolicy } from "../runtime/approvalPolicyStore.js";
+import { assessRegisteredWorkspaceForUnattended } from "../runtime/unattendedWorkspaceReadiness.js";
 import { CollaborationApprovalSupervisor } from "./collaborationApprovalSupervisor.js";
 import { CollaborationConfigurationPlanner } from "./collaborationConfigurationPlanner.js";
 import { normalizeCollaborationCreateRequest } from "./createRunRequest.js";
@@ -873,7 +873,10 @@ export class CollaborationRuntime {
       const workspace = this.catalog.trustWorkspace(requestedPath, { deviceId: this.deviceId });
       return {
         ...workspace,
-        unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+        unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+          catalog: this.catalog,
+          deviceId: this.deviceId,
+        }),
       };
     }
     if (!this.relayClient) {
@@ -2096,18 +2099,28 @@ export class CollaborationRuntime {
           { deviceId: this.deviceId },
         );
         const registeredReadiness = registered?.trusted
-          ? assessRegisteredWorkspaceForUnattended(registered, { checkAccess: false })
+          ? assessRegisteredWorkspaceForUnattended(registered, {
+              checkAccess: false,
+              catalog: this.catalog,
+              deviceId: this.deviceId,
+            })
           : null;
         if (registeredReadiness?.remote_eligible) {
           workspace = { ...registered, unattended_execution: registeredReadiness };
         } else {
-          requireRemoteWorkspacePathPreflight(requestedPath);
+          requireRegisteredOrSafeWorkspacePath(requestedPath, {
+            catalog: this.catalog,
+            deviceId: this.deviceId,
+          });
           const trusted = this.catalog.trustWorkspace(requestedPath, {
             deviceId: this.deviceId,
           });
           workspace = {
             ...trusted,
-            unattended_execution: assessRegisteredWorkspaceForUnattended(trusted),
+            unattended_execution: assessRegisteredWorkspaceForUnattended(trusted, {
+              catalog: this.catalog,
+              deviceId: this.deviceId,
+            }),
           };
         }
       } catch (error) {

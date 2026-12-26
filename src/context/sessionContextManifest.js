@@ -60,6 +60,7 @@ export function injectionManifest(session, servers) {
   return [
     group("remote_env", "远程环境工具集", "Remote Environment Tools", 1250, 7),
     group("scheduled", "定时任务工具集", "Scheduled Task Tools", 620, 5),
+    group("drive", "云盘工具集", "Cloud Drive Tools", 780, 7),
     { id: "mcp.originrouter_collab", kind: "mcp_tool_group", title: "多智能体协作工具", titleEn: "Collaboration Tools",
       detail: "", active: session.sessionKind === "collaboration", tier: "locked", estimatedTokens: 0, reason: "" },
     { id: "hooks.originrouter_sync", kind: "hooks", title: "审批与状态同步 Hooks", titleEn: "Approval & Sync Hooks",

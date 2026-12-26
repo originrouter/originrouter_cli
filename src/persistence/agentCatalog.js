@@ -311,6 +311,7 @@ export class AgentCatalog {
       INSERT INTO catalog_meta(key, value) VALUES ('schema_version', ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(String(SCHEMA_VERSION));
+    this.backfillOsScopeGrants();
     this.repairDuplicateConversations();
     this.ensureProviderConversationIndex();
     repairAgyCatalog(this);
@@ -332,6 +333,45 @@ export class AgentCatalog {
       INSERT INTO catalog_meta(key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(safeText(key, 191), String(value ?? ""));
+  }
+
+  /**
+   * One-time backfill of OS protection scope grants from legacy per-workspace
+   * unattended authorizations so previously authorized protected trees (e.g.
+   * Desktop) do not prompt or show warnings on every subfolder after upgrade.
+   */
+  backfillOsScopeGrants() {
+    const metaKey = "os_scope_grants_backfilled_v1";
+    if (this.getMeta(metaKey)) return;
+    const tx = this.db.transaction(() => {
+      if (this.getMeta(metaKey)) return;
+      const rows = this.db.prepare(`
+        SELECT device_id, canonical_path, unattended_authorized_at, unattended_authorization_subject
+        FROM agent_workspaces
+        WHERE unattended_authorized_at <> ''
+        ORDER BY unattended_authorized_at DESC
+      `).all();
+      const insert = this.db.prepare(`
+        INSERT OR IGNORE INTO agent_os_scope_grants(scope_id, device_id, subject, granted_at)
+        VALUES (?, ?, ?, ?)
+      `);
+      for (const row of rows) {
+        const subject = safeText(row.unattended_authorization_subject, 4096);
+        if (process.platform === "darwin" && !subject) continue;
+        const scopeId = osProtectionScopeForPath(row.canonical_path, {
+          execPath: subject || process.execPath,
+        });
+        if (!scopeId) continue;
+        insert.run(
+          scopeId,
+          safeText(row.device_id, 191),
+          subject,
+          safeText(row.unattended_authorized_at, 64) || iso(this.now()),
+        );
+      }
+      this.setMeta(metaKey, iso(this.now()));
+    });
+    tx.immediate();
   }
 
   // Both direct lists and cloud sync visit this bounded batch. Provider file

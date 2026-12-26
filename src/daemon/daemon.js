@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { initializeDefaultCloudRoutes } from "../commands/agentRouteSetup.js";
 import { rotateLogFileIfNeeded } from "../utils/logRotation.js";
 import { installDaemonProxyTransport } from "../utils/proxyTransport.js";
-import { createAttachmentGrantClient, captureRelayAccountContext } from "../agent/bridgeReporter.js";
+import { createAttachmentGrantClient, createDriveApiClient, captureRelayAccountContext } from "../agent/bridgeReporter.js";
 import { pruneExpiredAttachments, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { AttachmentRelayTransfers } from "../attachments/ossAttachmentTransfer.js";
+import { CloudDriveClient } from "../drive/cloudDriveClient.js";
 import { createNativeTitleSync } from "../agent/nativeTitleSync.js";
 import { homedir, platform } from "node:os";
 import process from "node:process";
@@ -583,10 +584,12 @@ export async function startDaemon(args) {
       : null,
     agentBudgetStore,
   });
+  const cloudDriveClient = new CloudDriveClient({ stateDir, apiClient: createDriveApiClient(captureRelayAccountContext(stateDir)) });
   const scheduledTaskStore = new ScheduledTaskStore({ stateDir });
   const scheduledTaskScheduler = new ScheduledTaskScheduler({
     store: scheduledTaskStore, supervisor: managedAgentSupervisor,
     registry: externalAgentRegistry, runtimeSupervisor, catalog: agentCatalog,
+    drive: cloudDriveClient,
   }).start();
   const remoteEnvironmentService = new RemoteEnvironmentService({stateDir});
   const deviceToolApprovalBroker = new DeviceToolApprovalBroker({
@@ -601,7 +604,7 @@ export async function startDaemon(args) {
   });
   externalAgentRelayRouter.extensionService = extensionService;
   const deviceToolService = new DeviceToolService({broker:deviceToolApprovalBroker, registry:externalAgentRegistry,
-    scheduled:scheduledTaskScheduler, remote:remoteEnvironmentService, accountProvider:() => remoteEnvironmentService.store.dir()});
+    scheduled:scheduledTaskScheduler, remote:remoteEnvironmentService, drive:cloudDriveClient, accountProvider:() => remoteEnvironmentService.store.dir()});
   const collaborationRuntime = new CollaborationRuntime({
     store: collaborationStore,
     coordinator: collaborationCoordinator,

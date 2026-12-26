@@ -124,6 +124,9 @@ export function normalizeScheduledTask(raw) {
   if (!/^st_[A-Za-z0-9_-]{1,61}$/.test(id)) throw invalid('invalid task id');
   const name = text(raw.name, 120, 'name');
   if (raw.enabled != null && typeof raw.enabled !== 'boolean') throw invalid('enabled must be a boolean');
+  if (raw.archiveOutputToDrive != null && typeof raw.archiveOutputToDrive !== 'boolean') {
+    throw invalid('archiveOutputToDrive must be a boolean');
+  }
   const schedule = normalizeSchedule(raw.schedule);
   const source = raw.launch;
   if (!source || typeof source !== 'object' || Array.isArray(source)) throw invalid('launch is required');
@@ -144,5 +147,12 @@ export function normalizeScheduledTask(raw) {
     launch.aiReviewPolicy = normalizeAiReviewPolicySnapshot(source.aiReviewPolicy, { required: true });
   }
   if (JSON.stringify(launch).length > 128_000) throw invalid('launch configuration is too large');
-  return { id, name, enabled: raw.enabled !== false, schedule, launch };
+  return {
+    id,
+    name,
+    enabled: raw.enabled !== false,
+    ...(raw.archiveOutputToDrive === true ? { archiveOutputToDrive: true } : {}),
+    schedule,
+    launch,
+  };
 }

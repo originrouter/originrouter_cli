@@ -86,7 +86,10 @@ export function buildCollaborationCapabilities({
           canonical_path: workspace.canonical_path,
           repo_root: workspace.repo_root || null,
           updated_at: workspace.updated_at,
-          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace),
+          unattended_execution: assessRegisteredWorkspaceForUnattended(workspace, {
+            catalog: agentCatalog,
+            deviceId,
+          }),
         }))
     : [];
   const runtimes = ["claude", "codex"].map((runtime) => {

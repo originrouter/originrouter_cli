@@ -118,6 +118,39 @@ export function createAttachmentGrantClient(account) {
   };
 }
 
+export function createDriveApiClient(account) {
+  return async (path, { method = "GET", body } = {}) => {
+    const auth = await resolveRelayAuth({
+      ...account,
+      readCodingAuthFn: readCodingAuth,
+      ensureFreshAccessTokenFn: ensureFreshAccessToken,
+    });
+    if (auth.error) {
+      const err = new Error(`Cloud Drive auth failed: ${auth.error}`);
+      err.code = "DRIVE_AUTH_UNAVAILABLE";
+      throw err;
+    }
+    const response = await fetch(`${apiBase()}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        "X-OriginRouter-Device-Id": auth.credential.deviceId,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      const err = new Error(`Cloud Drive HTTP ${response.status}: ${text.slice(0, 200)}`);
+      err.code = `DRIVE_HTTP_${response.status}`;
+      throw err;
+    }
+    return response.json();
+  };
+}
+
 export async function requestAgentDeletionSync({ action, id, identity }, account) {
   const auth = await resolveRelayAuth({ ...account, readCodingAuthFn: readCodingAuth,
     ensureFreshAccessTokenFn: ensureFreshAccessToken });

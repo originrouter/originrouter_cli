@@ -561,7 +561,7 @@ export class ExternalAgentRegistry {
       deviceName: safeText(payload?.deviceName, 191),
       cwd: safeText(payload?.cwd, 1024),
       injectionToolGroups: Array.isArray(payload?.injectionToolGroups) ? payload.injectionToolGroups.filter(
-        (group) => group === "remote_env" || group === "scheduled",
+        (group) => group === "remote_env" || group === "scheduled" || group === "drive",
       ) : existing?.injectionToolGroups,
       customInstructionsTokens: Number(payload?.customInstructionsTokens) || 0,
       contextMetadata: null,
@@ -1523,6 +1523,32 @@ export class ExternalAgentRegistry {
       catch { /* Staged attachments remain available if the native transcript cannot be reopened. */ }
     }
     return session.conversationId;
+  }
+
+  workspaceFileContext(sessionId) {
+    let session;
+    try {
+      session = this.require(sessionId);
+    } catch (error) {
+      if (error.code !== "SESSION_NOT_FOUND") throw error;
+      const saved = this.catalog?.getConversation?.(sessionId);
+      if (!saved) throw error;
+      const conversationId = saved.conversation_id;
+      this.catalog?.requireUndeletedIdentity?.({ conversationId, sessionId });
+      session = {
+        conversationId,
+        agent: saved.agent_type,
+        cwd: saved.workspace_path,
+      };
+    }
+    if (session.sessionKind === "collaboration" ||
+        this.catalog?.isCollaborationConversation?.(session.conversationId)) {
+      throw Object.assign(new Error("collaboration_session_only"), { code: "collaboration_session_only" });
+    }
+    if (!session.cwd) {
+      throw Object.assign(new Error("workspace_file_unavailable"), { code: "workspace_file_unavailable" });
+    }
+    return { conversationId: session.conversationId, cwd: session.cwd };
   }
 
   history(sessionId, options) {

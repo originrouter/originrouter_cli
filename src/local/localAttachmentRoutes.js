@@ -7,6 +7,7 @@ import {
 import { readJsonBody, sendError, sendOk } from './localApiHttp.js';
 
 const SESSION_ATTACHMENT_ROUTE = /^\/agent\/local\/sessions\/([^/]+)\/attachments(?:\/([^/]+))?$/;
+const SESSION_WORKSPACE_FILE_ROUTE = /^\/agent\/local\/sessions\/([^/]+)\/workspace-file$/;
 export const isLocalAttachmentPath = path => SESSION_ATTACHMENT_ROUTE.test(path);
 
 export class LocalAttachmentGrants {
@@ -44,6 +45,50 @@ export function initialAttachmentDraftKey(sessionId) {
 }
 
 export async function handleLocalAttachmentRoute(ctx, req, res, url) {
+  const wsMatch = SESSION_WORKSPACE_FILE_ROUTE.exec(url.pathname);
+  if (wsMatch) {
+    try {
+      const sessionId = decodeURIComponent(wsMatch[1]);
+      const registry = ctx.externalAgentRegistry;
+      const store = ctx.attachmentStore;
+      if (req.method !== 'POST') {
+        sendError(res, 405, 'workspace_file_method_not_allowed');
+        return true;
+      }
+      if (registry.isCollaborationSession(sessionId)) {
+        sendError(res, 409, 'collaboration_session_only');
+        return true;
+      }
+      if (ctx.agentCatalog?.isDeletedIdentity?.({ sessionId })) {
+        sendError(res, 410, 'agent_conversation_deleted');
+        return true;
+      }
+      const body = await readJsonBody(req, 8192);
+      const filePath = typeof body?.path === 'string' ? body.path : '';
+      if (!filePath.trim() || filePath.length > 4096) {
+        sendError(res, 400, 'invalid_workspace_file_path');
+        return true;
+      }
+      const { conversationId, cwd } = registry.workspaceFileContext(sessionId);
+      const staged = store.stageWorkspaceFile({ conversationKey: conversationId, filePath, cwd });
+      sendOk(res, {
+        attachment: attachmentRefForClient(staged.item, { local: true, preview: false }),
+        relativePath: staged.relativePath,
+        mtimeMs: staged.mtimeMs,
+      });
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) {
+        const status = {
+          SESSION_NOT_FOUND: 404,
+          workspace_file_unavailable: 404,
+          agent_conversation_deleted: 410,
+          collaboration_session_only: 409,
+        }[error.code] || 400;
+        sendError(res, status, status === 400 ? 'invalid_workspace_file_request' : error.code || error.message);
+      }
+    }
+    return true;
+  }
   const match = SESSION_ATTACHMENT_ROUTE.exec(url.pathname);
   if (!match) return false;
   try {
@@ -110,6 +155,7 @@ export async function handleLocalAttachmentRoute(ctx, req, res, url) {
         'Content-Length': item.ref.size,
         'X-Attachment-Sha256': item.ref.sha256,
         'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': 'sandbox',
         'Content-Disposition': 'attachment',
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',

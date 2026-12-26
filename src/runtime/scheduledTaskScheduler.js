@@ -2,6 +2,36 @@ import { canonicalTurnEventType } from '../local/externalAgentRegistry.js';
 
 // Bound concurrent launch handshakes while allowing unrelated tasks to proceed.
 const MAX_CONCURRENT_LAUNCHES = 16;
+const MAX_ARCHIVED_REPORT_BYTES = 512 * 1024;
+const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+
+function extractMessageText(message) {
+  if (!message || typeof message !== 'object') return '';
+  if (typeof message.text === 'string' && message.text.trim()) return message.text.trim();
+  if (typeof message.content === 'string' && message.content.trim()) return message.content.trim();
+  if (Array.isArray(message.content)) {
+    const parts = message.content
+      .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+      .filter((part) => part.trim());
+    if (parts.length) return parts.join('\n\n').trim();
+  }
+  return '';
+}
+
+function safeReportSlug(name) {
+  const cleaned = String(name || 'scheduled-report')
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return cleaned || 'scheduled-report';
+}
+
+function reportTimestampTag(ms) {
+  const iso = new Date(ms).toISOString();
+  return iso.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+}
 
 const VALIDATION_ERRORS = new Set([
   'INVALID_LAUNCH_REQUEST', 'UNSUPPORTED_AGENT', 'AGENT_BUDGET_EXHAUSTED',
@@ -22,12 +52,13 @@ function error(code, message) { return Object.assign(new Error(message), { code 
 // The daemon is the only scheduler. The App may disappear at any time; every
 // claim is committed before launch and every launch has a stable identifier.
 export class ScheduledTaskScheduler {
-  constructor({ store, supervisor, registry, runtimeSupervisor = null, catalog = null, now = () => Date.now(), intervalMs = 1000, log = console } = {}) {
+  constructor({ store, supervisor, registry, runtimeSupervisor = null, catalog = null, drive = null, now = () => Date.now(), intervalMs = 1000, log = console } = {}) {
     this.store = store;
     this.supervisor = supervisor;
     this.registry = registry;
     this.runtimeSupervisor = runtimeSupervisor;
     this.catalog = catalog;
+    this.drive = drive;
     this.now = now;
     this.intervalMs = intervalMs;
     this.log = log;
@@ -38,6 +69,7 @@ export class ScheduledTaskScheduler {
     this.lastTickError = null;
     this.stopped = false;
     this.inFlight = new Set();
+    this.archivedExecutions = new Set();
   }
   ensureAccount() {
     const dir = this.store.dir();
@@ -132,8 +164,92 @@ export class ScheduledTaskScheduler {
         || this.runtimeSupervisor?.hasPendingWork(execution.sessionId)) continue;
       const outcome = ['succeeded', 'failed', 'cancelled'].includes(execution.detail)
         ? execution.detail : 'uncertain';
-      this.store.updateExecution(execution.id, outcome, null, {from:['settling']});
+      const updated = this.store.updateExecution(execution.id, outcome, null, {from:['settling']});
+      if (updated && outcome === 'succeeded') {
+        this.maybeArchiveExecutionOutput(execution);
+      }
     }
+  }
+  extractSessionReport(sessionId) {
+    try {
+      const history = this.registry?.history?.(sessionId, { limit: 20 });
+      const messages = Array.isArray(history?.messages) ? history.messages : [];
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const msg = messages[i];
+        const role = String(msg?.role || msg?.author || '').toLowerCase();
+        if (role !== 'assistant') continue;
+        const text = extractMessageText(msg);
+        if (text) return text;
+      }
+    } catch {}
+    try {
+      const snap = this.registry?.controlSnapshot?.(sessionId, { includeEvents: true });
+      const events = Array.isArray(snap?.events) ? snap.events : [];
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        const type = String(ev?.type || '');
+        if (!['agent.task.complete', 'agent.assistant.message', 'agent.output', 'agent.message'].includes(type)) continue;
+        const text = String(ev?.result || ev?.text || ev?.content || ev?.summary || '').trim();
+        if (text) return text;
+      }
+    } catch {}
+    return '';
+  }
+  maybeArchiveExecutionOutput(execution) {
+    if (this.stopped || !this.drive || typeof this.drive.uploadBuffer !== 'function') return;
+    if (!execution?.id || !execution?.taskId || !execution?.sessionId) return;
+    if (this.archivedExecutions.has(execution.id)) return;
+    let task;
+    try {
+      task = this.store.get(execution.taskId);
+    } catch {
+      return;
+    }
+    if (!task?.archiveOutputToDrive) return;
+    this.archivedExecutions.add(execution.id);
+    if (this.archivedExecutions.size > 512) {
+      this.archivedExecutions.delete(this.archivedExecutions.values().next().value);
+    }
+    const pending = (async () => {
+      try {
+        const body = this.extractSessionReport(execution.sessionId);
+        if (!body) return;
+        if (PRIVATE_KEY_BLOCK_RE.test(body)) {
+          this.log.error?.(`[scheduled-tasks] refused to archive report containing private key material (task=${task.id})`);
+          return;
+        }
+        const completedAtMs = this.now();
+        const header = [
+          `# ${task.name}`,
+          '',
+          `- 执行时间 (UTC): ${new Date(completedAtMs).toISOString()}`,
+          `- 会话 ID: \`${execution.sessionId}\``,
+          '',
+          '---',
+          '',
+        ].join('\n');
+        let rawBytes = Buffer.from(`${header}${body}\n`, 'utf8');
+        if (rawBytes.length > MAX_ARCHIVED_REPORT_BYTES) {
+          const notice = Buffer.from('\n\n[truncated]\n', 'utf8');
+          rawBytes = Buffer.concat([
+            rawBytes.subarray(0, MAX_ARCHIVED_REPORT_BYTES - notice.length),
+            notice,
+          ]);
+        }
+        const fileName = `${safeReportSlug(task.name)}_${reportTimestampTag(completedAtMs)}.md`;
+        await this.drive.uploadBuffer({
+          bytes: rawBytes,
+          name: fileName,
+          mimeType: 'text/markdown',
+          retentionPolicy: 'temp_30d',
+          sourceType: 'scheduled_output',
+        });
+      } catch (cause) {
+        this.log.error?.(`[scheduled-tasks] archive output failed: ${cause?.code || cause?.message || cause}`);
+      }
+    })();
+    this.inFlight.add(pending);
+    pending.then(() => this.inFlight.delete(pending), () => this.inFlight.delete(pending));
   }
   launchClaim(claim) {
     const pending = this.executeClaim(claim);
@@ -194,7 +310,11 @@ export class ScheduledTaskScheduler {
           const outcome = current.status === 'settling' && ['succeeded','failed','cancelled'].includes(current.detail)
             ? current.detail : 'uncertain';
           const detail = outcome === 'uncertain' ? 'agent exited before its task outcome was confirmed' : null;
-          return this.store.updateExecution(current.id, outcome, detail, {from:[current.status]});
+          const updated = this.store.updateExecution(current.id, outcome, detail, {from:[current.status]});
+          if (updated && outcome === 'succeeded') {
+            this.maybeArchiveExecutionOutput(current);
+          }
+          return updated;
         }
         return this.store.updateSession(sessionId,
           ['failed', 'error'].includes(status) ? 'failed'

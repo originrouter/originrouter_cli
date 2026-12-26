@@ -6,7 +6,7 @@ import { readNativeJson, writeNativeFile } from "../extensions/nativeConfig.js";
 import { configureAgyDeviceMcp } from "../adapters/agy/mcpSettings.js";
 
 const schema = z.object({
-  deviceTools: z.object({ remoteEnv: z.boolean(), scheduled: z.boolean() }).strict(),
+  deviceTools: z.object({ remoteEnv: z.boolean(), scheduled: z.boolean(), drive: z.boolean().optional() }).strict(),
   customInstructions: z.array(z.object({
     id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
     title: z.string().trim().min(1).max(120),
@@ -39,7 +39,11 @@ export function agentInjections(config) {
   }
   const { deviceTools, customInstructions } = config.agent?.injections || {};
   return {
-    deviceTools: { remoteEnv: deviceTools?.remoteEnv !== false, scheduled: deviceTools?.scheduled !== false },
+    deviceTools: {
+      remoteEnv: deviceTools?.remoteEnv !== false,
+      scheduled: deviceTools?.scheduled !== false,
+      drive: deviceTools?.drive !== false,
+    },
     customInstructions: (Array.isArray(customInstructions) ? customInstructions : [])
       .map((entry) => schema.shape.customInstructions.element.safeParse(entry))
       .filter(({ success }) => success)
@@ -48,8 +52,12 @@ export function agentInjections(config) {
 }
 
 export function deviceToolGroups(config) {
-  const { remoteEnv, scheduled } = agentInjections(config).deviceTools;
-  return [...(remoteEnv ? ["remote_env"] : []), ...(scheduled ? ["scheduled"] : [])];
+  const { remoteEnv, scheduled, drive } = agentInjections(config).deviceTools;
+  return [
+    ...(remoteEnv ? ["remote_env"] : []),
+    ...(scheduled ? ["scheduled"] : []),
+    ...(drive ? ["drive"] : []),
+  ];
 }
 
 export function appendedInstructions(runtime, config) {

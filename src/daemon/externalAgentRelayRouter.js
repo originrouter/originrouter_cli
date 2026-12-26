@@ -220,6 +220,32 @@ export class ExternalAgentRelayRouter {
       await reply(`${payload.type}.result`, result);
       return true;
     }
+    if (payload.type === "agent.workspace_file.fetch") {
+      const { requestId, path: filePath, __originrouterE2eeSessionId, __originrouterSourceDeviceId } = payload;
+      if (!__originrouterE2eeSessionId || !__originrouterSourceDeviceId || typeof requestId !== "string" || !requestId.trim() || !sessionId) return true;
+      const safePath = typeof filePath === "string" ? filePath.slice(0, 4096) : "";
+      const base = { sessionId, requestId, path: safePath };
+      let result;
+      try {
+        if (!this.attachmentTransfers || !safePath.trim() || this.isCollaborationSession?.(sessionId)) {
+          throw Object.assign(new Error("workspace_file_unavailable"), { code: "workspace_file_unavailable" });
+        }
+        const { conversationId, cwd } = this.registry.workspaceFileContext(sessionId);
+        const fetched = await this.attachmentTransfers.fetchWorkspaceFile(conversationId, cwd, safePath, sessionId);
+        result = { ...base, ...fetched, ok: true };
+      } catch (error) {
+        const code = error.code === "SESSION_NOT_FOUND"
+          ? SESSION_NOT_REGISTERED
+          : error.code === "agent_conversation_deleted"
+          ? "agent_conversation_deleted"
+          : error.code === "collaboration_session_only"
+          ? "collaboration_session_only"
+          : "workspace_file_unavailable";
+        result = { ...base, ok: false, error: code };
+      }
+      await reply("agent.workspace_file.fetch.result", result);
+      return true;
+    }
     const replyControlDelivery = (result) => {
       const refusal = { sessionId, accepted: false, ...result };
       if (payload.type === "agent.message" && payload.messageId) {

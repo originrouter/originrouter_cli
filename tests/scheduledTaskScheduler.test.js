@@ -369,3 +369,76 @@ test('re-registration does not erase a pending approval or a completed turn', as
   assert.equal(f.store.executions()[0].status, 'settling');
   f.scheduler.stop(); f.store.close();
 });
+
+test('archiveOutputToDrive uploads final markdown report on success, skips opt-out/failures/private-keys', async () => {
+  let time = Date.parse('2026-11-03T00:00:00Z');
+  const dir = mkdtempSync(join(tmpdir(), 'or-scheduler-archive-'));
+  const store = new ScheduledTaskStore({ stateDir: dir, now: () => time });
+  const registry = new ExternalAgentRegistry();
+  const uploads = [];
+  const drive = {
+    uploadBuffer: async (payload) => {
+      uploads.push(payload);
+      return { id: `df_${uploads.length}`, app_uri: `originrouter://drive/file/df_${uploads.length}` };
+    },
+  };
+  const calls = [];
+  const supervisor = { start: async (payload) => { calls.push(payload); return { accepted: true }; } };
+  const scheduler = new ScheduledTaskScheduler({ store, registry, supervisor, drive, now: () => time, log: { error() {} } });
+  scheduler.unsubscribe = registry.subscribe((event) => scheduler.onRegistryEvent(event));
+
+  try {
+    // 1. Opt-in task uploads markdown summary with scheduled_output + temp_30d
+    store.save({
+      id: 'st_archive_on',
+      name: '每日巡检',
+      archiveOutputToDrive: true,
+      schedule: { kind: 'once', at: '2026-11-03T01:00:00Z' },
+      launch: { agentType: 'claude', workspaceId: 'w1', initialMessage: 'check', permissionProfile: 'unrestricted' },
+    });
+    await scheduler.runNow('st_archive_on');
+    const s1 = calls[0].sessionId;
+    registry.register({ sessionId: s1, agent: 'claude' });
+    registry.appendEvent(s1, { type: 'agent.task.complete', result: '## 巡检正常\n所有服务健康。' });
+    time = Date.parse('2026-11-03T00:00:05Z');
+    scheduler.settleFinishedTurns();
+    await scheduler.drain(2000);
+    assert.equal(store.executions({ taskId: 'st_archive_on' })[0].status, 'succeeded');
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].sourceType, 'scheduled_output');
+    assert.equal(uploads[0].retentionPolicy, 'temp_30d');
+    assert.equal(uploads[0].mimeType, 'text/markdown');
+    assert.match(uploads[0].name, /^每日巡检_.*\.md$/);
+    assert.match(uploads[0].bytes.toString('utf8'), /巡检正常/);
+
+    // 2. Opt-out task (default) never uploads
+    store.save({
+      id: 'st_archive_off',
+      name: '普通任务',
+      schedule: { kind: 'once', at: '2026-11-03T01:00:00Z' },
+      launch: { agentType: 'claude', workspaceId: 'w1', initialMessage: 'check', permissionProfile: 'unrestricted' },
+    });
+    await scheduler.runNow('st_archive_off');
+    const s2 = calls[1].sessionId;
+    registry.register({ sessionId: s2, agent: 'claude' });
+    registry.appendEvent(s2, { type: 'agent.task.complete', result: 'done' });
+    time = Date.parse('2026-11-03T00:00:10Z');
+    scheduler.settleFinishedTurns();
+    await scheduler.drain(2000);
+    assert.equal(uploads.length, 1);
+
+    // 3. Private key block in output is refused even when archiveOutputToDrive is enabled
+    await scheduler.runNow('st_archive_on');
+    const s3 = calls[2].sessionId;
+    registry.register({ sessionId: s3, agent: 'claude' });
+    registry.appendEvent(s3, { type: 'agent.task.complete', result: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc' });
+    time = Date.parse('2026-11-03T00:00:15Z');
+    scheduler.settleFinishedTurns();
+    await scheduler.drain(2000);
+    assert.equal(uploads.length, 1);
+  } finally {
+    scheduler.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

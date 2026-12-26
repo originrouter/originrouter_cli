@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
@@ -411,6 +411,44 @@ assert.equal(reopened.listConversations({ includeCollaboration: false }).some(
 ), false, "isolation survives a catalog restart");
 assert.equal(reopened.getConversation("conversation-1").native_session_id, "thread-native-1");
 assert.equal(reopened.listConversations({ search: "checkout.dart" }).length, 1);
+
+const legacyDbPath = join(stateDir, "legacy-backfill.sqlite3");
+const legacySeed = new AgentCatalog({ stateDir, dbPath: legacyDbPath, now });
+const legacyDesktopProj = join(homedir(), "Desktop", "legacy-backfill-proj");
+legacySeed.db.prepare(`
+  INSERT INTO agent_workspaces(
+    workspace_id, device_id, display_name, canonical_path, repo_root,
+    trusted, unattended_authorized_at, unattended_authorization_subject,
+    created_at, updated_at
+  ) VALUES (?, ?, ?, ?, '', 1, ?, ?, ?, ?)
+`).run(
+  "ws_legacy_desktop",
+  "device-legacy",
+  "legacy-backfill-proj",
+  legacyDesktopProj,
+  "2026-10-27T02:06:32.461Z",
+  process.execPath,
+  "2026-10-27T02:06:32.461Z",
+  "2026-10-27T02:06:32.461Z",
+);
+legacySeed.db.prepare("DELETE FROM catalog_meta WHERE key = 'os_scope_grants_backfilled_v1'").run();
+legacySeed.db.prepare("DELETE FROM agent_os_scope_grants").run();
+legacySeed.close();
+
+const expectedScope = process.platform === "darwin" ? "darwin:desktop" : null;
+const migrated = new AgentCatalog({ stateDir, dbPath: legacyDbPath, now });
+if (expectedScope) {
+  const backfilled = migrated.getOsScopeGrant(expectedScope, { deviceId: "device-legacy" });
+  assert.equal(backfilled?.subject, process.execPath);
+  assert.equal(backfilled?.granted_at, "2026-10-27T02:06:32.461Z");
+  migrated.clearOsScopeGrant({ scopeId: expectedScope, deviceId: "device-legacy" });
+  migrated.close();
+  const afterRevoke = new AgentCatalog({ stateDir, dbPath: legacyDbPath, now });
+  assert.equal(afterRevoke.getOsScopeGrant(expectedScope, { deviceId: "device-legacy" }), null, "revoked grant stays cleared across restarts");
+  afterRevoke.close();
+} else {
+  migrated.close();
+}
 reopened.close();
 
 console.log("agent catalog tests ok");

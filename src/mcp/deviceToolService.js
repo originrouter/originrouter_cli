@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { normalizeScheduledTask } from '../runtime/scheduledTaskRules.js';
+import { isSensitiveDrivePath } from '../drive/cloudDriveClient.js';
 
 function fail(code, message) { return Object.assign(new Error(message), {code}); }
 function string(value, field, max = 191) {
@@ -24,8 +27,8 @@ function publicTarget(target) {
  * actions are intentionally absent. Every operation uses the managed Agent's
  * existing approval policy and the daemon validates state again afterwards. */
 export class DeviceToolService {
-  constructor({broker, registry, scheduled, remote, accountProvider} = {}) {
-    this.broker=broker; this.registry=registry; this.scheduled=scheduled; this.remote=remote; this.accountProvider=accountProvider;
+  constructor({broker, registry, scheduled, remote, drive, accountProvider} = {}) {
+    this.broker=broker; this.registry=registry; this.scheduled=scheduled; this.remote=remote; this.drive=drive; this.accountProvider=accountProvider;
     this.unsubscribe=registry.subscribe(({type,sessionId,payload}) => {
       if (type === 'unregistered' || (type === 'updated' && payload?.attached === false)) this.remote?.manager.closeOwner(sessionId);
     });
@@ -56,6 +59,7 @@ export class DeviceToolService {
         permissionProfile:launch.permissionProfile || 'manual',...(launch.provider ? {provider:launch.provider} : {}),...(launch.model ? {model:launch.model} : {})};
       if (!['manual','guarded','unrestricted'].includes(allowedLaunch.permissionProfile)) throw fail('DEVICE_TOOL_INVALID','Model-created tasks support manual, guarded, or unrestricted permissions; select an AI approval template in the app for AI review');
       const task=normalizeScheduledTask({id:rawTask.id || `st_${randomUUID()}`,name:rawTask.name,enabled:rawTask.enabled,
+        ...(rawTask.archiveOutputToDrive === true ? {archiveOutputToDrive:true} : {}),
         schedule:rawTask.schedule,launch:allowedLaunch});
       const existing=this.scheduled.store.get(task.id);
       const baseRevision=input.baseRevision ?? null;
@@ -135,6 +139,104 @@ export class DeviceToolService {
       if (operation === 'remote.job_read') return this.remote.manager.jobOutput(sessionId,handle,jobId,{fromByte});
       if (operation === 'remote.job_kill') return this.remote.manager.killJob(sessionId,handle,jobId);
       return this.remote.manager.close(sessionId,handle);
+    }
+    if (operation.startsWith('drive.')) {
+      if (!this.drive) throw fail('DEVICE_TOOL_UNAVAILABLE', 'Cloud Drive client is unavailable');
+      if (operation === 'drive.list') {
+        const folderId = input.folderId == null ? null : string(input.folderId, 'folder id', 64);
+        const view = input.view == null ? 'all' : string(input.view, 'view', 32);
+        if (!['all', 'recent', 'auto_output', 'expiring'].includes(view)) {
+          throw fail('DEVICE_TOOL_INVALID', 'view must be one of all, recent, auto_output, expiring');
+        }
+        const limit = input.limit == null ? 50 : Number(input.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+          throw fail('DEVICE_TOOL_INVALID', 'limit must be an integer between 1 and 200');
+        }
+        await this.approve(sessionId, operation, { ...(folderId ? { folderId } : {}), view, limit }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.listNodes({ folderId, view, limit });
+      }
+      if (operation === 'drive.search') {
+        const query = string(input.query, 'query', 120);
+        const limit = input.limit == null ? 50 : Number(input.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+          throw fail('DEVICE_TOOL_INVALID', 'limit must be an integer between 1 and 100');
+        }
+        await this.approve(sessionId, operation, { query, limit }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.listNodes({ q: query, limit });
+      }
+      if (operation === 'drive.read') {
+        const fileId = string(input.fileId, 'file id', 64);
+        const maxBytes = input.maxBytes == null ? 65536 : Number(input.maxBytes);
+        if (!Number.isInteger(maxBytes) || maxBytes < 1024 || maxBytes > 262144) {
+          throw fail('DEVICE_TOOL_INVALID', 'maxBytes must be an integer between 1024 and 262144');
+        }
+        await this.approve(sessionId, operation, { fileId, maxBytes }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.readFilePreview({ fileId, maxBytes, signal });
+      }
+      if (operation === 'drive.upload') {
+        const localPath = string(input.localPath, 'localPath', 4096);
+        const baseDir = this.registry.sessionFacts(sessionId)?.cwd || null;
+        const absPath = baseDir ? resolve(String(baseDir), localPath) : resolve(localPath);
+        if (isSensitiveDrivePath(localPath) || isSensitiveDrivePath(absPath)) {
+          throw fail('DRIVE_SENSITIVE_PATH_BLOCKED', 'Refusing to upload sensitive credential or secret file to Cloud Drive');
+        }
+        const real = await realpath(absPath).catch(() => null);
+        if (real && isSensitiveDrivePath(real)) {
+          throw fail('DRIVE_SENSITIVE_PATH_BLOCKED', 'Refusing to upload sensitive credential or secret file to Cloud Drive');
+        }
+        const folderId = input.folderId == null ? null : string(input.folderId, 'folder id', 64);
+        const name = input.name == null ? null : string(input.name, 'name', 255);
+        const retentionPolicy = input.retentionPolicy == null ? 'temp_30d' : string(input.retentionPolicy, 'retentionPolicy', 32);
+        if (!['temp_30d', 'temp_90d', 'permanent'].includes(retentionPolicy)) {
+          throw fail('DEVICE_TOOL_INVALID', 'retentionPolicy must be temp_30d, temp_90d, or permanent');
+        }
+        const replaceFileId = input.replaceFileId == null ? null : string(input.replaceFileId, 'replaceFileId', 64);
+        if (folderId && replaceFileId) {
+          throw fail('DEVICE_TOOL_INVALID', 'folderId cannot be combined with replaceFileId');
+        }
+        await this.approve(
+          sessionId,
+          operation,
+          {
+            localPath,
+            resolvedPath: real || absPath,
+            ...(folderId ? { folderId } : {}),
+            ...(name ? { name } : {}),
+            ...(replaceFileId ? { replaceFileId } : {}),
+            retentionPolicy,
+          },
+          signal,
+        );
+        sameAccount(this.accountProvider, account);
+        return this.drive.uploadFile({ localPath, baseDir, folderId, name, retentionPolicy, replaceFileId, signal });
+      }
+      if (operation === 'drive.download') {
+        const fileId = string(input.fileId, 'file id', 64);
+        const targetPath = string(input.targetPath, 'targetPath', 4096);
+        if (isSensitiveDrivePath(targetPath)) {
+          throw fail('DRIVE_SENSITIVE_PATH_BLOCKED', 'Refusing to overwrite sensitive credential or secret path');
+        }
+        const baseDir = this.registry.sessionFacts(sessionId)?.cwd || null;
+        await this.approve(sessionId, operation, { fileId, targetPath }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.downloadFile({ fileId, targetPath, baseDir, signal });
+      }
+      if (operation === 'drive.mkdir') {
+        const name = string(input.name, 'name', 191);
+        const parentId = input.parentId == null ? null : string(input.parentId, 'parentId', 64);
+        await this.approve(sessionId, operation, { name, ...(parentId ? { parentId } : {}) }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.createFolder({ name, parentId });
+      }
+      if (operation === 'drive.delete') {
+        const fileId = string(input.fileId, 'file id', 64);
+        await this.approve(sessionId, operation, { fileId }, signal);
+        sameAccount(this.accountProvider, account);
+        return this.drive.deleteFile({ fileId });
+      }
     }
     throw fail('DEVICE_TOOL_INVALID','Unknown device tool operation');
   }
