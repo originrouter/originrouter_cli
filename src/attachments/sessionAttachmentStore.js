@@ -104,22 +104,50 @@ function isPlausibleSvgBytes(header) {
   return /<svg[\s>]/i.test(sample);
 }
 
-function resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNativeDir } = {}) {
+function matchTrustedArtifactRoot(realPath, trustedArtifactDirs) {
+  if (!Array.isArray(trustedArtifactDirs) || !trustedArtifactDirs.length) return null;
+  for (const root of trustedArtifactDirs) {
+    if (!root || typeof root.dir !== 'string' || !root.dir.trim()) continue;
+    let realRoot;
+    try { realRoot = realpathSync(root.dir); } catch { continue; }
+    if (!isWithin(realRoot, realPath)) continue;
+    const rel = relative(realRoot, realPath);
+    const relParts = rel.toLowerCase().split(sep);
+    if (Array.isArray(root.blockedSegments) && root.blockedSegments.some(seg => relParts.includes(String(seg).toLowerCase()))) {
+      return null;
+    }
+    if (root.allowedExts && root.allowedExts.size > 0) {
+      const ext = extname(realPath).toLowerCase();
+      if (!root.allowedExts.has(ext)) return null;
+    }
+    return {
+      namespace: typeof root.namespace === 'string' && root.namespace.trim() ? root.namespace.trim() : 'artifacts',
+      relativePath: rel.split(sep).join('/'),
+    };
+  }
+  return null;
+}
+
+function resolveControlledWorkspaceFile(filePath, { cwd, sessionDir, trustedNativeDir, trustedArtifactDirs } = {}) {
   if (typeof filePath !== 'string' || !filePath || /[\u0000-\u001f\u007f]/u.test(filePath)) return null;
   try {
     const path = realpathSync(resolve(cwd || '.', filePath));
     const inSession = Boolean(sessionDir && insideRealDirectory(sessionDir, path));
     const inNative = Boolean(trustedNativeDir && insideRealDirectory(trustedNativeDir, path));
-    if (!inSession && !inNative && !(cwd && insideRealDirectory(cwd, path))) return null;
+    const artifactRoot = !inSession && !inNative ? matchTrustedArtifactRoot(path, trustedArtifactDirs) : null;
+    const inCwd = Boolean(cwd && insideRealDirectory(cwd, path));
+    if (!inSession && !inNative && !artifactRoot && !inCwd) return null;
     if (inSession && !/^att_[a-zA-Z0-9_-]+_/.test(basename(path))) return null;
-    const components = path.toLowerCase().split(sep);
     if (sessionDir && !inSession && insideRealDirectory(resolve(sessionDir, '..'), path)) return null;
-    if (components.some(part => ['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.git', '.gemini', '.claude', '.codex',
+    const scopedParts = artifactRoot
+      ? artifactRoot.relativePath.toLowerCase().split('/')
+      : path.toLowerCase().split(sep);
+    if (scopedParts.some(part => ['.ssh', '.aws', '.gnupg', '.azure', '.kube', '.git', '.gemini', '.claude', '.codex',
       '.originrouter', '.docker', '.pki', '.password-store', 'keychains'].includes(part))
         && !inSession && !inNative) return null;
     if (/^(?:\.env(?:\.|$)|.*\.env$|\.envrc$|\.npmrc$|\.netrc$|\.pypirc$|\.git-credentials$|\.pgpass$|\.my\.cnf$|\.htpasswd$|\.yarnrc\.yml$|id_(?:rsa|dsa|ed25519|ecdsa)(?:\.|$)|.*\.(?:pem|key|p12|pfx|jks|keystore|ppk|kdbx|ovpn)$)/i.test(basename(path))) return null;
     const stat = statSync(path);
-    return stat.isFile() && stat.size <= MAX_ATTACHMENT_BYTES ? { path, stat, inSession } : null;
+    return stat.isFile() && stat.size <= MAX_ATTACHMENT_BYTES ? { path, stat, inSession, artifactRoot, inCwd } : null;
   } catch { return null; }
 }
 
@@ -383,26 +411,59 @@ export class SessionAttachmentStore {
   }
 
   /**
-   * Stages the current disk contents of a controlled file inside [cwd] for
-   * on-demand Native Remote Artifact inspection.
+   * Returns controlled metadata for a workspace file without reading its bytes
+   * or staging a snapshot, letting remote mobile clients inspect large
+   * non-previewable binaries (e.g. 30 MB PDFs/ZIPs) with zero OSS transfer
+   * until the user explicitly requests download or Cloud Drive upload.
+   */
+  statWorkspaceFile({ filePath, cwd, trustedArtifactDirs }) {
+    const hasCwd = typeof cwd === 'string' && Boolean(cwd.trim());
+    const hasRoots = Array.isArray(trustedArtifactDirs) && trustedArtifactDirs.length > 0;
+    if ((!hasCwd && !hasRoots) || typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4096) {
+      throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+    }
+    const file = resolveControlledWorkspaceFile(filePath, { cwd: hasCwd ? cwd : undefined, trustedArtifactDirs });
+    if (!file || file.inSession) {
+      throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
+    }
+    const { path, stat, artifactRoot, inCwd } = file;
+    const relativePath = artifactRoot && !inCwd
+      ? `${artifactRoot.namespace}/${artifactRoot.relativePath}`
+      : relative(realpathSync(cwd), path).split(sep).join('/');
+    return {
+      relativePath,
+      name: basename(path),
+      mime: resolveWorkspaceFileMime(path),
+      size: stat.size,
+      mtimeMs: Math.round(stat.mtimeMs),
+    };
+  }
+
+  /**
+   * Stages the current disk contents of a controlled file inside [cwd] or
+   * declared [trustedArtifactDirs] for on-demand Native Remote Artifact
+   * inspection.
    *
    * Unlike [registerLocalFile], staged artifacts use `source: 'artifact'` and
    * `messageId: null` so they never pollute user chat attachments, preserve
    * SVG MIME types when content is verified XML/SVG, and automatically create
    * a fresh revision whenever the underlying file's mtime/size changes.
    */
-  stageWorkspaceFile({ conversationKey, filePath, cwd }) {
-    if (typeof cwd !== 'string' || !cwd.trim() || typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4096) {
+  stageWorkspaceFile({ conversationKey, filePath, cwd, trustedArtifactDirs }) {
+    const hasCwd = typeof cwd === 'string' && Boolean(cwd.trim());
+    const hasRoots = Array.isArray(trustedArtifactDirs) && trustedArtifactDirs.length > 0;
+    if ((!hasCwd && !hasRoots) || typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4096) {
       throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
     }
     const sessionDir = this.sessionDir(conversationKey);
-    const file = resolveControlledWorkspaceFile(filePath, { cwd, sessionDir });
+    const file = resolveControlledWorkspaceFile(filePath, { cwd: hasCwd ? cwd : undefined, sessionDir, trustedArtifactDirs });
     if (!file || file.inSession) {
       throw Object.assign(new Error('Workspace file unavailable.'), { code: 'workspace_file_unavailable' });
     }
-    const { path, stat } = file;
-    const realCwd = realpathSync(cwd);
-    const relativePath = relative(realCwd, path).split(sep).join('/');
+    const { path, stat, artifactRoot, inCwd } = file;
+    const relativePath = artifactRoot && !inCwd
+      ? `${artifactRoot.namespace}/${artifactRoot.relativePath}`
+      : relative(realpathSync(cwd), path).split(sep).join('/');
     const manifest = this.#read(sessionDir);
     // For files <= 1 MB, always read & re-hash so same-ms / same-length edits
     // (such as changing a hex color in an SVG) never serve stale cached bytes.

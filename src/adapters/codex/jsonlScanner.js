@@ -53,6 +53,50 @@ function eventId(raw, lineIndex, suffix = "") {
     .slice(0, 24)}`;
 }
 
+function normalizeCodexFileChanges(rawChanges) {
+  const entries = [];
+  if (Array.isArray(rawChanges)) {
+    for (const item of rawChanges.slice(0, 48)) {
+      if (!item || typeof item !== "object") continue;
+      const path = typeof item.path === "string" ? item.path.trim() : "";
+      if (!path) continue;
+      const kindType = typeof item.kind === "string"
+        ? item.kind
+        : (typeof item.kind?.type === "string" ? item.kind.type : (typeof item.type === "string" ? item.type : "update"));
+      const diff = typeof item.diff === "string"
+        ? item.diff
+        : (typeof item.unified_diff === "string" ? item.unified_diff : (typeof item.content === "string" ? item.content : ""));
+      const movePath = typeof item.move_path === "string" && item.move_path.trim()
+        ? item.move_path.trim()
+        : (typeof item.movePath === "string" && item.movePath.trim() ? item.movePath.trim() : null);
+      entries.push({ path, kind: { type: kindType }, diff, ...(movePath ? { move_path: movePath } : {}) });
+    }
+  } else if (rawChanges && typeof rawChanges === "object") {
+    for (const [rawPath, change] of Object.entries(rawChanges).slice(0, 48)) {
+      const path = String(rawPath || "").trim();
+      if (!path || !change || typeof change !== "object") continue;
+      const kindType = typeof change.type === "string"
+        ? change.type
+        : (typeof change.kind?.type === "string" ? change.kind.type : "update");
+      const diff = typeof change.unified_diff === "string"
+        ? change.unified_diff
+        : (typeof change.diff === "string" ? change.diff : (typeof change.content === "string" ? change.content : ""));
+      const movePath = typeof change.move_path === "string" && change.move_path.trim()
+        ? change.move_path.trim()
+        : (typeof change.movePath === "string" && change.movePath.trim() ? change.movePath.trim() : null);
+      entries.push({ path, kind: { type: kindType }, diff, ...(movePath ? { move_path: movePath } : {}) });
+    }
+  }
+  if (!entries.length) return [];
+  // Keep total encoded payload safely below displaySafeToolInput's 16 KB cap
+  // so multi-file Codex patches never collapse into `{ preview, truncated }`.
+  const perFileBudget = Math.max(256, Math.floor(10_000 / entries.length));
+  return entries.map((entry) => ({
+    ...entry,
+    diff: entry.diff.length > perFileBudget ? `${entry.diff.slice(0, perFileBudget)}\n...` : entry.diff,
+  }));
+}
+
 export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
   let raw;
   try {
@@ -95,6 +139,22 @@ export function mapCodexJsonLine(line, lineIndex = 0, attachmentOptions = {}) {
       return mapCodexNotification("item/completed", {
         item: { ...item, type: "sleep" }, turnId: payload.turn_id,
       }).map(event => ({ ...event, createdAt }));
+    }
+    if (item?.id && item.type === "FileChange") {
+      const changes = normalizeCodexFileChanges(item.changes);
+      if (changes.length) {
+        const status = String(item.status || "completed").toLowerCase();
+        return [{
+          ...base,
+          type: "agent.tool_call.end",
+          tool: "apply_patch",
+          callId: item.id,
+          input: displaySafeToolInput({ changes }),
+          content: String(item.status || "completed").slice(0, 128),
+          isError: ["failed", "declined", "error"].includes(status),
+          eventId: eventId(raw, lineIndex, "file-change"),
+        }];
+      }
     }
     if (item?.id && ["ContextCompaction", "EnteredReviewMode", "ExitedReviewMode"].includes(item.type)) {
       const type = item.type[0].toLowerCase() + item.type.slice(1);

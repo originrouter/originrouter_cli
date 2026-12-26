@@ -438,10 +438,14 @@ function mapCodexAppServerEventInternal(message) {
     const isError = typeof message.success === "boolean"
       ? !message.success
       : ["failed", "declined", "error"].includes(statusLower);
+    const hasChanges = Array.isArray(message.changes)
+      ? message.changes.length > 0
+      : Boolean(message.changes && typeof message.changes === "object" && Object.keys(message.changes).length > 0);
     return [{
       type: "agent.tool_call.end",
       provider: "codex",
       callId: message.call_id || message.id || "patch",
+      ...(hasChanges ? { tool: "patch", input: { changes: message.changes } } : {}),
       content: message.stdout || message.stderr || "",
       isError,
     }];

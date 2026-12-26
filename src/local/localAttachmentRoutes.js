@@ -69,8 +69,13 @@ export async function handleLocalAttachmentRoute(ctx, req, res, url) {
         sendError(res, 400, 'invalid_workspace_file_path');
         return true;
       }
-      const { conversationId, cwd } = registry.workspaceFileContext(sessionId);
-      const staged = store.stageWorkspaceFile({ conversationKey: conversationId, filePath, cwd });
+      const { conversationId, cwd, trustedArtifactDirs } = registry.workspaceFileContext(sessionId);
+      if (body?.metadataOnly === true) {
+        const meta = store.statWorkspaceFile({ filePath, cwd, trustedArtifactDirs });
+        sendOk(res, { metadataOnly: true, ...meta });
+        return true;
+      }
+      const staged = store.stageWorkspaceFile({ conversationKey: conversationId, filePath, cwd, trustedArtifactDirs });
       sendOk(res, {
         attachment: attachmentRefForClient(staged.item, { local: true, preview: false }),
         relativePath: staged.relativePath,

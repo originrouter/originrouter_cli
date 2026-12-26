@@ -8,9 +8,11 @@ import { normalizeAgentWorkspacePath } from "../agent/agentRailKeys.js";
 import { workspaceDisplayPath } from "../persistence/agentCatalog.js";
 import { emptyHistory, isInitialHistoryRead } from "../agent/historyBody.js";
 
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { readClaudeConversationHistory } from "../runtime/claudeConversationHistory.js";
 import { readCodexConversationHistory } from "../adapters/codex/jsonlScanner.js";
-import { readAgyConversationHistory } from '../adapters/agy/history.js';
+import { agyTranscriptPath, readAgyConversationHistory } from '../adapters/agy/history.js';
 import { isCollaborationSessionPayload } from "../runtime/agentSessionKind.js";
 import { MAX_AGENT_EFFORT_LEVELS } from "../runtime/agentEffort.js";
 import {
@@ -225,6 +227,53 @@ function approvalPolicyCapabilitiesSummary(value) {
     latest_version: latestVersion,
     registry_hash: safeText(value.registry_hash, 64),
   };
+}
+
+const CLAUDE_PLAN_EXTS = new Set([".md", ".markdown"]);
+const CODEX_GENERATED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]);
+
+/**
+ * Declares session-scoped native artifact roots outside `cwd` for each
+ * supported agent runtime. New coding agents that emit deliverables outside
+ * `cwd` register one entry here without changing transport, OSS encryption,
+ * or the App Inspector UI.
+ */
+export function resolveAgentArtifactRoots(session, { home = homedir() } = {}) {
+  const agent = safeText(session?.agent, 32).toLowerCase();
+  const roots = [];
+  if (agent === "agy") {
+    let brainDir = null;
+    if (typeof session?.transcriptPath === "string" && session.transcriptPath.trim()) {
+      // .../.gemini/antigravity-cli/brain/<nativeSessionId>/.system_generated/logs/transcript.jsonl
+      const candidate = dirname(dirname(dirname(session.transcriptPath)));
+      if (candidate && candidate !== "." && candidate !== "/") brainDir = candidate;
+    } else if (session?.nativeSessionId) {
+      const tp = agyTranscriptPath(session.nativeSessionId, home);
+      if (tp) brainDir = dirname(dirname(dirname(tp)));
+    }
+    if (brainDir) {
+      roots.push({
+        namespace: "artifacts",
+        dir: brainDir,
+        blockedSegments: [".system_generated", ".user_uploaded"],
+      });
+    }
+  } else if (agent === "claude") {
+    const claudeDir = process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+    roots.push({
+      namespace: "plans",
+      dir: join(claudeDir, "plans"),
+      allowedExts: CLAUDE_PLAN_EXTS,
+    });
+  } else if (agent === "codex") {
+    const codexDir = process.env.CODEX_HOME || join(home, ".codex");
+    roots.push({
+      namespace: "generated_images",
+      dir: join(codexDir, "generated_images"),
+      allowedExts: CODEX_GENERATED_IMAGE_EXTS,
+    });
+  }
+  return roots;
 }
 
 const historyReaders = new Map([
@@ -1539,16 +1588,19 @@ export class ExternalAgentRegistry {
         conversationId,
         agent: saved.agent_type,
         cwd: saved.workspace_path,
+        nativeSessionId: saved.native_session_id || "",
+        transcriptPath: this.catalog?.getConversationTranscriptLocator?.(conversationId) || "",
       };
     }
     if (session.sessionKind === "collaboration" ||
         this.catalog?.isCollaborationConversation?.(session.conversationId)) {
       throw Object.assign(new Error("collaboration_session_only"), { code: "collaboration_session_only" });
     }
-    if (!session.cwd) {
+    const trustedArtifactDirs = resolveAgentArtifactRoots(session);
+    if (!session.cwd && !trustedArtifactDirs.length) {
       throw Object.assign(new Error("workspace_file_unavailable"), { code: "workspace_file_unavailable" });
     }
-    return { conversationId: session.conversationId, cwd: session.cwd };
+    return { conversationId: session.conversationId, cwd: session.cwd, trustedArtifactDirs };
   }
 
   history(sessionId, options) {

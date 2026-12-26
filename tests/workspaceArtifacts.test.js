@@ -15,6 +15,11 @@ import {
   handleLocalAttachmentRoute,
 } from '../src/local/localAttachmentRoutes.js';
 import { ExternalAgentRelayRouter } from '../src/daemon/externalAgentRelayRouter.js';
+import { resolveAgentArtifactRoots } from '../src/local/externalAgentRegistry.js';
+import { mapCodexJsonLine } from '../src/adapters/codex/jsonlScanner.js';
+import { mapCodexAppServerEvent } from '../src/adapters/codex/eventMapper.js';
+import { decryptAttachmentBytes, encryptAttachmentBytes } from '../src/attachments/attachmentCrypto.js';
+import { PROTECTED_DEVICE_MESSAGE_TYPES } from '../src/security/deviceE2eeRelayTransport.js';
 
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -166,6 +171,21 @@ test('Local HTTP workspace-file route stages and streams live workspace files an
     });
     assert.equal(collabRes.status, 409);
 
+    // metadataOnly returns size/mime without staging any blob on disk
+    const metaRes = await fetch(`${base}/agent/local/sessions/ags_live/workspace-file`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'summary.md', metadataOnly: true }),
+    });
+    assert.equal(metaRes.status, 200);
+    const meta = await metaRes.json();
+    assert.equal(meta.ok, true);
+    assert.equal(meta.metadataOnly, true);
+    assert.equal(meta.relativePath, 'summary.md');
+    assert.equal(meta.mime, 'text/markdown');
+    assert.equal(meta.size, Buffer.byteLength('# Live Report\nHello remote!'));
+    assert.equal(store.listAttachments('conv-http').length, 0);
+
     // Stage valid file
     const stageRes = await fetch(`${base}/agent/local/sessions/ags_live/workspace-file`, {
       method: 'POST',
@@ -192,6 +212,8 @@ test('Local HTTP workspace-file route stages and streams live workspace files an
 });
 
 test('ExternalAgentRelayRouter handles agent.workspace_file.fetch over E2EE relay', async () => {
+  assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has('agent.workspace_file.fetch'), true);
+  assert.equal(PROTECTED_DEVICE_MESSAGE_TYPES.has('agent.workspace_file.fetch.result'), true);
   const replies = [];
   const router = new ExternalAgentRelayRouter({
     relayClient: {
@@ -282,6 +304,186 @@ test('stageWorkspaceFile re-hashes same-size rapid edits, recovers missing blobs
         `Expected ${secretName} to be blocked`,
       );
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Multi-agent scoped artifact roots allow AGY brain / Claude plans / Codex generated_images while strictly isolating logs, other sessions, and secrets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'or-ws-multi-'));
+  const home = join(root, 'home');
+  const stateDir = join(root, 'state');
+  const cwd = join(root, 'repo');
+  const myBrain = join(home, '.gemini', 'antigravity-cli', 'brain', '3b21a025-f2ed-401e-aa6f-ec625236e415');
+  const otherBrain = join(home, '.gemini', 'antigravity-cli', 'brain', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+  const claudePlans = join(home, '.claude', 'plans');
+  const codexImages = join(home, '.codex', 'generated_images');
+  mkdirSync(join(cwd), { recursive: true });
+  mkdirSync(join(myBrain, '.system_generated', 'logs'), { recursive: true });
+  mkdirSync(join(myBrain, '.user_uploaded'), { recursive: true });
+  mkdirSync(join(myBrain, 'scratch'), { recursive: true });
+  mkdirSync(otherBrain, { recursive: true });
+  mkdirSync(claudePlans, { recursive: true });
+  mkdirSync(codexImages, { recursive: true });
+  try {
+    const store = new SessionAttachmentStore(stateDir);
+    const planMd = join(myBrain, 'implementation_plan.md');
+    const scratchSvg = join(myBrain, 'scratch', 'flow.svg');
+    const transcriptLog = join(myBrain, '.system_generated', 'logs', 'transcript.jsonl');
+    const userUpload = join(myBrain, '.user_uploaded', 'pic.png');
+    const otherPlan = join(otherBrain, 'secret_plan.md');
+    const geminiCreds = join(home, '.gemini', 'oauth_creds.json');
+    const escapeLink = join(myBrain, 'escape.md');
+    writeFileSync(planMd, '# AGY Implementation Plan\n');
+    writeFileSync(scratchSvg, '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
+    writeFileSync(transcriptLog, '{"secret":true}\n');
+    writeFileSync(userUpload, TINY_PNG);
+    writeFileSync(otherPlan, '# Other session plan');
+    writeFileSync(geminiCreds, '{"token":"secret"}');
+    symlinkSync(geminiCreds, escapeLink);
+
+    const agyRoots = resolveAgentArtifactRoots({
+      agent: 'agy',
+      nativeSessionId: '3b21a025-f2ed-401e-aa6f-ec625236e415',
+      transcriptPath: transcriptLog,
+    }, { home });
+    const stagedPlan = store.stageWorkspaceFile({
+      conversationKey: 'conv-agy', filePath: planMd, cwd, trustedArtifactDirs: agyRoots,
+    });
+    assert.equal(stagedPlan.relativePath, 'artifacts/implementation_plan.md');
+    assert.equal(stagedPlan.item.ref.mime, 'text/markdown');
+
+    const stagedSvg = store.stageWorkspaceFile({
+      conversationKey: 'conv-agy', filePath: scratchSvg, cwd, trustedArtifactDirs: agyRoots,
+    });
+    assert.equal(stagedSvg.relativePath, 'artifacts/scratch/flow.svg');
+    assert.equal(stagedSvg.item.ref.mime, 'image/svg+xml');
+
+    // Internal logs, user_uploaded, other sessions, root .gemini creds, and symlinks MUST fail
+    for (const denied of [transcriptLog, userUpload, otherPlan, geminiCreds, escapeLink]) {
+      assert.throws(
+        () => store.stageWorkspaceFile({ conversationKey: 'conv-agy', filePath: denied, cwd, trustedArtifactDirs: agyRoots }),
+        (err) => err.code === 'workspace_file_unavailable',
+        `AGY must block ${denied}`,
+      );
+    }
+
+    // Claude plans: only .md/.markdown inside ~/.claude/plans; ~/.claude/settings.json & non-md blocked
+    const claudePlan = join(claudePlans, 'purrfect-plan.md');
+    const claudeBadExt = join(claudePlans, 'script.sh');
+    const claudeSettings = join(home, '.claude', 'settings.json');
+    writeFileSync(claudePlan, '# Claude Plan\n');
+    writeFileSync(claudeBadExt, '#!/bin/sh\necho hi');
+    writeFileSync(claudeSettings, '{"apiKey":"secret"}');
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_CONFIG_DIR;
+    try {
+      const claudeRoots = resolveAgentArtifactRoots({ agent: 'claude' }, { home });
+      const stagedClaudePlan = store.stageWorkspaceFile({
+        conversationKey: 'conv-claude', filePath: claudePlan, cwd, trustedArtifactDirs: claudeRoots,
+      });
+      assert.equal(stagedClaudePlan.relativePath, 'plans/purrfect-plan.md');
+      for (const denied of [claudeBadExt, claudeSettings]) {
+        assert.throws(
+          () => store.stageWorkspaceFile({ conversationKey: 'conv-claude', filePath: denied, cwd, trustedArtifactDirs: claudeRoots }),
+          (err) => err.code === 'workspace_file_unavailable',
+          `Claude must block ${denied}`,
+        );
+      }
+    } finally {
+      if (prevClaudeDir !== undefined) process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+    }
+
+    // Codex generated_images: only images inside ~/.codex/generated_images; ~/.codex/auth.json blocked
+    const codexImg = join(codexImages, 'render.png');
+    const codexAuth = join(home, '.codex', 'auth.json');
+    writeFileSync(codexImg, TINY_PNG);
+    writeFileSync(codexAuth, '{"access_token":"secret"}');
+    const prevCodexHome = process.env.CODEX_HOME;
+    delete process.env.CODEX_HOME;
+    try {
+      const codexRoots = resolveAgentArtifactRoots({ agent: 'codex' }, { home });
+      const stagedCodexImg = store.stageWorkspaceFile({
+        conversationKey: 'conv-codex', filePath: codexImg, cwd, trustedArtifactDirs: codexRoots,
+      });
+      assert.equal(stagedCodexImg.relativePath, 'generated_images/render.png');
+      assert.equal(stagedCodexImg.item.ref.mime, 'image/png');
+      assert.throws(
+        () => store.stageWorkspaceFile({ conversationKey: 'conv-codex', filePath: codexAuth, cwd, trustedArtifactDirs: codexRoots }),
+        (err) => err.code === 'workspace_file_unavailable',
+      );
+    } finally {
+      if (prevCodexHome !== undefined) process.env.CODEX_HOME = prevCodexHome;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Codex rollout FileChange (Map & large diff) and live patch_apply_end preserve structured file paths', () => {
+  const hugeDiff = `+${'x'.repeat(25000)}`;
+  const rolloutLine = JSON.stringify({
+    timestamp: '2026-12-26T10:00:00.000Z',
+    type: 'event_msg',
+    payload: {
+      type: 'item_completed',
+      turn_id: 'turn-1',
+      item: {
+        type: 'FileChange',
+        id: 'exec-fc-1',
+        status: 'completed',
+        changes: {
+          '/repo/docs/report.md': { type: 'add', unified_diff: hugeDiff, move_path: null },
+          '/repo/src/old.dart': { type: 'update', unified_diff: '@@ -1 +1 @@\n-a\n+b', move_path: '/repo/src/new.dart' },
+        },
+      },
+    },
+  });
+  const events = mapCodexJsonLine(rolloutLine, 7);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'agent.tool_call.end');
+  assert.equal(events[0].tool, 'apply_patch');
+  assert.equal(events[0].callId, 'exec-fc-1');
+  assert.ok(Array.isArray(events[0].input.changes), 'Huge diff must not collapse input.changes');
+  assert.equal(events[0].input.changes.length, 2);
+  assert.equal(events[0].input.changes[0].path, '/repo/docs/report.md');
+  assert.equal(events[0].input.changes[1].move_path, '/repo/src/new.dart');
+
+  const liveEnd = mapCodexAppServerEvent({
+    type: 'patch_apply_end',
+    call_id: 'fc-live-1',
+    status: 'completed',
+    success: true,
+    changes: [{ path: '/repo/charts/flow.svg', kind: { type: 'add' }, diff: '<svg/>' }],
+  });
+  assert.equal(liveEnd.length, 1);
+  assert.equal(liveEnd[0].tool, 'patch');
+  assert.equal(liveEnd[0].input.changes[0].path, '/repo/charts/flow.svg');
+});
+
+test('0-byte markdown file stages and survives gzip + AES-256-GCM E2EE round-trip', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'or-ws-zero-'));
+  const stateDir = join(root, 'state');
+  const cwd = join(root, 'repo');
+  mkdirSync(cwd, { recursive: true });
+  try {
+    writeFileSync(join(cwd, 'empty.md'), '');
+    const store = new SessionAttachmentStore(stateDir);
+    const staged = store.stageWorkspaceFile({ conversationKey: 'conv-zero', filePath: 'empty.md', cwd });
+    assert.equal(staged.item.ref.size, 0);
+    assert.equal(staged.item.ref.mime, 'text/markdown');
+    const enc = await encryptAttachmentBytes(Buffer.alloc(0), { blobId: 'b_0123456789abcdef0123456789abcdef', compress: true });
+    assert.ok(enc.cipherSize >= 16);
+    const dec = await decryptAttachmentBytes(enc.cipherBuf, {
+      blobId: 'b_0123456789abcdef0123456789abcdef',
+      keyB64: enc.keyB64,
+      nonceB64: enc.nonceB64,
+      encoding: enc.encoding,
+      expectedSha256: enc.sha256,
+      expectedCipherSha256: enc.cipherSha256,
+      maxPlainBytes: 1,
+    });
+    assert.equal(dec.length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

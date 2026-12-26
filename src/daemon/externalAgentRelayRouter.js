@@ -221,7 +221,7 @@ export class ExternalAgentRelayRouter {
       return true;
     }
     if (payload.type === "agent.workspace_file.fetch") {
-      const { requestId, path: filePath, __originrouterE2eeSessionId, __originrouterSourceDeviceId } = payload;
+      const { requestId, path: filePath, metadataOnly, __originrouterE2eeSessionId, __originrouterSourceDeviceId } = payload;
       if (!__originrouterE2eeSessionId || !__originrouterSourceDeviceId || typeof requestId !== "string" || !requestId.trim() || !sessionId) return true;
       const safePath = typeof filePath === "string" ? filePath.slice(0, 4096) : "";
       const base = { sessionId, requestId, path: safePath };
@@ -230,9 +230,16 @@ export class ExternalAgentRelayRouter {
         if (!this.attachmentTransfers || !safePath.trim() || this.isCollaborationSession?.(sessionId)) {
           throw Object.assign(new Error("workspace_file_unavailable"), { code: "workspace_file_unavailable" });
         }
-        const { conversationId, cwd } = this.registry.workspaceFileContext(sessionId);
-        const fetched = await this.attachmentTransfers.fetchWorkspaceFile(conversationId, cwd, safePath, sessionId);
-        result = { ...base, ...fetched, ok: true };
+        const { conversationId, cwd, trustedArtifactDirs } = this.registry.workspaceFileContext(sessionId);
+        if (metadataOnly === true && typeof this.attachmentTransfers.store?.statWorkspaceFile === "function") {
+          const meta = this.attachmentTransfers.store.statWorkspaceFile({ filePath: safePath, cwd, trustedArtifactDirs });
+          result = { ...base, metadataOnly: true, ...meta, ok: true };
+        } else {
+          const fetched = await this.attachmentTransfers.fetchWorkspaceFile(
+            conversationId, cwd, safePath, sessionId, { trustedArtifactDirs },
+          );
+          result = { ...base, ...fetched, ok: true };
+        }
       } catch (error) {
         const code = error.code === "SESSION_NOT_FOUND"
           ? SESSION_NOT_REGISTERED
