@@ -140,7 +140,7 @@ export class ExternalAgentRelayRouter {
         }
         if (!this.fileHistoryStore) throw Object.assign(new Error(), { code: "unsupported" });
         const stopLiveSession = this.registry?.has?.(payload.sessionId)
-          ? async () => { try { await this.registry.stopSession?.(payload.sessionId); } catch {} }
+          ? () => this.registry.stopSession(payload.sessionId)
           : null;
         const conversationFile = resolveSessionConversationFile({
           externalAgentRegistry: this.registry,
@@ -190,6 +190,7 @@ export class ExternalAgentRelayRouter {
       } catch (error) {
         result.error = error.code || "rewind_operation_failed";
         result.reason = result.error;
+        if (error.statusCode) result.statusCode = error.statusCode;
         if (error.blockers) result.blockers = error.blockers;
         if (error.conflicts) result.conflicts = error.conflicts;
       }

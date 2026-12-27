@@ -18,6 +18,28 @@ function initGitRepo(dir) {
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: dir });
 }
 
+test("relative paths fall back to the recorded session workspace for capture and completion", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "or-rewind-relative-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new FileHistoryStore({ stateDir: join(root, "state") });
+  const filePath = join(root, "existing.txt");
+  writeFileSync(filePath, "original\n");
+  const entry = { sessionId: "s", turnId: "t", filePath: "existing.txt" };
+  assert.deepEqual(store.captureBeforeWrite(entry), {
+    recorded: false, reason: "workspace_unavailable",
+  });
+  store.captureBeforeWrite({
+    sessionId: "s", turnId: "t0", filePath, workspace: root, engine: "claude",
+  });
+  const captured = store.captureBeforeWrite(entry);
+  assert.equal(captured.existedBefore, true);
+  writeFileSync(filePath, "agent edit\n");
+  assert.equal(store.recordAfterWrite(entry), true);
+  const preview = store.previewRewind({ sessionId: "s", targetTurnId: "t" });
+  assert.deepEqual(preview.files.map((file) => file.path), [captured.path]);
+  assert.equal(preview.files[0].externalConflict, false);
+});
+
 test("Stage 1 Rewind: 3-level toggle, write-once multi-edit, reverse restore, JSONL truncate & full Redo", async () => {
   const root = mkdtempSync(join(tmpdir(), "or-rewind-test-"));
   const stateDir = join(root, "state");

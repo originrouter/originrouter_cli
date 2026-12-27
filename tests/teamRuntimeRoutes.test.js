@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,6 +8,8 @@ import { startLocalApi } from "../src/local/localApi.js";
 import { ensureApiToken } from "../src/persistence/authToken.js";
 import { ExternalAgentRelayRouter } from "../src/daemon/externalAgentRelayRouter.js";
 import { PROTECTED_DEVICE_MESSAGE_TYPES } from "../src/security/deviceE2eeRelayTransport.js";
+import { ensureDeviceE2eeIdentity } from "../src/crypto/deviceE2eeIdentity.js";
+import { TeamRuntimeService } from "../src/team/teamRuntimeService.js";
 
 function makeService(overrides = {}) {
   return {
@@ -85,6 +87,66 @@ test("team local HTTP routes dispatch to the team runtime and surface errors", a
     });
     assert.equal((await revoke.json()).revoked, true);
   });
+});
+
+test("fork export resolves a finished session through the catalog conversation locator", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "or-team-export-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const deviceId = "local-cli";
+  ensureDeviceE2eeIdentity(stateDir, { deviceId });
+  const peer = ensureDeviceE2eeIdentity(join(root, "peer"), { deviceId: "peer-cli" }).public_identity;
+  const transcriptPath = join(root, "session.jsonl");
+  writeFileSync(transcriptPath, JSON.stringify({
+    type: "user", uuid: "u1", message: { role: "user", content: "Hello" },
+  }) + "\n");
+  const calls = [];
+  const service = new TeamRuntimeService({
+    stateDir,
+    deviceId,
+    externalAgentRegistry: { transcriptPathForSession: () => "" },
+    agentCatalog: {
+      getConversation(id) {
+        assert.equal(id, "finished-run");
+        return { conversation_id: "catalog-id", agent_type: "claude", workspace_path: root, title: "Finished" };
+      },
+      getConversationTranscriptLocator(id) {
+        assert.equal(id, "catalog-id");
+        return transcriptPath;
+      },
+    },
+    apiClient: async (path, { body }) => {
+      calls.push(path);
+      if (path.endsWith("/peer-keys")) {
+        return {
+          peers: [{
+            user_id: 102,
+            device_id: peer.device_id,
+            key_id: peer.key_id,
+            dh_public_key: peer.agreement_public_key,
+          }],
+        };
+      }
+      if (path.endsWith("/upload-grant")) {
+        assert.equal(body.meta.engine, "claude");
+        assert.equal(body.meta.title, "Finished");
+        return { file_id: "fork-1", upload_url: "https://uploads.example.test/fork" };
+      }
+      return { file_id: "fork-1" };
+    },
+    fetchFn: async (_, { body }) => {
+      assert.ok(body.get("file").size > 0);
+      return { ok: true };
+    },
+  });
+
+  const exported = await service.exportFork({ groupId: 10, sessionId: "finished-run" });
+  assert.equal(exported.fork.fileId, "fork-1");
+  assert.deepEqual(calls, [
+    "/cli/v1/groups/10/peer-keys",
+    "/cli/v1/groups/10/forks/upload-grant",
+    "/cli/v1/groups/10/forks/fork-1/complete",
+  ]);
 });
 
 test("relay router answers agent.team.* RPCs and rejects team-grant callers", async () => {

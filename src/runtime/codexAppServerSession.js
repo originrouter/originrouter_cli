@@ -134,6 +134,7 @@ import {
   buildCodexCollaborationMode,
   extractOptions,
   gatewayResponseIdsFromTurnResult,
+  prepareCodexFileChangeApproval,
   requestInteractionId,
   textInput,
   withCodexThreadPermission,
@@ -1142,34 +1143,12 @@ export async function runCodexAppServerSession(rawArgs) {
       if (cached) effectiveParams = { ...params, fileChanges: cached };
     }
     if (method === "item/fileChange/requestApproval") {
-      const changes = Array.isArray(effectiveParams?.fileChanges)
-        ? effectiveParams.fileChanges
-        : (effectiveParams?.changes && typeof effectiveParams.changes === "object"
-            ? Object.keys(effectiveParams.changes).map((p) => ({ path: p }))
-            : []);
-      if (repoRadar && changes.length > 0) {
-        for (const ch of changes) {
-          const targetPath = ch?.path || ch?.file_path || "";
-          if (!targetPath) continue;
-          const collision = await repoRadar.evaluateWriteCollision({
-            workspaceDir: cwd,
-            targetPath,
-          });
-          if (collision?.decision === "deny") {
-            return { decision: "decline", reason: collision.reason };
-          }
-        }
-      }
-      if (rewindObserver && typeof rewindObserver.onCodexFileChange === "function" && changes.length > 0) {
-        try {
-          rewindObserver.onCodexFileChange({
-            sessionId,
-            turnId: effectiveParams?.turnId || currentTurnId || "turn_active",
-            workspace: cwd,
-            fileChanges: changes,
-          });
-        } catch {}
-      }
+      const decline = await prepareCodexFileChangeApproval(effectiveParams, {
+        workspace: cwd,
+        repoRadar,
+        rewindObserver,
+      });
+      if (decline) return decline;
     }
     const interaction = codexInteraction(method, effectiveParams, {
       sessionId, runtime: "codex-app-server", interactionId: requestInteractionId(method, effectiveParams, id),

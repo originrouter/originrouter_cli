@@ -5,6 +5,7 @@ import { exportSessionFork, importSessionFork } from "./sessionFork.js";
 import { installSharedKitItem } from "./sharedKit.js";
 import { signSessionGrant } from "./ephemeralGrantBroker.js";
 import { readDeviceE2eeIdentity } from "../crypto/deviceE2eeIdentity.js";
+import { resolveSessionConversationFile } from "../rewind/conversationFileResolver.js";
 
 const MANIFEST_META_KEYS = [
   "engine",
@@ -145,7 +146,7 @@ export class TeamRuntimeService {
         title = title || String(conversation.title || "");
       }
     } catch {}
-    const transcriptPath = this.externalAgentRegistry?.transcriptPathForSession?.(id) || "";
+    const transcriptPath = resolveSessionConversationFile(this, id);
     return { sessionId: id, engine, workspace, title, transcriptPath };
   }
 

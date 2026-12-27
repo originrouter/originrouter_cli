@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,6 +8,49 @@ import { createTurnRewindHookObserver } from "../src/rewind/turnRewindHooks.js";
 import { createRewindTurnTracker, countTranscriptTurns } from "../src/rewind/turnTracker.js";
 import { FileHistoryStore, isAllowedConversationFile } from "../src/rewind/fileHistoryStore.js";
 import { resolveSessionConversationFile } from "../src/rewind/conversationFileResolver.js";
+import { prepareCodexFileChangeApproval } from "../src/runtime/codexAppServerPrimitives.js";
+import { ExternalAgentRelayRouter } from "../src/daemon/externalAgentRelayRouter.js";
+import { startLocalApi } from "../src/local/localApi.js";
+import { ensureApiToken } from "../src/persistence/authToken.js";
+
+test("Codex approval sends the file changes and before phase to the rewind observer", async () => {
+  const changes = [{ path: "lib/edited.js", kind: "update" }];
+  const calls = [];
+  const rewindObserver = { onCodexFileChange: (...args) => calls.push(args) };
+  const params = { sessionId: "s", turnId: "t", fileChanges: changes };
+  assert.equal(await prepareCodexFileChangeApproval(params, { rewindObserver }), null);
+  assert.deepEqual(calls, [[changes, { phase: "before" }]]);
+});
+
+test("Codex hooks unwrap legacy changes and capture relative paths within the workspace", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "or-rewind-codex-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  mkdirSync(join(workspace, "lib"), { recursive: true });
+  const filePath = join(workspace, "lib", "edited.js");
+  writeFileSync(filePath, "before\n");
+  const store = new FileHistoryStore({ stateDir: join(root, "state") });
+  const observer = createTurnRewindHookObserver({
+    fileHistoryStore: store,
+    sessionId: "s",
+    workspace,
+    engine: "codex",
+    turnIdProvider: () => "t",
+  });
+  observer.onCodexFileChange({
+    sessionId: "s",
+    turnId: "t",
+    workspace,
+    fileChanges: [{ path: "lib/edited.js" }],
+  }, { phase: "before" });
+  writeFileSync(filePath, "after\n");
+  observer.onCodexFileChange({ "lib/edited.js": { kind: "update" } }, { phase: "after" });
+  const preview = store.previewRewind({ sessionId: "s", targetTurnId: "t" });
+  assert.deepEqual(preview.files.map((file) => file.path), [realpathSync(filePath)]);
+  assert.equal(preview.files[0].externalConflict, false);
+  writeFileSync(filePath, "external edit\n");
+  assert.equal(store.previewRewind({ sessionId: "s", targetTurnId: "t" }).files[0].externalConflict, true);
+});
 
 test("turnRewindHooks accepts the legacy store alias and dynamic turn fields", () => {
   const root = mkdtempSync(join(tmpdir(), "or-rewind-wiring-"));
@@ -95,6 +138,94 @@ test("resolveSessionConversationFile only returns whitelisted transcript paths",
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("local and relayed rewind and redo abort when the live session fails to stop", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "or-rewind-stop-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sessionId = "s1";
+  const transcriptPath = join(root, "session.jsonl");
+  const transcript = [
+    { type: "user", uuid: "u1", message: { role: "user", content: "edit" } },
+    { type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", content: "done" } },
+  ].map((event) => JSON.stringify(event) + "\n").join("");
+  writeFileSync(transcriptPath, transcript);
+  const fileHistoryStore = new FileHistoryStore({ stateDir: root });
+  const filePath = join(root, "app.js");
+  writeFileSync(filePath, "before\n");
+  fileHistoryStore.captureBeforeWrite({
+    sessionId, turnId: "t1", turnIndex: 0, filePath, workspace: root, engine: "claude",
+  });
+  writeFileSync(filePath, "after\n");
+  fileHistoryStore.recordAfterWrite({ sessionId, turnId: "t1", filePath });
+
+  const stopAttempts = [];
+  const registry = {
+    has: (id) => id === sessionId,
+    transcriptPathForSession: () => transcriptPath,
+    sessionFacts: () => ({ agent: "claude" }),
+    async stopSession(id) {
+      stopAttempts.push(id);
+      throw Object.assign(new Error("Live session did not stop"), {
+        statusCode: 409, code: "rewind_session_stop_timeout",
+      });
+    },
+  };
+  const token = ensureApiToken(root);
+  const apiTokenPath = join(root, "api.token");
+  writeFileSync(apiTokenPath, token, { mode: 0o600 });
+  const api = await startLocalApi({
+    stateDir: root,
+    bindAddress: "127.0.0.1",
+    sessionManager: {},
+    fileHistoryStore,
+    externalAgentRegistry: registry,
+  }, { port: 0, apiTokenPath });
+  t.after(() => api.close());
+  const replies = [];
+  const router = new ExternalAgentRelayRouter({
+    registry,
+    relayClient: { send: async (type, body) => replies.push({ type, body }) },
+  });
+  router.fileHistoryStore = fileHistoryStore;
+
+  async function expectStopTimeout(op, input) {
+    const response = await fetch(`http://127.0.0.1:${api.port}/agent/local/sessions/${sessionId}/rewind/${op}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).reason, "rewind_session_stop_timeout");
+    const type = `agent.rewind.${op}`;
+    await router.handle({
+      type, requestId: op, sessionId, ...input,
+      __originrouterE2eeSessionId: "pair-1",
+      __originrouterSourceDeviceId: "phone",
+    });
+    const { type: replyType, body } = replies.at(-1);
+    assert.equal(replyType, `${type}.result`);
+    assert.equal(body.ok, false);
+    assert.equal(body.statusCode, 409);
+    assert.equal(body.reason, "rewind_session_stop_timeout");
+  }
+
+  const rewind = { targetTurnId: "t1", mode: "code_and_chat" };
+  await expectStopTimeout("execute", rewind);
+  assert.equal(readFileSync(transcriptPath, "utf8"), transcript);
+  assert.equal(readFileSync(filePath, "utf8"), "after\n");
+  assert.deepEqual(fileHistoryStore.getStatus(sessionId).redoAnchors, []);
+
+  const { anchorId } = await fileHistoryStore.executeRewind({
+    sessionId, ...rewind, conversationFile: transcriptPath,
+  });
+  const rewoundTranscript = readFileSync(transcriptPath, "utf8");
+  assert.notEqual(rewoundTranscript, transcript);
+  await expectStopTimeout("redo", { anchorId });
+  assert.equal(readFileSync(transcriptPath, "utf8"), rewoundTranscript);
+  assert.equal(readFileSync(filePath, "utf8"), "before\n");
+  assert.equal(fileHistoryStore.getStatus(sessionId).redoAnchors[0].anchorId, anchorId);
+  assert.deepEqual(stopAttempts, [sessionId, sessionId, sessionId, sessionId]);
 });
 
 test("countTranscriptTurns counts completed turns in claude and codex transcripts", () => {

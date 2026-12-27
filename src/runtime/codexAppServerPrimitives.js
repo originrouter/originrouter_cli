@@ -3,6 +3,7 @@ import {
   agentInteractionTimeoutMsFromConfig,
 } from "../config/agentInteractionTimeout.js";
 import { readConfig } from "../persistence/state.js";
+import { normalizeCodexFileChanges } from "../rewind/turnRewindHooks.js";
 import { isDeviceToolInteractionId } from "./pendingInteractionRegistry.js";
 
 const CODEX_MODES = Object.freeze([
@@ -15,6 +16,25 @@ const CODEX_MODES = Object.freeze([
 // without a daemon restart, and this is called a handful of times a turn.
 const codexApprovalExpiresAt = (config = readConfig()) =>
   agentInteractionExpiresAt(agentInteractionTimeoutMsFromConfig(config));
+
+export async function prepareCodexFileChangeApproval(params, { workspace, repoRadar, rewindObserver }) {
+  const changes = normalizeCodexFileChanges(params?.fileChanges ?? params?.changes);
+  if (!changes.length) return null;
+  if (repoRadar) {
+    for (const change of changes) {
+      const targetPath = typeof change === "string" ? change : (change?.path || change?.file_path || "");
+      if (!targetPath) continue;
+      const collision = await repoRadar.evaluateWriteCollision({ workspaceDir: workspace, targetPath });
+      if (collision?.decision === "deny") {
+        return { decision: "decline", reason: collision.reason };
+      }
+    }
+  }
+  try {
+    rewindObserver?.onCodexFileChange?.(changes, { phase: "before" });
+  } catch {}
+  return null;
+}
 
 export function createSerialAgentEventQueue(handler) {
   let tail = Promise.resolve();

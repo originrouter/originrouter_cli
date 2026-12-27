@@ -74,13 +74,15 @@ function resolveCanonicalParent(dirPath) {
   return tail.length ? join(base, ...tail) : base;
 }
 
-function resolveCanonicalFile(filePath) {
-  const abs = isAbsolute(filePath) ? resolve(filePath) : resolve(process.cwd(), filePath);
+function resolveCanonicalFile(filePath, workspace) {
+  const absolutePath = isAbsolute(filePath);
+  if (!absolutePath && !isAbsolute(workspace)) return null;
+  const abs = absolutePath ? resolve(filePath) : resolve(workspace, filePath);
   const parent = dirname(abs);
   const name = basename(abs);
   const realParent = resolveCanonicalParent(parent);
   const canonicalPath = join(realParent, name);
-  return { abs, canonicalPath, realParent };
+  return { canonicalPath, realParent };
 }
 
 function isSymlinkPath(filePath) {
@@ -354,13 +356,16 @@ export class FileHistoryStore {
     actor = "owner",
     actorLabel = null,
   }) {
-    if (this.settingsService && !this.settingsService.isEnabled({ workspacePath: workspace, sessionId })) {
+    const manifest = this._readManifest(sessionId);
+    const workspacePath = workspace || manifest.workspace || "";
+    if (this.settingsService && !this.settingsService.isEnabled({ workspacePath, sessionId })) {
       return { recorded: false, reason: "rewind_disabled" };
     }
     const maxFileBytes = this.settingsService?.getConfig()?.maxFileBytes ?? DEFAULT_REWIND_MAX_FILE_BYTES;
-    const { canonicalPath, realParent } = resolveCanonicalFile(filePath);
-    const manifest = this._readManifest(sessionId);
-    const turn = this._ensureTurn(manifest, { turnId, turnIndex, messageId, workspace, engine });
+    const file = resolveCanonicalFile(filePath, workspacePath);
+    if (!file) return { recorded: false, reason: "workspace_unavailable" };
+    const { canonicalPath, realParent } = file;
+    const turn = this._ensureTurn(manifest, { turnId, turnIndex, messageId, workspace: workspacePath, engine });
 
     // WRITE-ONCE INVARIANT: if this file was already captured in this turn, keep original pre-turn state!
     const existing = turn.changes.find((c) => c.path === canonicalPath);
@@ -446,11 +451,13 @@ export class FileHistoryStore {
   /**
    * Update `afterSha256` after a file-mutating tool completes so external edits can be detected before rewind.
    */
-  recordAfterWrite({ sessionId, turnId, filePath }) {
-    const { canonicalPath } = resolveCanonicalFile(filePath);
+  recordAfterWrite({ sessionId, turnId, filePath, workspace = "" }) {
     const manifest = this._readManifest(sessionId);
     const turn = manifest.turns.find((t) => t.turnId === String(turnId || "").trim());
     if (!turn) return false;
+    const file = resolveCanonicalFile(filePath, workspace || manifest.workspace || "");
+    if (!file) return false;
+    const { canonicalPath } = file;
     const entry = turn.changes.find((c) => c.path === canonicalPath);
     if (!entry || entry.skippedReason) return false;
     if (existsSync(canonicalPath) && !isSymlinkPath(canonicalPath)) {

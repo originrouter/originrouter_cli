@@ -30,6 +30,21 @@ function toolInputFor(payload) {
     || {};
 }
 
+export function normalizeCodexFileChanges(value) {
+  // Older callers wrapped the changes alongside session metadata. The
+  // observer owns that context, so only the inner file changes belong here.
+  const changes = Array.isArray(value?.fileChanges) ||
+    (typeof value?.sessionId === "string" && Object.hasOwn(value, "fileChanges"))
+    ? value.fileChanges
+    : value;
+  if (Array.isArray(changes)) return changes;
+  if (!changes || typeof changes !== "object") return [];
+  return Object.entries(changes).map(([path, change]) => ({
+    path,
+    ...(change && typeof change === "object" ? change : {}),
+  }));
+}
+
 export function createTurnRewindHookObserver({
   fileHistoryStore = null,
   // Earlier call sites passed `store`, which silently produced a no-op
@@ -110,8 +125,9 @@ export function createTurnRewindHookObserver({
         const toolInput = toolInputFor(payload);
         if (!CLAUDE_WRITE_TOOLS.has(toolName) && !AGY_WRITE_TOOLS.has(toolName)) return;
         const { turnId } = turnFields();
+        const ws = resolveWorkspace();
         for (const filePath of extractTargetPaths(toolName, toolInput)) {
-          historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath });
+          historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath, workspace: ws });
         }
       } catch {}
     },
@@ -123,15 +139,7 @@ export function createTurnRewindHookObserver({
         const { actor, actorLabel } = actorProvider() || { actor: "owner", actorLabel: null };
         const { turnId, turnIndex, messageId } = turnFields();
         const ws = resolveWorkspace();
-        const items = Array.isArray(fileChanges)
-          ? fileChanges
-          : (fileChanges && typeof fileChanges === "object"
-            ? Object.keys(fileChanges).map((entryPath) => ({
-                path: entryPath,
-                ...(fileChanges[entryPath] && typeof fileChanges[entryPath] === "object" ? fileChanges[entryPath] : {}),
-              }))
-            : []);
-        for (const entry of items) {
+        for (const entry of normalizeCodexFileChanges(fileChanges)) {
           const filePath = typeof entry === "string" ? entry : (entry?.path || entry?.file_path || "");
           if (!filePath) continue;
           if (phase === "before") {
@@ -139,7 +147,7 @@ export function createTurnRewindHookObserver({
               sessionId: sid, turnId, turnIndex, messageId, filePath, workspace: ws, engine: engine || "codex", actor, actorLabel,
             });
           } else {
-            historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath });
+            historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath, workspace: ws });
           }
         }
       } catch {}

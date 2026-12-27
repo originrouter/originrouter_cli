@@ -1849,10 +1849,10 @@ async function dispatch(ctx, req, res) {
               || (["claude", "codex"].includes(engine) ? "" : undefined),
           }));
         }
+        const stopLiveSession = ctx.externalAgentRegistry?.has?.(sessionId)
+          ? () => ctx.externalAgentRegistry.stopSession(sessionId)
+          : null;
         if (op === "execute") {
-          const stopLiveSession = ctx.externalAgentRegistry?.has?.(sessionId)
-            ? async () => { try { await ctx.externalAgentRegistry.stopSession?.(sessionId); } catch {} }
-            : null;
           return sendOk(res, await ctx.fileHistoryStore.executeRewind({
             sessionId,
             targetTurnId: body?.targetTurnId,
@@ -1867,9 +1867,6 @@ async function dispatch(ctx, req, res) {
           }));
         }
         if (op === "redo") {
-          const stopLiveSession = ctx.externalAgentRegistry?.has?.(sessionId)
-            ? async () => { try { await ctx.externalAgentRegistry.stopSession?.(sessionId); } catch {} }
-            : null;
           return sendOk(res, await ctx.fileHistoryStore.executeRedo({
             sessionId,
             anchorId: body?.anchorId,
