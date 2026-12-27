@@ -30,8 +30,7 @@ import {
   readCodexConversationHistory,
   readCodexThreadResumeInfo,
 } from "../adapters/codex/jsonlScanner.js";
-import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
-import { isInitialHistoryRead } from "../agent/historyBody.js";
+import { transcriptPendingReason } from "../local/externalAgentRegistry.js";
 import {
   acquireThreadLock,
   releaseThreadLock,
@@ -176,6 +175,7 @@ export {
 } from "./codexAppServerPrimitives.js";
 
 export async function runCodexAppServerSession(rawArgs) {
+  const sessionStartedAtMs = Date.now();
   // Refuse before anything is spawned. A session that starts with one of these
   // flags has already lost its approval path, and there is no way to restore it
   // afterwards: the thread would be running with a reviewer we cannot reach.
@@ -186,6 +186,8 @@ export async function runCodexAppServerSession(rawArgs) {
   const attachmentStore = new SessionAttachmentStore(relayAccount.stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
   const options = extractOptions(rawArgs);
+  let initialMessagePending = Boolean(options.initialMessage?.trim());
+  let runtimeStarting = true;
   checkNativeAgentResume(relayAccount.stateDir, "codex", options.resume);
   if (options.nativeConfig && (options.provider || options.launchProvider)) throw new Error("--provider cannot be combined with --native-config");
   const resumeInfo = options.resume ? readCodexThreadResumeInfo(options.resume) : null;
@@ -1922,13 +1924,18 @@ export async function runCodexAppServerSession(rawArgs) {
         aroundIndex: payload.aroundIndex,
         afterCursor: payload.afterCursor,
       });
-      const transcriptPending = isInitialHistoryRead(payload)
-        && !history.hasMore
-        && !hasRenderableHistoryMessages(history.messages);
+      const pendingReason = transcriptPendingReason(payload, history, {
+        live: !stopped,
+        launching: runtimeStarting,
+        turnState: currentTurnId ? "running" : turnTracker.snapshot().turnState,
+        events: recentEvents,
+        initialMessagePending,
+        resumePending: options.resume && !transcriptPath && Date.now() - sessionStartedAtMs < 5000,
+      });
       await send("agent.history.page", {
         requestId: payload.requestId,
         ...history,
-        ...(transcriptPending ? { transcriptPending: true } : {}),
+        ...(pendingReason ? { transcriptPending: true, pendingReason } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,
       });
@@ -2290,6 +2297,7 @@ export async function runCodexAppServerSession(rawArgs) {
       detailProfile: detail.profile,
       detailSource: detail.source,
       transcriptPath,
+      resumePending: Boolean(options.resume && !transcriptPath),
     });
     void client.mcpServerStatus().then(publishContextMcpStatus).catch(() => {});
     stopHeartbeat = collaborationWorker
@@ -2347,6 +2355,7 @@ export async function runCodexAppServerSession(rawArgs) {
       await applyEffort(payload);
     }
     await sendAgentEvent({ type: "agent.capabilities", provider: "codex", promptCapabilities: ATTACHMENT_CAPABILITIES });
+    runtimeStarting = false;
     await sendAgentEvent({ type: "agent.ready", provider: "codex" });
     if (initialThreadStatus.state !== "idle") {
       await sendAgentEvent({
@@ -2358,6 +2367,7 @@ export async function runCodexAppServerSession(rawArgs) {
     }
     process.stderr.write("[originrouter] Managed Codex session ready.\n");
     if (options.initialMessage) {
+      initialMessagePending = false;
       await sendMessage(options.initialMessage, `launch:${sessionId}`);
     }
 

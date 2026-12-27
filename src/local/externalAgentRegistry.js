@@ -94,6 +94,26 @@ export function hasRenderableHistoryMessages(messages) {
   });
 }
 
+export function isTranscriptExpectingEvent(event) {
+  const type = canonicalTurnEventType(event?.type);
+  return RENDERABLE_HISTORY_EVENT_TYPES.has(type)
+    || type === "agent.task.started";
+}
+
+export function transcriptPendingReason(options, history, {
+  live, launching, turnState, events, initialMessagePending, resumePending,
+}) {
+  if (!live || !isInitialHistoryRead(options) || history.hasMore ||
+      hasRenderableHistoryMessages(history.messages)) return undefined;
+  if (launching) return "launching";
+  const state = normalizeTurnState(turnState);
+  if (state && state !== "idle") return "active_turn";
+  if (initialMessagePending || events.some(isTranscriptExpectingEvent)) return "activity";
+  if (history.messages?.length > 0) return "bootstrap_metadata";
+  if (resumePending) return "resume_pending";
+  return undefined;
+}
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -629,6 +649,8 @@ export class ExternalAgentRegistry {
       nativeSessionId: safeText(payload?.nativeSessionId, 191),
       transcriptPath: safeText(payload?.transcriptPath, 4096) || persistedTranscriptPath || "",
       startedAt: nowIso(),
+      startedAtMs: nowMs,
+      resumePending: payload?.isResume === true && !persistedTranscriptPath && !payload?.transcriptPath,
       lastSeenAtMs: nowMs,
       lastActivityAtMs: nowMs,
       idleStopRequestedAtMs: null,
@@ -780,6 +802,9 @@ export class ExternalAgentRegistry {
         "",
       startedAt:
         safeText(payload?.startedAt, 64) || existing?.startedAt || nowIso(),
+      startedAtMs: existing?.startedAtMs ?? (Date.parse(payload?.startedAt || "") || this.now()),
+      resumePending: !conversationChanged &&
+        (payload?.resumePending === true || existing?.resumePending === true),
       lastTurnAt: conversationChanged || existing?.launching
         ? Math.floor(this.now() / 1000)
         : existing?.lastTurnAt || epochSeconds(payload?.startedAt) || Math.floor(this.now() / 1000),
@@ -938,6 +963,7 @@ export class ExternalAgentRegistry {
       turnState: initialTurnState,
       turnSeq: initialTurnSeq,
     };
+    if (session.transcriptPath) session.resumePending = false;
     this.sessions.set(sessionId, session);
     try {
       const existingConversation = this.catalog?.listConversations?.({
@@ -1008,6 +1034,7 @@ export class ExternalAgentRegistry {
     // going anywhere.
     if (conversationChangedFor(session, payload)) {
       clearProxySnapshot(sessionId);
+      session.resumePending = false;
       session.usage = null;
       session.contextUsage = null;
       session.contextMetadata = null;
@@ -1043,6 +1070,7 @@ export class ExternalAgentRegistry {
     }
     if (payload.transcriptPath) {
       session.transcriptPath = safeText(payload.transcriptPath, 4096);
+      if (session.transcriptPath) session.resumePending = false;
     }
     if (Number.isInteger(Number(payload.pid)) && Number(payload.pid) > 0) {
       session.pid = Number(payload.pid);
@@ -1697,25 +1725,18 @@ export class ExternalAgentRegistry {
       return history;
     }
     if (options?.historyVersion === 2 && options.outline) return history;
-    // An empty first page is two different facts the App must not confuse:
-    // "the transcript exists and holds nothing" (a live session the user has
-    // not spoken to yet) and "the transcript is not written yet" (a session
-    // that started a second ago, whose first turn is mid-flight). Reading the
-    // second as the first made the App treat the empty page as a final
-    // answer and never ask again — while the whole turn it asked too early
-    // for was being written. A live session with an empty page answers
-    // "pending" instead, and only a first page: paging back through a
-    // conversation that exists is never pending.
-    const initialRead = isInitialHistoryRead(options);
     const status = this.publicStatus(session);
-    const live = LIVE_STATUSES.has(status) && session.attached !== false;
-    const transcriptPending = initialRead
-      && live
-      && !history.hasMore
-      && !hasRenderableHistoryMessages(history.messages);
+    const ageMs = this.now() - session.startedAtMs;
+    const pendingReason = transcriptPendingReason(options, history, {
+      live: this.isLiveSession(session, status),
+      launching: session.launching || status === "starting",
+      turnState: resolveTurnState(session, status),
+      events: session.events,
+      resumePending: session.resumePending && !session.transcriptPath && ageMs >= 0 && ageMs < 5000,
+    });
     return {
       ...(this.runtimeTaskStore?.annotateHistory(sessionId, history) || history),
-      ...(transcriptPending ? { transcriptPending: true } : {}),
+      ...(pendingReason ? { transcriptPending: true, pendingReason } : {}),
       conversationId: session.conversationId,
       nativeSessionId: session.nativeSessionId,
       detailProfile: session.detailProfile,
@@ -1949,6 +1970,10 @@ export class ExternalAgentRegistry {
       }
     }
     return "waiting_input";
+  }
+
+  isLiveSession(session, status = this.publicStatus(session)) {
+    return session.attached !== false && LIVE_STATUSES.has(status);
   }
 
   stepForEvent(event, fallback) {

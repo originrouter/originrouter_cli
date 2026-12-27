@@ -8,6 +8,7 @@ import { UsageLedger } from "../src/usage/usageLedger.js";
 import { UsageIndexer } from "../src/usage/usageIndexer.js";
 import { usageParsers } from "../src/usage/parsers/index.js";
 import { clearProxySnapshot, saveProxySnapshot, summarizeProxyPayload } from "../src/context/proxyPayloadTap.js";
+import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
 
 const timestamp = "2026-12-12T23:00:00Z";
 const lines = (...rows) => rows.map((row) => JSON.stringify({ timestamp, ...row })).join("\n") + "\n";
@@ -33,6 +34,44 @@ function claude(id, output = 4) {
     output_tokens_details: { thinking_tokens: 2 },
   }}};
 }
+
+test("only an attached, unindexed session with no transcript skips discovery", async (t) => {
+  const { indexer, write } = await fixture(t);
+  const registry = new ExternalAgentRegistry();
+  indexer.registry = registry;
+  registry.register({ sessionId: "empty", agent: "claude", startedAt: timestamp });
+  let discoveries = 0;
+  const discover = indexer.discover.bind(indexer);
+  indexer.discover = () => {
+    discoveries++;
+    return discover();
+  };
+  const empty = await indexer.sessionUsage("empty");
+  assert.equal(discoveries, 0);
+  assert.equal(empty.createdAt, timestamp);
+  assert.equal(empty.indexing, false);
+  assert.equal(empty.totals.totalTokens, 0);
+
+  const locator = await write(".claude/projects/a/restored.jsonl", lines(claude("restored")));
+  indexer.catalog = {
+    getConversation: (id) => id === "restored" ? { transcript_locator: locator } : null,
+  };
+  registry.register({ sessionId: "restored", agent: "claude" });
+  assert.ok((await indexer.sessionUsage("restored")).totals.totalTokens > 0);
+  assert.equal(discoveries, 1);
+
+  await write(".claude/projects/a/discovered.jsonl", lines(claude("discovered")));
+  await indexer.discover();
+  registry.register({ sessionId: "discovered", agent: "claude" });
+  assert.ok((await indexer.sessionUsage("discovered")).totals.totalTokens > 0);
+  assert.equal(discoveries, 2);
+
+  await write(".claude/projects/a/detached.jsonl", lines(claude("detached")));
+  registry.register({ sessionId: "detached", agent: "claude" });
+  registry.unregister("detached");
+  assert.ok((await indexer.sessionUsage("detached")).totals.totalTokens > 0);
+  assert.equal(discoveries, 3);
+});
 
 test("Claude replaces assistant blocks and rolls up descendants exactly once", async (t) => {
   const { ledger, indexer, write } = await fixture(t);

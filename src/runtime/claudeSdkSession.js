@@ -61,8 +61,7 @@ import {
   threadLocksDir,
 } from "../local/threadLock.js";
 import { TurnStateTracker, isSessionActivityEvent } from "../local/turnStateTracker.js";
-import { hasRenderableHistoryMessages } from "../local/externalAgentRegistry.js";
-import { isInitialHistoryRead } from "../agent/historyBody.js";
+import { transcriptPendingReason } from "../local/externalAgentRegistry.js";
 import { agentGatewayMcpConfig } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import {
@@ -434,6 +433,7 @@ async function loadClaudeAgentSdk() {
 }
 
 export async function runClaudeSdkSession(rawArgs) {
+  const sessionStartedAtMs = Date.now();
   const stateDir = ensureStateDir();
   const relayAccount = captureRelayAccountContext(stateDir);
   const aiApprovalReviewer = new AiApprovalReviewer({ stateDir });
@@ -599,6 +599,8 @@ export async function runClaudeSdkSession(rawArgs) {
   const sessionTitle = () =>
     agentTitle || requestedTitle || defaultConversationTitle("claude");
   const initialMessage = safeLaunchMessage(options.initialMessage);
+  let initialMessagePending = Boolean(initialMessage);
+  let runtimeStarting = true;
   const recentEvents = [];
   const abortController = new AbortController();
   const turnTracker = new TurnStateTracker();
@@ -1969,13 +1971,18 @@ export async function runClaudeSdkSession(rawArgs) {
           message: error.message,
         });
       }
-      const transcriptPending = isInitialHistoryRead(payload)
-        && !history.hasMore
-        && !hasRenderableHistoryMessages(history.messages);
+      const pendingReason = transcriptPendingReason(payload, history, {
+        live: !stopped,
+        launching: runtimeStarting,
+        turnState: mainTurnActive ? "running" : turnTracker.snapshot().turnState,
+        events: recentEvents,
+        initialMessagePending,
+        resumePending: options.resume && !transcriptPath && Date.now() - sessionStartedAtMs < 5000,
+      });
       await send("agent.history.page", {
         requestId: payload.requestId,
         ...history,
-        ...(transcriptPending ? { transcriptPending: true } : {}),
+        ...(pendingReason ? { transcriptPending: true, pendingReason } : {}),
         detailProfile: detail.profile,
         detailSource: detail.source,
       });
@@ -2460,6 +2467,7 @@ export async function runClaudeSdkSession(rawArgs) {
       detailProfile: detail.profile,
       detailSource: detail.source,
       transcriptPath,
+      resumePending: Boolean(options.resume && !transcriptPath),
     });
     if (pendingModePayload) {
       const payload = pendingModePayload;
@@ -2493,9 +2501,11 @@ export async function runClaudeSdkSession(rawArgs) {
     await reportSessionEffort(null, requestedLaunchEffort && sessionEffort !== requestedLaunchEffort
       ? { accepted: false, reason: "effort_level_unsupported" } : {});
     await sendAgentEvent({ type: "agent.capabilities", provider: "claude", promptCapabilities: ATTACHMENT_CAPABILITIES });
+    runtimeStarting = false;
     await sendAgentEvent({ type: "agent.ready", provider: "claude" });
     process.stderr.write("[originrouter] Managed Claude session ready.\n");
     if (initialMessage) {
+      initialMessagePending = false;
       // Dispatch the launch prompt only after the local bridge and session
       // metadata are live, emitting both `agent.task.started` and the
       // deduplicatable `user.text` receipt before the SDK begins streaming.
@@ -2637,6 +2647,7 @@ export async function runClaudeSdkSession(rawArgs) {
           const resolved = String(localAgentBridge?.resolvedConversationId || "").trim();
           if (resolved) conversationId = resolved;
           if (previousNativeId && previousNativeId !== claudeSessionId) {
+            recentEvents.length = 0;
             await sendAgentEvent({
               type: "agent.conversation.changed",
               provider: "claude",

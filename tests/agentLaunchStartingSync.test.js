@@ -13,6 +13,106 @@ import { ExternalAgentRelayRouter } from "../src/daemon/externalAgentRelayRouter
 import { ManagedAgentSupervisor } from "../src/daemon/managedAgentSupervisor.js";
 import { AgentCatalog } from "../src/persistence/agentCatalog.js";
 import { buildRuntimeEventEnvelope } from "../src/agent/bridgeReporter.js";
+import { isResumeLaunch } from "../src/local/sessionHandover.js";
+import { startLocalApi } from "../src/local/localApi.js";
+import { apiTokenPath, ensureApiToken } from "../src/persistence/authToken.js";
+
+test("idle startup telemetry and a same-run conversation change do not keep history pending", () => {
+  const registry = new ExternalAgentRegistry();
+  const sessionId = "idle-session";
+  registry.register({ sessionId, agent: "claude", nativeSessionId: "initial" });
+  for (const event of [
+    { type: "agent.capabilities" },
+    { type: "agent.commands" },
+    { type: "agent.session.start" },
+    { type: "agent.ready", turn_state: "idle", turn_seq: 1 },
+    { type: "agent.activity", activity: "session_metadata" },
+    { type: "agent.adapter.status" },
+  ]) registry.appendEvent(sessionId, event);
+  assert.equal(registry.history(sessionId).transcriptPending, undefined);
+  registry.appendEvent(sessionId, { type: "agent.task.started" });
+  assert.equal(registry.history(sessionId).pendingReason, "active_turn");
+  const moved = registry.update(sessionId, { nativeSessionId: "after-clear" });
+  assert.ok(moved.turn_seq > 1);
+  assert.equal(registry.history(sessionId).transcriptPending, undefined);
+});
+
+test("resume only waits while the launch window is open and has no locator", () => {
+  let now = Date.now();
+  const registry = new ExternalAgentRegistry({ now: () => now });
+  registry.register({ sessionId: "resume", agent: "claude", resumePending: true });
+  assert.equal(registry.history("resume").pendingReason, "resume_pending");
+  now += 4999;
+  assert.equal(registry.history("resume").pendingReason, "resume_pending");
+  now += 1;
+  assert.equal(registry.history("resume").transcriptPending, undefined);
+  registry.register({ sessionId: "resume-path", agent: "claude", resumePending: true });
+  registry.update("resume-path", { transcriptPath: "/tmp/resumed-history.jsonl" });
+  assert.equal(registry.history("resume-path").transcriptPending, undefined);
+});
+
+test("relay forwards the same pending reason as the registry", async () => {
+  const registry = new ExternalAgentRegistry();
+  registry.register({ sessionId: "resume", agent: "claude", resumePending: true });
+  const replies = [];
+  const router = new ExternalAgentRelayRouter({
+    registry, relayClient: {
+      send: async (type, payload) => { replies.push({ type, ...payload }); },
+    },
+  });
+  await router.handle({
+    type: "agent.history.request", sessionId: "resume", requestId: "req-1",
+  });
+  assert.equal(replies[0].type, "agent.history.delivery");
+  assert.equal(replies[0].code, "transcript_pending");
+  assert.equal(replies[0].pendingReason, "resume_pending");
+});
+
+test("direct HTTP history distinguishes idle runtimes from a pending launch or resume", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "originrouter-history-pending-"));
+  const token = ensureApiToken(stateDir);
+  let now = Date.now();
+  const registry = new ExternalAgentRegistry({ now: () => now });
+  const api = await startLocalApi({
+    stateDir, bindAddress: "127.0.0.1", externalAgentRegistry: registry,
+  }, { apiTokenPath: apiTokenPath(stateDir) });
+  t.after(async () => {
+    await api.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  const read = async (sessionId) => {
+    const response = await fetch(
+      `http://127.0.0.1:${api.port}/agent/local/sessions/${sessionId}/history?historyVersion=2`,
+      { headers: { authorization: `Bearer ${token}` } },
+    );
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  for (const agent of ["claude", "codex", "agy"]) {
+    registry.register({ sessionId: agent, agent });
+    registry.appendEvent(agent, { type: "agent.ready", turn_state: "idle", turn_seq: 1 });
+    const history = await read(agent);
+    assert.deepEqual(history.messages, []);
+    assert.equal(history.transcriptPending, undefined);
+  }
+  registry.registerLaunching({ sessionId: "new", agent: "claude", initialMessage: "first prompt" });
+  assert.equal((await read("new")).pendingReason, "launching");
+  registry.register({ sessionId: "new", agent: "claude" });
+  assert.equal((await read("new")).pendingReason, "activity");
+  registry.register({ sessionId: "resumed", agent: "claude", resumePending: true });
+  assert.equal((await read("resumed")).pendingReason, "resume_pending");
+  now += 5000;
+  assert.equal((await read("resumed")).transcriptPending, undefined);
+});
+
+test("PTY resume intent is provider-specific", () => {
+  assert.equal(isResumeLaunch(["-c"], "claude"), true);
+  assert.equal(isResumeLaunch(["--resume=abc"], "claude"), true);
+  assert.equal(isResumeLaunch(["-c", "model=x"], "codex"), false);
+  assert.equal(isResumeLaunch(["--config", "x=y", "resume", "--last"], "codex"), true);
+  assert.equal(isResumeLaunch(["-c", "resume", "exec"], "codex"), false);
+  assert.equal(isResumeLaunch(["--conversation=abc"], "agy"), true);
+});
 
 test("registerLaunching pre-registers starting session, seeds initial user.text, and deduplicates on child register", () => {
   const registry = new ExternalAgentRegistry({ now: () => 1_700_000_000_000 });
@@ -44,6 +144,7 @@ test("registerLaunching pre-registers starting session, seeds initial user.text,
 
   const history = registry.history("sess-launch-1");
   assert.equal(history.transcriptPending, true);
+  assert.equal(history.pendingReason, "launching");
 
   // Real child process registers -> upgrades to running without dropping events or resetting stream.
   const promoted = registry.register({
@@ -60,6 +161,7 @@ test("registerLaunching pre-registers starting session, seeds initial user.text,
   assert.equal(promoted.status, "running");
   assert.equal(promoted.turn_state, "idle");
   assert.equal(promoted.current_step, "Running locally");
+  assert.equal(registry.history("sess-launch-1").pendingReason, "activity");
 
   const syncAfterPromote = registry.sessionSync("sess-launch-1");
   assert.equal(syncAfterPromote.syncStreamId, sync.syncStreamId);

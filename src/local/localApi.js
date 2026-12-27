@@ -81,7 +81,7 @@ import { AgentBudgetStore } from "../agent/agentBudgetStore.js";
 import { CollaborationStore } from "../collaboration/collaborationStore.js";
 import { extensionHttpAction } from "../extensions/extensionService.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
-import { readContextFile } from "../context/staticScanner.js";
+import { readContextFile, sessionContextErrorReason } from "../context/staticScanner.js";
 import { saveProxySnapshot } from "../context/proxyPayloadTap.js";
 import { PlanImplementVerifyCoordinator } from "../collaboration/planImplementVerifyCoordinator.js";
 import { browseAgentWorkspaces } from "../daemon/workspaceBrowser.js";
@@ -1958,7 +1958,9 @@ async function dispatch(ctx, req, res) {
           catalog: ctx.agentCatalog, deviceId: ctx.deviceId, stateDir: ctx.stateDir,
         }));
       } catch (error) {
-        return sendError(res, error.statusCode || 404, "Context file unavailable", { reason: error.code });
+        return sendError(res, error?.statusCode || 500, "Context file unavailable", {
+          reason: sessionContextErrorReason(error),
+        });
       }
     }
     if (req.method === "POST" && pathname === "/agent/local/context/wire-snapshot") {
@@ -2000,12 +2002,23 @@ async function dispatch(ctx, req, res) {
             const data = await buildSessionContextManifest(ctx.externalAgentRegistry, sessionId, { deviceId: ctx.deviceId, stateDir: ctx.stateDir });
             return sendOk(res, data);
           } catch (error) {
-            return sendError(res, error.statusCode || 500, "Session context unavailable");
+            return sendError(res, error?.statusCode || 500, "Session context unavailable", {
+              reason: sessionContextErrorReason(error),
+            });
           }
         }
         if (req.method === "GET" && action === "usage") {
-          const usage = await ctx.usageIndexer?.sessionUsage(sessionId, url.searchParams.get("agent"));
-          return usage ? sendOk(res, usage) : sendError(res, 404, "Session usage unavailable");
+          if (!ctx.usageIndexer) {
+            return sendError(res, 501, "Session usage unsupported", { reason: "usage_unsupported" });
+          }
+          let usage;
+          try {
+            usage = await ctx.usageIndexer.sessionUsage(sessionId, url.searchParams.get("agent"));
+          } catch {
+            return sendError(res, 500, "Session usage could not be read", { reason: "usage_error" });
+          }
+          return usage ? sendOk(res, usage)
+            : sendError(res, 404, "Session usage unavailable", { reason: "usage_unavailable" });
         }
         if (req.method === "GET" && action === "snapshot") {
           return sendOk(res, ctx.externalAgentRegistry.controlSnapshot(sessionId));

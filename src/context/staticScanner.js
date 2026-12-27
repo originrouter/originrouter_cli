@@ -12,6 +12,13 @@ export function contextError(statusCode, code) {
   return Object.assign(new Error(code), { statusCode, code });
 }
 
+export function sessionContextErrorReason(error) {
+  if (error?.statusCode === 403) return "context_path_forbidden";
+  if (error?.statusCode === 404 || error?.statusCode === 410 ||
+      error?.code === "context_unavailable") return "context_unavailable";
+  return "context_error";
+}
+
 export function normalizeRuntime(runtime) {
   return /^agy(?:-|$)/.test(runtime || "") ? "agy" : runtime;
 }

@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { setImmediate as yieldToDaemon } from "node:timers/promises";
 
 import { getProxySnapshot } from "../context/proxyPayloadTap.js";
@@ -311,7 +312,16 @@ export class UsageIndexer {
     if (!Object.hasOwn(this.parsers, agent) || this.catalog?.isDeletedIdentity?.({ agent, nativeSessionId })) return null;
     const savedId = this.catalog?.conversationIdForNativeSession?.(agent, nativeSessionId);
     if (savedId && this.catalog?.isCollaborationConversation?.(savedId)) return null;
-    await this.refreshSession(agent, nativeSessionId);
+    const catalogId = live?.conversationId || savedId;
+    const catalogPath = conversation?.transcript_locator ||
+      (catalogId && this.catalog?.getConversationTranscriptLocator?.(catalogId));
+    const emptyLive = Boolean(live && this.registry.isLiveSession?.(live)
+      && !(live.transcriptPath && existsSync(live.transcriptPath))
+      && !(catalogPath && existsSync(catalogPath))
+      && this.ledger.paths(agent, nativeSessionId).length === 0
+      && ![...this.discovered.values()].some((file) =>
+        file.agent === agent && file.nativeSessionId === nativeSessionId));
+    if (!emptyLive) await this.refreshSession(agent, nativeSessionId);
     if (this.closed) return null;
     const runtimeUsage = live?.attached ? live.usage : null;
     const context = {};
@@ -329,7 +339,8 @@ export class UsageIndexer {
       }
     }
     const data = {
-      agent, sessionId, nativeSessionId, indexing: this.indexing,
+      agent, sessionId, nativeSessionId, indexing: !emptyLive && this.indexing,
+      createdAt: live?.startedAt || conversation?.created_at || null,
       context, routedCost: routeCost(live?.usage), origin: live || conversation || savedId ? "originrouter" : "native",
       title: live?.title || conversation?.title, workspacePath: live?.cwd || conversation?.workspace_path,
     };

@@ -246,10 +246,10 @@ export class UsageLedger {
     };
   }
 
-  emptySession({ agent, sessionId, nativeSessionId, origin, context, routedCost, indexing, title, workspacePath }) {
+  emptySession({ agent, sessionId, nativeSessionId, origin, context, routedCost, indexing, title, workspacePath, createdAt }) {
     return {
       schemaVersion: 1, sessionId, nativeSessionId, agentType: agent, origin,
-      title: title ?? null, workspacePath: workspacePath ?? null, createdAt: null, updatedAt: null,
+      title: title ?? null, workspacePath: workspacePath ?? null, createdAt: createdAt ?? null, updatedAt: null,
       turnCount: 0, toolCallCount: 0, compactionCount: 0, latestModel: null, latestRawModel: null,
       context: sessionContext(context),
       totals: tokens(), primary: tokens(), subagents: { count: 0, totals: tokens(), items: [] },

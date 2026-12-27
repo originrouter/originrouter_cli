@@ -1,6 +1,6 @@
 import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
-import { readContextFile } from "../context/staticScanner.js";
+import { readContextFile, sessionContextErrorReason } from "../context/staticScanner.js";
 import { agyPromptContent } from "../adapters/agy/acpContent.js";
 import { attachmentRefForClient } from "../attachments/sessionAttachmentStore.js";
 import { materializeIncomingAttachments } from "../attachments/ossAttachmentTransfer.js";
@@ -257,7 +257,7 @@ export class ExternalAgentRelayRouter {
         result.ok = true;
       } catch (error) {
         result.ok = false;
-        result.error = error.statusCode === 403 ? "context_path_forbidden" : "context_unavailable";
+        result.error = result.reason = sessionContextErrorReason(error);
       }
       await reply(payload.type.replace(/request$/, "result"), result);
       return true;
@@ -268,12 +268,16 @@ export class ExternalAgentRelayRouter {
           typeof payload.requestId !== "string" || !payload.requestId) return true;
       let result;
       try {
-        const usage = payload.type === "agent.usage.session.request"
-          ? await this.usageIndexer?.sessionUsage(payload.sessionId, payload.agentType)
-          : this.usageIndexer?.deviceUsage({ days: payload.days, agent: payload.agent, origin: payload.origin });
-        result = usage || { error: "usage_unavailable" };
+        if (!this.usageIndexer) {
+          result = { error: "usage_unsupported", reason: "usage_unsupported" };
+        } else {
+          const usage = payload.type === "agent.usage.session.request"
+            ? await this.usageIndexer.sessionUsage(payload.sessionId, payload.agentType)
+            : this.usageIndexer.deviceUsage({ days: payload.days, agent: payload.agent, origin: payload.origin });
+          result = usage || { error: "usage_unavailable", reason: "usage_unavailable" };
+        }
       } catch {
-        result = { error: "usage_unavailable" };
+        result = { error: "usage_error", reason: "usage_error" };
       }
       await reply(payload.type.replace(/request$/, "result"), { ...result, requestId: payload.requestId });
       return true;
@@ -482,6 +486,7 @@ export class ExternalAgentRelayRouter {
           accepted: false,
           retryable: true,
           code: TRANSCRIPT_PENDING,
+          ...(history.pendingReason ? { pendingReason: history.pendingReason } : {}),
           reason: "The session transcript is not written yet.",
         });
         return true;

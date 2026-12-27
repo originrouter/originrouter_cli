@@ -131,6 +131,7 @@ import {
 import { processStartEpochMs, agyProcessAlive } from '../adapters/agy/processIdentity.js';
 import {
   parseResumeArgv,
+  isResumeLaunch,
   readHandoffNote,
   resolveHandoverTarget,
   rewriteResumeArgv,
@@ -2050,6 +2051,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const nativeModel = useNativeConfig && typeof adapter.modelStatusEvent === "function"
     ? adapter.modelStatusEvent()
     : null;
+  const transcriptPath = typeof adapter.getTranscriptPath === "function"
+    ? adapter.getTranscriptPath() : null;
   const registration = {
     nativeConfig: useNativeConfig,
     sessionId,
@@ -2120,10 +2123,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       : null,
     detailProfile: detail.profile,
     detailSource: detail.source,
-    transcriptPath:
-      typeof adapter.getTranscriptPath === "function"
-        ? adapter.getTranscriptPath()
-        : null,
+    transcriptPath,
+    resumePending: !transcriptPath && isResumeLaunch(passthrough, agent),
   };
   if (agent === 'agy' && !finalizing) {
     nativeCatalog = new AgentCatalog({ stateDir: relayAccount.stateDir });

@@ -48,7 +48,13 @@ test("Direct API serves the sanitized snapshot and applies the same authorizatio
     const request = (path, options) => fetch(base + path, { headers, ...options });
     assert.equal((await fetch(base + "/agent/local/extensions/inventory")).status, 401);
     const direct = await request("/agent/local/injections").then((response) => response.json());
-    assert.deepEqual(direct.config.deviceTools, { remoteEnv: true, scheduled: true });
+    assert.deepEqual(direct.config.deviceTools, { remoteEnv: true, scheduled: true, drive: true });
+    const missingContext = await request("/agent/local/sessions/no-such-session/context");
+    assert.equal(missingContext.status, 404);
+    assert.equal((await missingContext.json()).reason, "context_unavailable");
+    const missingUsage = await request("/agent/local/sessions/session/usage");
+    assert.equal(missingUsage.status, 501);
+    assert.equal((await missingUsage.json()).reason, "usage_unsupported");
     publishProxySnapshot(stateDir, "session", "/v1/responses", { model: "example",
       instructions: "OPENAI_API_KEY=example-unstructured-secret", input: "user payload",
     }, { authorization: "Bearer example-unstructured-secret" });

@@ -127,6 +127,28 @@ const CODEX_VALUE_FLAGS = new Set([
   "--remote", "--remote-auth-token-env", "--add-dir", "--local-provider",
 ]);
 
+export function isResumeLaunch(args, agent) {
+  if (agent === "codex") {
+    for (let index = 0; index < args.length; index += 1) {
+      const arg = args[index];
+      if (arg === "--") return false;
+      if (CODEX_VALUE_FLAGS.has(arg)) {
+        index += 1;
+      } else if (!arg.startsWith("-")) {
+        return arg === "resume";
+      }
+    }
+    return false;
+  }
+  const flags = agent === "claude" ? ["-c", "--continue", "-r", "--resume"]
+    : agent === "agy" ? ["--conversation"] : [];
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (flags.includes(arg.split("=")[0])) return true;
+  }
+  return false;
+}
+
 export function parseResumeArgv(args, { agent = null } = {}) {
   const list = Array.isArray(args) ? args.map((arg) => String(arg)) : [];
   for (let index = 0; index < list.length; index += 1) {

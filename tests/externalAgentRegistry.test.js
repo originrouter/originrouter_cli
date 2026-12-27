@@ -31,7 +31,7 @@ registry.register({
   deviceId: "device-local",
   deviceName: "MacBook",
 });
-assert.equal(registry.history("claude-local-1", { historyVersion: 2 }).transcriptPending, true);
+assert.equal(registry.history("claude-local-1", { historyVersion: 2 }).transcriptPending, undefined);
 const emptyOutline = registry.history("claude-local-1", { historyVersion: 2, outline: {} });
 assert.equal(emptyOutline.transcriptPending, undefined);
 assert.equal(emptyOutline.outline.totalTurns, 0);
