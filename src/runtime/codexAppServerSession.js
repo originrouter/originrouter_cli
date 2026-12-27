@@ -2367,8 +2367,11 @@ export async function runCodexAppServerSession(rawArgs) {
     }
     process.stderr.write("[originrouter] Managed Codex session ready.\n");
     if (options.initialMessage) {
-      initialMessagePending = false;
-      await sendMessage(options.initialMessage, `launch:${sessionId}`);
+      try {
+        await sendMessage(options.initialMessage, `launch:${sessionId}`);
+      } finally {
+        initialMessagePending = false;
+      }
     }
 
     const appServerExit = await new Promise((resolve, reject) => {

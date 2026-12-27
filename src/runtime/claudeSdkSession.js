@@ -2505,26 +2505,29 @@ export async function runClaudeSdkSession(rawArgs) {
     await sendAgentEvent({ type: "agent.ready", provider: "claude" });
     process.stderr.write("[originrouter] Managed Claude session ready.\n");
     if (initialMessage) {
-      initialMessagePending = false;
       // Dispatch the launch prompt only after the local bridge and session
       // metadata are live, emitting both `agent.task.started` and the
       // deduplicatable `user.text` receipt before the SDK begins streaming.
       const launchId = `launch:${sessionId}`;
-      await sendAgentEvent({
-        type: "agent.task.started",
-        provider: "claude",
-        id: launchId,
-        userTurnStarted: true,
-      });
-      if (!rewindTurns.activeTurn()) beginRewindTurn({ turnId: launchId });
-      rewindTurns.assignMessageId(launchId);
-      messageQueue.push(toUserMessage(initialMessage));
-      await sendAgentEvent({
-        type: "user.text",
-        provider: "claude",
-        text: initialMessage,
-        eventId: `local-message-${launchId}`,
-      });
+      try {
+        await sendAgentEvent({
+          type: "agent.task.started",
+          provider: "claude",
+          id: launchId,
+          userTurnStarted: true,
+        });
+        if (!rewindTurns.activeTurn()) beginRewindTurn({ turnId: launchId });
+        rewindTurns.assignMessageId(launchId);
+        messageQueue.push(toUserMessage(initialMessage));
+        await sendAgentEvent({
+          type: "user.text",
+          provider: "claude",
+          text: initialMessage,
+          eventId: `local-message-${launchId}`,
+        });
+      } finally {
+        initialMessagePending = false;
+      }
     }
     const activeBackgroundTasks = new Set();
     const TERMINAL_BG_TASK_STATUSES = new Set(["completed", "failed", "stopped", "killed", "canceled", "cancelled"]);
