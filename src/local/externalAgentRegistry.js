@@ -1603,6 +1603,37 @@ export class ExternalAgentRegistry {
       : emptyHistory(options);
   }
 
+  /**
+   * The native transcript file for a run, if one is known.
+   *
+   * The live row remembers the path the runtime registered; a row rebuilt
+   * after a restart (or a session this process never held) falls back to the
+   * catalog's conversation locator, which is what history reads.
+   */
+  transcriptPathForSession(sessionId) {
+    const id = String(sessionId || "").trim();
+    if (!id) return "";
+    const live = this.sessions.get(id);
+    if (live) {
+      const direct = safeText(live.transcriptPath, 4096);
+      if (direct) return direct;
+      const convId = safeText(live.conversationId, 96);
+      const viaCatalog = convId
+        ? safeText(this.catalog?.getConversationTranscriptLocator?.(convId), 4096)
+        : "";
+      if (viaCatalog) return viaCatalog;
+      return "";
+    }
+    const saved = this.catalog?.getConversation?.(id);
+    if (!saved) return "";
+    const viaCatalog = safeText(
+      this.catalog?.getConversationTranscriptLocator?.(saved.conversation_id),
+      4096,
+    );
+    if (viaCatalog) return viaCatalog;
+    return "";
+  }
+
   attachmentConversation(sessionId, { scanTranscript = false } = {}) {
     let session;
     try {

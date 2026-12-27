@@ -9,7 +9,7 @@ const SHELL_TOOLS = new Set(["Bash", "run_command", "shell", "exec_command"]);
 function extractTargetPaths(toolName, toolInput) {
   if (!toolInput || typeof toolInput !== "object") return [];
   const paths = [];
-  for (const key of ["file_path", "path", "TargetFile", "notebook_path", "target_file"]) {
+  for (const key of ["file_path", "path", "Path", "TargetFile", "notebook_path", "target_file"]) {
     const val = toolInput[key];
     if (typeof val === "string" && val.trim()) paths.push(val.trim());
   }
@@ -21,16 +21,35 @@ function extractTargetPaths(toolName, toolInput) {
   return [...new Set(paths)];
 }
 
+function toolInputFor(payload) {
+  return payload?.tool_input
+    || payload?.toolInput
+    || payload?.toolCall?.arguments
+    || payload?.toolCall?.args
+    || payload?.toolCall?.rawInput
+    || {};
+}
+
 export function createTurnRewindHookObserver({
-  fileHistoryStore,
-  sessionId,
+  fileHistoryStore = null,
+  // Earlier call sites passed `store`, which silently produced a no-op
+  // observer because this function destructured `fileHistoryStore`.
+  store = null,
+  sessionId = null,
   workspace = "",
   engine = "",
   turnIdProvider = () => "turn_0",
   turnIndexProvider = () => 0,
+  messageIdProvider = () => null,
   actorProvider = () => ({ actor: "owner", actorLabel: null }),
 }) {
-  if (!fileHistoryStore || !sessionId) {
+  const historyStore = fileHistoryStore || store;
+  const resolveSessionId = () => String((typeof sessionId === "function" ? sessionId() : sessionId) || "").trim();
+  const resolveWorkspace = () => {
+    const value = typeof workspace === "function" ? workspace() : workspace;
+    return typeof value === "string" ? value : "";
+  };
+  if (!historyStore) {
     return {
       onPreToolUse: () => {},
       onPostToolUse: () => {},
@@ -38,26 +57,43 @@ export function createTurnRewindHookObserver({
     };
   }
 
+  const currentTurnId = () => String(turnIdProvider() || "turn_0");
+  const currentTurnIndex = () => {
+    const index = turnIndexProvider();
+    return Number.isInteger(index) ? index : 0;
+  };
+  const currentMessageId = () => {
+    const value = messageIdProvider();
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const turnFields = () => ({
+    turnId: currentTurnId(),
+    turnIndex: currentTurnIndex(),
+    messageId: currentMessageId(),
+  });
+
   return {
     onPreToolUse(payload) {
       try {
+        const sid = resolveSessionId();
+        if (!sid) return;
         const toolName = String(payload?.tool_name || payload?.toolName || payload?.toolCall?.name || "");
-        const toolInput = payload?.tool_input || payload?.toolInput || payload?.toolCall?.arguments || {};
-        const turnId = String(turnIdProvider() || "turn_0");
-        const turnIndex = turnIndexProvider();
+        const toolInput = toolInputFor(payload);
         const { actor, actorLabel } = actorProvider() || { actor: "owner", actorLabel: null };
+        const { turnId, turnIndex, messageId } = turnFields();
+        const ws = resolveWorkspace();
 
         if (SHELL_TOOLS.has(toolName)) {
           const cmd = toolInput?.command || toolInput?.CommandLine || toolInput?.cmd || "";
           if (cmd) {
-            fileHistoryStore.recordShellOp({ sessionId, turnId, turnIndex, command: String(cmd), cwd: workspace, workspace, engine });
+            historyStore.recordShellOp({ sessionId: sid, turnId, turnIndex, command: String(cmd), cwd: ws, workspace: ws, engine });
           }
           return;
         }
         if (CLAUDE_WRITE_TOOLS.has(toolName) || AGY_WRITE_TOOLS.has(toolName)) {
           for (const filePath of extractTargetPaths(toolName, toolInput)) {
-            fileHistoryStore.captureBeforeWrite({
-              sessionId, turnId, turnIndex, filePath, workspace, engine, actor, actorLabel,
+            historyStore.captureBeforeWrite({
+              sessionId: sid, turnId, turnIndex, messageId, filePath, workspace: ws, engine, actor, actorLabel,
             });
           }
         }
@@ -68,33 +104,42 @@ export function createTurnRewindHookObserver({
 
     onPostToolUse(payload) {
       try {
+        const sid = resolveSessionId();
+        if (!sid) return;
         const toolName = String(payload?.tool_name || payload?.toolName || payload?.toolCall?.name || "");
-        const toolInput = payload?.tool_input || payload?.toolInput || payload?.toolCall?.arguments || {};
+        const toolInput = toolInputFor(payload);
         if (!CLAUDE_WRITE_TOOLS.has(toolName) && !AGY_WRITE_TOOLS.has(toolName)) return;
-        const turnId = String(turnIdProvider() || "turn_0");
+        const { turnId } = turnFields();
         for (const filePath of extractTargetPaths(toolName, toolInput)) {
-          fileHistoryStore.recordAfterWrite({ sessionId, turnId, filePath });
+          historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath });
         }
       } catch {}
     },
 
     onCodexFileChange(fileChanges, { phase = "before" } = {}) {
       try {
-        const turnId = String(turnIdProvider() || "turn_0");
-        const turnIndex = turnIndexProvider();
+        const sid = resolveSessionId();
+        if (!sid) return;
         const { actor, actorLabel } = actorProvider() || { actor: "owner", actorLabel: null };
+        const { turnId, turnIndex, messageId } = turnFields();
+        const ws = resolveWorkspace();
         const items = Array.isArray(fileChanges)
           ? fileChanges
-          : (fileChanges && typeof fileChanges === "object" ? Object.keys(fileChanges) : []);
+          : (fileChanges && typeof fileChanges === "object"
+            ? Object.keys(fileChanges).map((entryPath) => ({
+                path: entryPath,
+                ...(fileChanges[entryPath] && typeof fileChanges[entryPath] === "object" ? fileChanges[entryPath] : {}),
+              }))
+            : []);
         for (const entry of items) {
           const filePath = typeof entry === "string" ? entry : (entry?.path || entry?.file_path || "");
           if (!filePath) continue;
           if (phase === "before") {
-            fileHistoryStore.captureBeforeWrite({
-              sessionId, turnId, turnIndex, filePath, workspace, engine: engine || "codex", actor, actorLabel,
+            historyStore.captureBeforeWrite({
+              sessionId: sid, turnId, turnIndex, messageId, filePath, workspace: ws, engine: engine || "codex", actor, actorLabel,
             });
           } else {
-            fileHistoryStore.recordAfterWrite({ sessionId, turnId, filePath });
+            historyStore.recordAfterWrite({ sessionId: sid, turnId, filePath });
           }
         }
       } catch {}

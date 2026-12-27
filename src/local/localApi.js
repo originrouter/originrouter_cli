@@ -6,6 +6,7 @@ import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { deleteLocalAgentConversation } from "../agent/agentConversationDeletion.js";
 import { computeRepoFingerprint } from "../team/repoFingerprint.js";
+import { resolveSessionConversationFile, sessionEngineFor } from "../rewind/conversationFileResolver.js";
 // Stage 3: Daemon local HTTP API.
 //
 // Bound to 0.0.0.0 by default — see [DEFAULT_BIND_ADDRESS]. The browser-facing
@@ -363,6 +364,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     fileHistoryStore: ctx.fileHistoryStore || null,
     repoRadarCoordinator: ctx.repoRadarCoordinator || null,
     ephemeralGrantBroker: ctx.ephemeralGrantBroker || null,
+    teamRuntimeService: ctx.teamRuntimeService || null,
     runtimeTaskStore: ctx.runtimeTaskStore || null,
     runtimeSupervisor: ctx.runtimeSupervisor || null,
     scheduledTaskScheduler: ctx.scheduledTaskScheduler || null,
@@ -1835,12 +1837,16 @@ async function dispatch(ctx, req, res) {
         }
         if (req.method !== "POST") return sendError(res, 405, "Method not allowed");
         const body = await readJsonBody(req).catch(() => ({}));
+        const conversationFile = resolveSessionConversationFile(ctx, sessionId);
+        const engine = sessionEngineFor(ctx, sessionId);
         if (op === "preview") {
           return sendOk(res, ctx.fileHistoryStore.previewRewind({
             sessionId,
             targetTurnId: body?.targetTurnId,
             workspace: body?.workspace || "",
             actor: "owner",
+            conversationFile: conversationFile
+              || (["claude", "codex"].includes(engine) ? "" : undefined),
           }));
         }
         if (op === "execute") {
@@ -1853,7 +1859,9 @@ async function dispatch(ctx, req, res) {
             mode: body?.mode || "code_and_chat",
             workspace: body?.workspace || "",
             conflictResolutions: body?.conflictResolutions || {},
-            conversationFile: body?.conversationFile || null,
+            // Always the CLI-resolved, whitelisted transcript; a path from
+            // the caller is never trusted.
+            conversationFile: conversationFile || null,
             stopLiveSession,
             actor: "owner",
           }));
@@ -1914,6 +1922,36 @@ async function dispatch(ctx, req, res) {
     if (pathname === "/agent/local/team/radar/peers" && req.method === "GET" && ctx.repoRadarCoordinator) {
       const fp = url.searchParams.get("repoFingerprint") || "";
       return sendOk(res, { peers: ctx.repoRadarCoordinator.listActivePeers(fp) });
+    }
+    const teamRoute = pathname.match(
+      /^\/agent\/local\/team\/(forks\/(?:export|import)|shared-kit\/sync|grants\/(?:issue|revoke))$/,
+    );
+    if (teamRoute) {
+      if (req.method !== "POST") return sendError(res, 405, "Method not allowed");
+      if (!ctx.teamRuntimeService) {
+        return sendError(res, 503, "Team runtime is unavailable on this device", { reason: "team_runtime_unavailable" });
+      }
+      const body = await readJsonBody(req).catch(() => null);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return sendError(res, 400, "Invalid request body", { reason: "invalid_request_body" });
+      }
+      const action = teamRoute[1];
+      try {
+        let data;
+        if (action === "forks/export") data = await ctx.teamRuntimeService.exportFork(body);
+        else if (action === "forks/import") data = await ctx.teamRuntimeService.importFork(body);
+        else if (action === "shared-kit/sync") data = await ctx.teamRuntimeService.syncSharedKit(body);
+        else if (action === "grants/issue") data = await ctx.teamRuntimeService.issueGrant(body);
+        else data = await ctx.teamRuntimeService.revokeGrant(body);
+        return sendOk(res, data);
+      } catch (error) {
+        const status = Number(error?.statusCode) || 500;
+        const reason = error?.code || "team_operation_failed";
+        if (status === 404 && reason === "unsupported") {
+          return sendError(res, 404, "Current CLI version does not support this operation", { reason: "unsupported" });
+        }
+        return sendError(res, status, error?.message || "Team operation failed", { reason });
+      }
     }
     if (pathname === "/agent/local/context/file") {
       if (req.method !== "GET") return sendError(res, 403, "Context files are read-only");

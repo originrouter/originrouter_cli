@@ -267,6 +267,7 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
     cwd,
     nativeConfig: useNativeConfig,
     runtime: requestedRuntime,
+    sessionId,
   });
   const executor = typeof adapter.createExecutor === 'function' ? adapter.createExecutor() : createExecutor(
     normalizeExecutor(options.executor || DEFAULT_EXECUTOR),

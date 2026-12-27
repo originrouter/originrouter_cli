@@ -5,6 +5,7 @@ import { agyPromptContent } from "../adapters/agy/acpContent.js";
 import { attachmentRefForClient } from "../attachments/sessionAttachmentStore.js";
 import { materializeIncomingAttachments } from "../attachments/ossAttachmentTransfer.js";
 import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
+import { resolveSessionConversationFile, sessionEngineFor } from "../rewind/conversationFileResolver.js";
 /** The code the App recognises for "this device does not have the session yet". */
 export const SESSION_NOT_REGISTERED = "session_not_registered";
 const TRANSCRIPT_PENDING = "transcript_pending";
@@ -141,6 +142,14 @@ export class ExternalAgentRelayRouter {
         const stopLiveSession = this.registry?.has?.(payload.sessionId)
           ? async () => { try { await this.registry.stopSession?.(payload.sessionId); } catch {} }
           : null;
+        const conversationFile = resolveSessionConversationFile({
+          externalAgentRegistry: this.registry,
+          agentCatalog: this.catalog,
+        }, payload.sessionId);
+        const engine = sessionEngineFor({
+          externalAgentRegistry: this.registry,
+          agentCatalog: this.catalog,
+        }, payload.sessionId);
         if (payload.type === "agent.rewind.status") {
           result.data = this.fileHistoryStore.getStatus(payload.sessionId);
         } else if (payload.type === "agent.rewind.preview") {
@@ -149,15 +158,23 @@ export class ExternalAgentRelayRouter {
             targetTurnId: payload.targetTurnId,
             workspace: payload.workspace || "",
             actor: "owner",
+            conversationFile: conversationFile
+              || (["claude", "codex"].includes(engine) ? "" : undefined),
           });
         } else if (payload.type === "agent.rewind.execute") {
+          if (!["code_and_chat", "code_only", "chat_only"].includes(payload.mode || "code_and_chat")) {
+            throw Object.assign(new Error("Invalid rewind mode"), { code: "invalid_rewind_mode", statusCode: 400 });
+          }
+          // The CLI resolves the native transcript itself. A client-supplied
+          // path is never trusted: only the locally resolved, whitelisted
+          // file (inside ~/.claude/projects or ~/.codex/sessions) is used.
           result.data = await this.fileHistoryStore.executeRewind({
             sessionId: payload.sessionId,
             targetTurnId: payload.targetTurnId,
             mode: payload.mode || "code_and_chat",
             workspace: payload.workspace || "",
             conflictResolutions: payload.conflictResolutions || {},
-            conversationFile: payload.conversationFile || null,
+            conversationFile: conversationFile || null,
             stopLiveSession,
             actor: "owner",
           });
@@ -175,6 +192,52 @@ export class ExternalAgentRelayRouter {
         result.reason = result.error;
         if (error.blockers) result.blockers = error.blockers;
         if (error.conflicts) result.conflicts = error.conflicts;
+      }
+      await reply(`${payload.type}.result`, result);
+      return true;
+    }
+
+    if (typeof payload.type === "string" && payload.type.startsWith("agent.team.")
+        && !payload.type.endsWith(".result")) {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (payload.__originrouterTeamGrant) {
+          throw Object.assign(new Error("Only the session owner may manage team settings"), {
+            code: "owner_only", statusCode: 403,
+          });
+        }
+        const service = this.teamRuntimeService;
+        if (!service) throw Object.assign(new Error(), { code: "unsupported", statusCode: 404 });
+        const type = payload.type;
+        if (type === "agent.team.fork.export") {
+          result.data = await service.exportFork(payload);
+        } else if (type === "agent.team.fork.import") {
+          result.data = await service.importFork(payload);
+        } else if (type === "agent.team.shared_kit.sync") {
+          result.data = await service.syncSharedKit(payload);
+        } else if (type === "agent.team.grant.issue") {
+          result.data = await service.issueGrant(payload);
+        } else if (type === "agent.team.grant.revoke") {
+          result.data = await service.revokeGrant(payload);
+        } else if (type === "agent.team.fingerprint") {
+          result.data = service.computeRepoFingerprint(payload.cwd);
+        } else if (type === "agent.team.radar.settings.get") {
+          result.data = service.getRadarSettings();
+        } else if (type === "agent.team.radar.settings.set") {
+          result.data = service.setRadarSettings(payload);
+        } else if (type === "agent.team.radar.peers") {
+          result.data = service.listRadarPeers(payload.repoFingerprint || "");
+        } else {
+          throw Object.assign(new Error(), { code: "unsupported", statusCode: 404 });
+        }
+        result.ok = true;
+      } catch (error) {
+        result.ok = false;
+        result.error = error.code || "team_operation_failed";
+        result.reason = result.error;
+        if (error.statusCode) result.statusCode = error.statusCode;
       }
       await reply(`${payload.type}.result`, result);
       return true;

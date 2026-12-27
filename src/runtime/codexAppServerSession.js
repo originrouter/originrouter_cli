@@ -92,6 +92,7 @@ import { createTelemetryPipeline } from "../telemetry/index.js";
 import { RewindSettingsService } from "../rewind/rewindSettings.js";
 import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
 import { createTurnRewindHookObserver } from "../rewind/turnRewindHooks.js";
+import { createRewindTurnTracker, countTranscriptTurns } from "../rewind/turnTracker.js";
 import { codexAgentGatewayConfigArgs } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import { codexInteraction } from "./codexInteraction.js";
@@ -321,16 +322,6 @@ export async function runCodexAppServerSession(rawArgs) {
     uploadOwner: options.telemetryOwner === "1",
   });
   const repoRadar = options.repoRadar || null;
-  let rewindObserver = options.rewindObserver || null;
-  if (!rewindObserver) {
-    try {
-      const settingsService = new RewindSettingsService({ stateDir });
-      const fileHistoryStore = new FileHistoryStore({ stateDir, settingsService });
-      rewindObserver = createTurnRewindHookObserver({ store: fileHistoryStore, engine: "codex", workspace: cwd });
-    } catch {
-      rewindObserver = null;
-    }
-  }
   // A launch-time --model becomes a session override rather than Codex's own
   // model string: Codex must keep asking for the route alias, or the gateway
   // has nothing to translate. Every transport with a gateway in front of the
@@ -460,6 +451,27 @@ export async function runCodexAppServerSession(rawArgs) {
   let transcriptPath = resumeInfo?.rolloutPath || null;
   let codexStderrTail = "";
   let currentTurnId = null;
+  const rewindTurns = createRewindTurnTracker({
+    initialIndex: countTranscriptTurns("codex", transcriptPath || ""),
+  });
+  let rewindObserver = options.rewindObserver || null;
+  if (!rewindObserver) {
+    try {
+      const settingsService = new RewindSettingsService({ stateDir });
+      const fileHistoryStore = new FileHistoryStore({ stateDir, settingsService });
+      rewindObserver = createTurnRewindHookObserver({
+        fileHistoryStore,
+        sessionId: () => sessionId,
+        engine: "codex",
+        workspace: () => cwd,
+        turnIdProvider: () => rewindTurns.currentTurnId(),
+        turnIndexProvider: () => rewindTurns.currentTurnIndex(),
+        messageIdProvider: () => rewindTurns.currentMessageId(),
+      });
+    } catch {
+      rewindObserver = null;
+    }
+  }
   const nativeTurnState = new CodexTurnState();
   const threadStatusTracker = new CodexAuthoritativeThreadTracker();
   let compactRequest = null;
@@ -1220,10 +1232,16 @@ export async function runCodexAppServerSession(rawArgs) {
         JSON.stringify([rawEvent.thread_id || threadId || null, rawEvent.call_id]),
         rawEvent.changes,
       );
+      if (rewindObserver?.onCodexFileChange && rawEvent.changes) {
+        try { rewindObserver.onCodexFileChange(rawEvent.changes, { phase: "before" }); } catch {}
+      }
     } else if (rawEvent.type === "patch_apply_end" && rawEvent.call_id) {
       pendingFileChanges.delete(
         JSON.stringify([rawEvent.thread_id || threadId || null, rawEvent.call_id]),
       );
+      if (rewindObserver?.onCodexFileChange && rawEvent.changes) {
+        try { rewindObserver.onCodexFileChange(rawEvent.changes, { phase: "after" }); } catch {}
+      }
     }
     // The app-server transport is initialized before the managed thread and
     // OriginRouter session exist. Emit one ready event only after thread/start.
@@ -1276,6 +1294,12 @@ export async function runCodexAppServerSession(rawArgs) {
     }
     if (rawEvent.type === "task_started") {
       outputSampler.reset(currentTurnId);
+      const turnId = currentTurnId || rawEvent.turn_id || null;
+      if (rewindTurns.activeTurn()) rewindTurns.updateTurnId(turnId);
+      else rewindTurns.beginTurn({ turnId });
+    }
+    if (rawEvent.type === "task_complete" || rawEvent.type === "turn_aborted") {
+      rewindTurns.endTurn();
     }
     if (rawEvent.type === "codex.notification" && rawEvent.method === "item/agentMessage/delta") {
       const delta = codexStreamDelta(rawEvent, currentTurnId, threadId);
@@ -1718,11 +1742,24 @@ export async function runCodexAppServerSession(rawArgs) {
     }
     if (!text && !staged.length) return false;
     const input = staged.length ? buildCodexAppServerInputs(text, staged) : textInput(text);
+    if (origin !== "supervisor" && origin !== "command") {
+      const normalizedMessageId = typeof messageId === "string" && messageId.trim() ? messageId.trim() : null;
+      const active = rewindTurns.activeTurn();
+      if (!active) {
+        rewindTurns.beginTurn({ turnId: currentTurnId || null, messageId: normalizedMessageId });
+      } else if (currentTurnId && active.turnId !== currentTurnId) {
+        // A new native turn started while the previous bookkeeping was open.
+        rewindTurns.endTurn();
+        rewindTurns.beginTurn({ turnId: currentTurnId, messageId: normalizedMessageId });
+      } else if (normalizedMessageId && !active.messageId) {
+        rewindTurns.assignMessageId?.(normalizedMessageId);
+      }
+    }
     if (!currentTurnId) {
       await sendAgentEvent({
         type: "agent.task.started",
         provider: "codex",
-        id: messageId || `turn:${Date.now()}`,
+        id: messageId || rewindTurns.currentTurnId() || `turn:${Date.now()}`,
         userTurnStarted: origin !== "supervisor" && origin !== "command",
       });
     }
@@ -1774,6 +1811,7 @@ export async function runCodexAppServerSession(rawArgs) {
       collaborationMode: collaborationModeWithInstructions(currentMode, model, sessionEffort),
     }));
     currentTurnId = nativeTurnState.acknowledgeStart(result?.turn?.id, currentTurnId);
+    if (rewindTurns.activeTurn()) rewindTurns.updateTurnId(currentTurnId);
     const gatewayResponseIds = gatewayResponseIdsFromTurnResult(result);
     if (gatewayResponseIds.length) {
       await sendAgentEvent({

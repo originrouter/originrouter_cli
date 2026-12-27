@@ -38,7 +38,7 @@ function safeSessionSegment(sessionId) {
   return `s_${createHash("sha256").update(s).digest("hex").slice(0, 32)}`;
 }
 
-function isAllowedConversationFile(filePath) {
+export function isAllowedConversationFile(filePath) {
   if (!filePath || typeof filePath !== "string") return false;
   const trimmed = filePath.trim();
   if (!trimmed.endsWith(".jsonl") || !existsSync(trimmed) || isSymlinkPath(trimmed)) {
@@ -573,7 +573,7 @@ export class FileHistoryStore {
   /**
    * 1-second safe preview before any disk mutation.
    */
-  previewRewind({ sessionId, targetTurnId, workspace = "", actor = "owner" }) {
+  previewRewind({ sessionId, targetTurnId, workspace = "", actor = "owner", conversationFile = undefined }) {
     if (actor !== "owner") {
       throw Object.assign(new Error("Only the session owner may rewind"), {
         code: "owner_only_rewind",
@@ -648,7 +648,15 @@ export class FileHistoryStore {
       });
     }
 
-    const supportsChatRewind = ["claude", "codex"].includes(manifest.engine);
+    const chatEngineSupported = ["claude", "codex"].includes(manifest.engine);
+    // When the caller has resolved the session's native transcript path, the
+    // preview must tell the truth about whether chat truncation can actually
+    // happen; an unresolved or non-whitelisted file means code-only rewind.
+    const hasResolvedTranscript = conversationFile === undefined
+      ? null
+      : Boolean(conversationFile && isAllowedConversationFile(conversationFile));
+    const supportsChatRewind = chatEngineSupported
+      && (hasResolvedTranscript === null || hasResolvedTranscript);
 
     return {
       sessionId,

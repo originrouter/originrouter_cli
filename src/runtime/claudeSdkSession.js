@@ -113,6 +113,10 @@ import {
 } from "./claudeConversationHistory.js";
 import { mapClaudeSdkMessage } from "./claudeSdkEvents.js";
 import { withClaudePermissionSafety } from "../adapters/claude/hookSettings.js";
+import { RewindSettingsService } from "../rewind/rewindSettings.js";
+import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
+import { createTurnRewindHookObserver } from "../rewind/turnRewindHooks.js";
+import { createRewindTurnTracker, countTranscriptTurns } from "../rewind/turnTracker.js";
 import { isDeviceToolInteractionId, PendingInteractionRegistry } from "./pendingInteractionRegistry.js";
 import { isCollaborationSessionPayload } from "./agentSessionKind.js";
 import { protectOriginrouterCodingEnv } from "./originrouterCodingAuthProxy.js";
@@ -676,6 +680,37 @@ export async function runClaudeSdkSession(rawArgs) {
   const resolveClaudeTranscript = (nativeId) =>
     findClaudeTranscriptPath(nativeId, cwd) || claudeTranscriptPathForSession(cwd, nativeId);
   let transcriptPath = resolveClaudeTranscript(claudeSessionId);
+  const rewindTurns = createRewindTurnTracker({
+    initialIndex: countTranscriptTurns("claude", transcriptPath || ""),
+  });
+  let rewindObserver = options.rewindObserver || null;
+  if (!rewindObserver) {
+    try {
+      const settingsService = new RewindSettingsService({ stateDir });
+      const fileHistoryStore = new FileHistoryStore({ stateDir, settingsService });
+      rewindObserver = createTurnRewindHookObserver({
+        fileHistoryStore,
+        sessionId: () => sessionId,
+        engine: "claude",
+        workspace: () => cwd,
+        turnIdProvider: () => rewindTurns.currentTurnId(),
+        turnIndexProvider: () => rewindTurns.currentTurnIndex(),
+        messageIdProvider: () => rewindTurns.currentMessageId(),
+      });
+    } catch {
+      rewindObserver = null;
+    }
+  }
+  const beginRewindTurn = ({ turnId = null, messageId = null } = {}) => {
+    const active = rewindTurns.activeTurn();
+    if (active) {
+      if (turnId) rewindTurns.updateTurnId(turnId);
+      if (messageId) rewindTurns.assignMessageId(messageId);
+      return active;
+    }
+    return rewindTurns.beginTurn({ turnId, messageId });
+  };
+  const endRewindTurn = () => rewindTurns.endTurn();
   // Claude Code names the session itself, and it does so *after* the first
   // turn: the name lands in the transcript as an `ai-title` record. Until
   // then there is no title, and the placeholder stands — which is the truth,
@@ -868,6 +903,23 @@ export async function runClaudeSdkSession(rawArgs) {
       supervisorTurnId = String(event.id || `supervisor-turn-${randomUUID()}`);
       outputSampler.reset(supervisorTurnId);
       event = { ...event, supervisorTurnId };
+      // `agent.task.started` fires for every user prompt AND for slash
+      // commands / side questions; only a user-initiated prompt opens a
+      // rewind turn so transcript turn indices stay aligned with user turns.
+      if (event.userTurnStarted === true) beginRewindTurn({ turnId: supervisorTurnId });
+    }
+    if (event.type === "user.text" && typeof event.eventId === "string"
+        && event.eventId.startsWith("local-message-")
+        && event.origin !== "supervisor" && !event.commandName) {
+      const messageId = event.eventId.slice("local-message-".length);
+      if (messageId) {
+        if (!rewindTurns.activeTurn()) beginRewindTurn({ turnId: supervisorTurnId || messageId });
+        rewindTurns.assignMessageId(messageId);
+      }
+    }
+    if (["agent.task.completed", "agent.task.complete", "agent.task.failed", "agent.task.aborted"].includes(event.type)
+        && !(event.fullyIdle === false || event.backgroundActive === true)) {
+      endRewindTurn();
     }
     if (event.type === "agent.turn.state") {
       const nextState = String(event.state || "").trim().toLowerCase();
@@ -1944,6 +1996,12 @@ export async function runClaudeSdkSession(rawArgs) {
         id: payload.messageId || payload.commandId,
         userTurnStarted: payload.origin !== "supervisor",
       });
+      if (payload.origin !== "supervisor") {
+        const mid = payload.messageId || payload.commandId || null;
+        const active = rewindTurns.activeTurn();
+        if (active) rewindTurns.updateTurnId(payload.messageId || payload.commandId || active.turnId);
+        if (mid) rewindTurns.assignMessageId(mid);
+      }
       messageQueue.push(toUserMessage(staged.length ? buildClaudeSdkUserContent(text, staged) : text));
       await sendAgentEvent({
         type: "user.text",
@@ -2279,6 +2337,24 @@ export async function runClaudeSdkSession(rawArgs) {
           ...(originrouterMcp ? { originrouter: originrouterMcp } : {}),
           ...(deviceMcp ? { originrouter_device: deviceMcp } : {}),
         },
+        ...(rewindObserver ? {
+          hooks: {
+            PreToolUse: [{
+              matcher: "*",
+              hooks: [async (input) => {
+                try { rewindObserver.onPreToolUse(input); } catch {}
+                return { continue: true };
+              }],
+            }],
+            PostToolUse: [{
+              matcher: "*",
+              hooks: [async (input) => {
+                try { rewindObserver.onPostToolUse(input); } catch {}
+                return { continue: true };
+              }],
+            }],
+          },
+        } : {}),
         includeHookEvents: true,
         includePartialMessages: true,
         forwardSubagentText: true,
@@ -2430,6 +2506,8 @@ export async function runClaudeSdkSession(rawArgs) {
         id: launchId,
         userTurnStarted: true,
       });
+      if (!rewindTurns.activeTurn()) beginRewindTurn({ turnId: launchId });
+      rewindTurns.assignMessageId(launchId);
       messageQueue.push(toUserMessage(initialMessage));
       await sendAgentEvent({
         type: "user.text",

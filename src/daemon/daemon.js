@@ -101,6 +101,7 @@ import { RewindSettingsService } from "../rewind/rewindSettings.js";
 import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
 import { RepoRadarCoordinator } from "../team/repoRadar.js";
 import { EphemeralGrantBroker } from "../team/ephemeralGrantBroker.js";
+import { TeamRuntimeService } from "../team/teamRuntimeService.js";
 import { ExternalAgentRelayRouter } from "./externalAgentRelayRouter.js";
 import { ensureRemoteCodingIdentity } from "../crypto/remoteCodingE2ee.js";
 import { RemoteCodingBridge } from "./remoteCodingBridge.js";
@@ -618,6 +619,18 @@ export async function startDaemon(args) {
   externalAgentRelayRouter.fileHistoryStore = fileHistoryStore;
   externalAgentRelayRouter.repoRadarCoordinator = repoRadarCoordinator;
   externalAgentRelayRouter.ephemeralGrantBroker = ephemeralGrantBroker;
+  const teamRuntimeService = new TeamRuntimeService({
+    stateDir,
+    deviceId: () => effectiveDeviceId,
+    apiClient: createDriveApiClient(captureRelayAccountContext(stateDir)),
+    externalAgentRegistry,
+    agentCatalog,
+    grantBroker: ephemeralGrantBroker,
+    radarCoordinator: repoRadarCoordinator,
+    rewindStore: fileHistoryStore,
+    rotateGroupKey: (sessionId) => { try { deviceE2eeRelay?.rotateSessionGroupKey?.(sessionId); } catch {} },
+  });
+  externalAgentRelayRouter.teamRuntimeService = teamRuntimeService;
   const extensionService = new ExtensionService({
     stateDir, catalog: agentCatalog, deviceId: effectiveDeviceId,
   });
@@ -853,6 +866,7 @@ export async function startDaemon(args) {
     fileHistoryStore,
     repoRadarCoordinator,
     ephemeralGrantBroker,
+    teamRuntimeService,
     configProvider: () => readConfig(),
     startedAt,
     pid: process.pid,

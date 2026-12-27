@@ -33,6 +33,7 @@ import { displaySafeToolInput, toolInputContainsSecret } from '../runtime/displa
 import { observeAgyLocalInput, reconcileAgyLocalDraft, agyEditorDraft } from './agy/nativeInput.js';
 import { TerminalResponseFilter } from '../utils/terminalResponses.js';
 import { buildCommandResultEvent, contextCompactionEvent } from '../agent/slashCommands.js';
+import { createRewindTurnTracker, countTranscriptTurns } from '../rewind/turnTracker.js';
 
 const ORIGINROUTER_NATIVE_DEVICE_MCP_SERVER = 'originrouter_native_device';
 const ORIGINROUTER_NATIVE_DEVICE_TOOLS = new Set([
@@ -163,7 +164,29 @@ export class AgyAdapter extends TerminalAdapter {
     if (!namedId && new.target === AgyAdapter) this.launchOffsets = agyTranscriptOffsets(home);
     this.bindNativeConversation(namedId, { launch: true });
     this.model = agyOption(this.args, '--model') || this.model;
+    this.rewindTurns = createRewindTurnTracker();
+    this.rewindTurnBaselineLoaded = false;
     this.resetScreen();
+  }
+
+  currentRewindTurnId() {
+    return this.rewindTurns.currentTurnId();
+  }
+
+  currentRewindTurnIndex() {
+    return this.rewindTurns.currentTurnIndex();
+  }
+
+  currentRewindMessageId() {
+    return this.rewindTurns.currentMessageId();
+  }
+
+  ensureRewindTurnBaseline() {
+    if (this.rewindTurnBaselineLoaded) return;
+    this.rewindTurnBaselineLoaded = true;
+    const path = this.transcriptPath || this.getTranscriptPath?.() || '';
+    const existing = countTranscriptTurns('agy', path);
+    if (existing > 0) this.rewindTurns.reset({ initialIndex: existing });
   }
   bindNativeConversation(id, { launch = false } = {}) {
     if (!id || this.switchTarget || id === this.nativeSessionId) return;
@@ -595,6 +618,8 @@ export class AgyAdapter extends TerminalAdapter {
       if (this.inFlightMessage?.isCommand) { clearTimeout(this.inFlightMessage.timer); this.inFlightMessage = null; this.saveQueue(); }
       const wasBusy = this.busy;
       this.busy = true; this.fullyIdle = false; this.ready = false;
+      this.ensureRewindTurnBaseline();
+      if (!this.rewindTurns.activeTurn() && !wasBusy) this.rewindTurns.beginTurn({});
       this.publishAuthoritativeTurnState('running', 'pre_invocation', {
         emitTaskStart: true, force: !wasBusy,
       });
@@ -666,6 +691,7 @@ export class AgyAdapter extends TerminalAdapter {
         }
         this.authoritativeTurnState = this.fullyIdle ? 'idle' : 'running';
         this.lastStopIdleAt = fullyIdle ? Date.now() : 0;
+        if (this.fullyIdle) this.rewindTurns.endTurn();
         this.pendingEvents.push({
           type: hasError ? 'agent.task.failed' : canceled ? 'agent.task.aborted' : 'agent.task.complete',
           provider: 'agy',
@@ -1010,18 +1036,26 @@ export class AgyAdapter extends TerminalAdapter {
     this.submittedInputs.push({ text: compact ? '/compact' : text.trim(), createdAt, receiptEventId, messageId: id,
       nativeSessionId: this.nativeSessionId, commandName, requestId: isCommand ? id : null, compaction });
     if (this.submittedInputs.length > 16) this.submittedInputs.shift();
-    if (receiptEventId) this.pendingEvents.push({
-      type: 'user.text', provider: 'agy', text, eventId: receiptEventId, createdAt,
-      userTurnStarted: !isCommand && !fromSupervisor,
-      ...(() => {
-        if (!text.includes('[OriginRouter Attachment:')) return {};
-        const attachments = collectTranscriptAttachments({
-          text, context: this.attachmentContext?.(), messageId: receiptEventId,
-        });
-        return attachments.length ? { attachments } : {};
-      })(),
-      ...(commandName ? { commandName } : {}),
-    });
+    if (receiptEventId) {
+      this.ensureRewindTurnBaseline();
+      if (this.rewindTurns.activeTurn()) {
+        if (id) this.rewindTurns.assignMessageId(id);
+      } else if (!isCommand && !fromSupervisor) {
+        this.rewindTurns.beginTurn({ turnId: null, messageId: id || null });
+      }
+      this.pendingEvents.push({
+        type: 'user.text', provider: 'agy', text, eventId: receiptEventId, createdAt,
+        userTurnStarted: !isCommand && !fromSupervisor,
+        ...(() => {
+          if (!text.includes('[OriginRouter Attachment:')) return {};
+          const attachments = collectTranscriptAttachments({
+            text, context: this.attachmentContext?.(), messageId: receiptEventId,
+          });
+          return attachments.length ? { attachments } : {};
+        })(),
+        ...(commandName ? { commandName } : {}),
+      });
+    }
   }
   finishCompaction(phase) {
     const compact = this.activeCompaction;

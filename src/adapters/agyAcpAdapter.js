@@ -103,7 +103,11 @@ export class AgyAcpAdapter extends AgyAdapter {
       : agyPromptContent(message, payload.content, capabilities);
     if (!prompt) return false;
     const starting = !this.busy;
-    if (starting) { this.turnId = randomUUID(); this.turnError = null; this.canceled = false; this.toolCalls.clear(); }
+    if (starting) {
+      this.turnId = randomUUID(); this.turnError = null; this.canceled = false; this.toolCalls.clear();
+      this.ensureRewindTurnBaseline();
+      this.rewindTurns.beginTurn({ turnId: this.turnId, messageId: payload.messageId || null });
+    }
     const turnId = this.turnId, request = {};
     this.activePrompts.add(request);
     this.everInvoked = true;
@@ -149,6 +153,7 @@ export class AgyAcpAdapter extends AgyAdapter {
       }
     }
     if (this.activePrompts.size) return;
+    this.rewindTurns.endTurn();
     this.busy = false;
     this.fullyIdle = true;
     this.authoritativeTurnState = 'idle';

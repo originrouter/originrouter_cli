@@ -13,6 +13,7 @@ import { CodexJsonlScanner, readCodexConversationHistory } from "./codex/jsonlSc
 import { CodexAuthoritativeThreadTracker } from "./codex/turnState.js";
 import { assertNoCodexBypassFlag, assertSupportedCodexApprovalPolicy, buildCodexCollaborationMode } from "../runtime/codexAppServerPrimitives.js";
 import { codexEffortLevelsForConfig } from "../runtime/codexModelCatalog.js";
+import { createRewindTurnTracker, countTranscriptTurns } from "../rewind/turnTracker.js";
 import { knownDefaultEffort } from "../runtime/modelEffortCatalog.js";
 import { NativeModelControl } from "../runtime/nativeModelControl.js";
 import {
@@ -62,6 +63,27 @@ export class CodexAdapter extends TerminalAdapter {
     this.nativeModelControl = null;
     this.settingsTail = Promise.resolve();
     this.threadStatusTracker = new CodexAuthoritativeThreadTracker();
+    this.rewindTurns = createRewindTurnTracker();
+  }
+
+  currentRewindTurnId() {
+    return this.rewindTurns.currentTurnId();
+  }
+
+  currentRewindTurnIndex() {
+    return this.rewindTurns.currentTurnIndex();
+  }
+
+  currentRewindMessageId() {
+    return this.rewindTurns.currentMessageId();
+  }
+
+  ensureRewindTurnBaseline() {
+    if (this.rewindTurnBaselineLoaded) return;
+    this.rewindTurnBaselineLoaded = true;
+    const path = this.nativeThread?.path || this.scanner?.transcriptPath || "";
+    const existing = countTranscriptTurns("codex", path);
+    if (existing > 0) this.rewindTurns.reset({ initialIndex: existing });
   }
 
   setRoutedModel(model) {
@@ -351,6 +373,13 @@ export class CodexAdapter extends TerminalAdapter {
         // Late tool rows then stay on the correct side of the turn end.
         onTurn: (threadId, turnId, method) => {
           if (this.nativeThread?.id !== threadId || !turnId) return;
+          this.ensureRewindTurnBaseline();
+          if (method === "turn/started") {
+            if (this.rewindTurns.activeTurn()) this.rewindTurns.updateTurnId(turnId);
+            else this.rewindTurns.beginTurn({ turnId });
+          } else if (method === "turn/completed") {
+            this.rewindTurns.endTurn();
+          }
           this.rolloutBoundary = { turnId, start: method === "turn/started" };
           if (!this.rolloutWatcher && this.nativeThread.path && onEventsReady) {
             try {
@@ -359,6 +388,10 @@ export class CodexAdapter extends TerminalAdapter {
             } catch { /* Periodic reconciliation covers unavailable files. */ }
           }
           onEventsReady?.();
+        },
+        onFileChange: (changes, { phase } = {}) => {
+          if (!changes) return;
+          try { this.rewindObserver?.onCodexFileChange?.(changes, { phase: phase || "before" }); } catch {}
         },
         onThreadStatus: (notifiedThreadId, status) => {
           const observed = this.threadStatusTracker.observeStatus(notifiedThreadId, status);
@@ -383,6 +416,8 @@ export class CodexAdapter extends TerminalAdapter {
             this.previousThread = this.nativeThread;
             this.scanner = new CodexJsonlScanner({ cwd: this.cwd, startedAt: this.startedAt });
             this.scanner.attachmentContext = this.attachmentContext;
+            this.rewindTurns.reset({ initialIndex: countTranscriptTurns("codex", thread.path || "") });
+            this.rewindTurnBaselineLoaded = true;
             const initialStatus = this.threadStatusTracker.reset(thread.id, thread.status);
             if (initialStatus.changed) {
               this.pendingEvents.push({
@@ -457,6 +492,11 @@ export class CodexAdapter extends TerminalAdapter {
       // pendingApprovals. We resolve them BEFORE running the mapper
       // so the relay sees the per-card denial first, then the
       // adapter.status event that summarises the session end.
+      if (event.type === "patch_apply_begin" && event.changes) {
+        try { this.rewindObserver?.onCodexFileChange?.(event.changes, { phase: "before" }); } catch {}
+      } else if (event.type === "patch_apply_end" && event.changes) {
+        try { this.rewindObserver?.onCodexFileChange?.(event.changes, { phase: "after" }); } catch {}
+      }
       if (event.type === "codex.app_server.exit" || event.type === "codex.app_server.force_kill") {
         for (const [callId, pending] of this.pendingApprovals) {
           pending.resolve("denied");
@@ -515,8 +555,12 @@ export class CodexAdapter extends TerminalAdapter {
   // Keep the TUI in control of its composer, queue and native shortcuts.
   // Bracketed paste gives multiline and burst input an explicit end before
   // Enter. A successful PTY write alone cannot confirm native submission.
-  async submitRemoteMessage(executor, message, { isCommand, onRefusal, requestId, stagedAttachments = [] } = {}) {
+  async submitRemoteMessage(executor, message, { isCommand, onRefusal, requestId, messageId, stagedAttachments = [] } = {}) {
     if (this.submission) return false;
+    if (!isCommand && !this.rewindTurns.activeTurn()) {
+      this.ensureRewindTurnBaseline();
+      this.rewindTurns.beginTurn({ turnId: null, messageId: messageId || requestId || null });
+    }
     if (stagedAttachments.length) message = buildPtyPromptText(message, stagedAttachments);
     const write = async options => {
       if (executor.submitMessage) return (await executor.submitMessage(message, options)) !== false;

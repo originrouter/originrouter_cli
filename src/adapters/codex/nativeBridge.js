@@ -105,7 +105,7 @@ export function codexBridgeArgs(args, cwd) {
 export async function startCodexNativeBridge({
   launch, cwd, env, sessionId, interactions, resolveInteraction, onAutoResolved,
   extraServerConfigArgs = [], appendedDeveloperInstructions = "", onSettingsUpdated,
-  onThread, onThreadStatus, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem,
+  onThread, onThreadStatus, onTurn, onTurnRequest, onReply, onCompactRequest, onCompactItem, onFileChange,
   probe = runCapture, spawnServer = spawnCommand,
 }) {
   const args = codexBridgeArgs(launch.args, cwd);
@@ -263,8 +263,11 @@ export async function startCodexNativeBridge({
     }
     if (item?.type === "fileChange" && item.id) {
       const key = JSON.stringify([threadId, item.id]);
+      const previousChanges = fileChanges.get(key);
       if (frame.method === "item/started") fileChanges.set(key, item.changes);
       if (frame.method === "item/completed") fileChanges.delete(key);
+      const approvedChanges = item.changes ?? previousChanges;
+      onFileChange?.(approvedChanges, { phase: frame.method === "item/started" ? "before" : "after", threadId });
     }
     if (frame.method === "serverRequest/resolved") {
       finish(frame.params.requestId, "server_resolved");

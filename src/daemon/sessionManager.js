@@ -783,7 +783,7 @@ export class SessionManager {
     const command = payload.command || "bash";
     const args = payload.args || [];
     const agent = payload.agent || (command === "claude" || command === "codex" ? command : "terminal");
-    const adapter = this.createAdapterFn({ agent, command, args, cwd });
+    const adapter = this.createAdapterFn({ agent, command, args, cwd, sessionId });
     const executorKind = this.defaultExecutor;
     const executor = this.createExecutorFn(executorKind);
 

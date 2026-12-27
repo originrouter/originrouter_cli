@@ -28,6 +28,7 @@ import { clampReasoningEffortInBody } from "../runtime/agentModelRewrite.js";
 import { readerEffortLevels } from "../runtime/modelEffortCatalog.js";
 import { getStateDir, readConfig } from "../persistence/state.js";
 import { TerminalResponseFilter } from '../utils/terminalResponses.js';
+import { createRewindTurnTracker, countTranscriptTurns } from '../rewind/turnTracker.js';
 
 const CLAUDE_NATIVE_MODES = Object.freeze([
   { id: "default", label: "Default" },
@@ -488,6 +489,32 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.activeBackgroundTasks = 0;
     this.runningSubagents = new Set();
     this.lastIdleAt = 0;
+    this.rewindTurns = createRewindTurnTracker();
+    this.rewindTurnBaselineLoaded = false;
+  }
+
+  currentRewindTurnId() {
+    return this.rewindTurns.currentTurnId();
+  }
+
+  currentRewindTurnIndex() {
+    return this.rewindTurns.currentTurnIndex();
+  }
+
+  currentRewindMessageId() {
+    return this.rewindTurns.currentMessageId();
+  }
+
+  beginRewindTurn({ turnId = null, messageId = null } = {}) {
+    return this.rewindTurns.beginTurn({ turnId, messageId });
+  }
+
+  ensureRewindTurnBaseline() {
+    if (this.rewindTurnBaselineLoaded) return;
+    this.rewindTurnBaselineLoaded = true;
+    const path = this.rewindBaselineTranscriptPath || this.getTranscriptPath?.() || '';
+    const existing = countTranscriptTurns('claude', path);
+    if (existing > 0) this.rewindTurns.reset({ initialIndex: existing });
   }
 
   availableModes() {
@@ -1048,6 +1075,12 @@ export class ClaudeAdapter extends TerminalAdapter {
       onSessionStart: (sessionId, payload) => {
         this.sessionReady = true;
         this.nativeSessionId = sessionId;
+        this.rewindTurnBaselineLoaded = false;
+        this.rewindBaselineTranscriptPath = typeof payload?.transcript_path === "string" && payload.transcript_path
+          ? payload.transcript_path
+          : this.nativeSessionId
+            ? join(getClaudeProjectPath(this.cwd), `${sessionId}.jsonl`)
+            : "";
         this.checkInterruptedDraft = false;
         this.turnStartedMs = null;
         this.promptId = null;
@@ -1212,6 +1245,9 @@ export class ClaudeAdapter extends TerminalAdapter {
           hookEvent === "PostToolUseFailure" ||
           hookEvent === "PermissionDenied"
         ) {
+          if (hookEvent === "PostToolUse" && this.rewindObserver?.onPostToolUse) {
+            try { this.rewindObserver.onPostToolUse(payload); } catch {}
+          }
           const interactionId = this.findTerminalPermission(payload);
           if (interactionId) {
             const { callId = interactionId, attemptId } = this.pendingInteractionInputs.get(interactionId);
@@ -1281,6 +1317,8 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.turnStartedMs = Date.now();
           this.taskActive = true;
           this.authoritativeTurnState = "running";
+          this.ensureRewindTurnBaseline();
+          this.rewindTurns.beginTurn({ turnId: promptId, messageId: promptId });
         } else if (hookEvent === "Stop") {
           if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
           if (this.nativeSessionState === "waiting") return;
@@ -1308,6 +1346,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.cancelPendingInteractions({ reason: "turn_idle" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
+          this.rewindTurns.endTurn();
         } else if (hookEvent === "StopFailure") {
           if (payload.prompt_id && this.promptId && payload.prompt_id !== this.promptId) return;
           if (!this.taskActive && this.turnStartedMs) return;
@@ -1317,6 +1356,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.cancelPendingInteractions({ reason: "turn_failed" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
+          this.rewindTurns.endTurn();
         } else if (hookEvent === "SessionEnd") {
           this.taskActive = false;
           this.nativeTurnId = null;
@@ -1325,6 +1365,7 @@ export class ClaudeAdapter extends TerminalAdapter {
           this.cancelPendingInteractions({ reason: "session_ended" });
           this.authoritativeTurnState = "idle";
           this.lastIdleAt = Date.now();
+          this.rewindTurns.endTurn();
         }
         if (event) this.pendingEvents.push(event);
         if (event?.type.startsWith("agent.task.")) this.onEventsReady?.();
@@ -1399,6 +1440,8 @@ export class ClaudeAdapter extends TerminalAdapter {
     if (nextState === this.authoritativeTurnState) return;
     this.authoritativeTurnState = nextState;
     if (nextState === "running" && emitTaskStart) {
+      this.ensureRewindTurnBaseline();
+      if (!this.rewindTurns.activeTurn()) this.rewindTurns.beginTurn({});
       this.pendingEvents.push({ type: "agent.task.started", provider: "claude", source });
     } else {
       this.pendingEvents.push({
