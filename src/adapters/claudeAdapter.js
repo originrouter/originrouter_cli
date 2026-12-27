@@ -441,6 +441,8 @@ export class ClaudeAdapter extends TerminalAdapter {
     // production startClaudeHookServer. Tests pass a fake to avoid
     // spinning a real HTTP listener.
     this.hookServerFactory = hookServerFactory || startClaudeHookServer;
+    this.rewindObserver = null;
+    this.repoRadar = null;
     this.hookServer = null;
     this.hookSettingsPath = null;
     // Transport override written into the --settings file at beforeStart().
@@ -992,15 +994,49 @@ export class ClaudeAdapter extends TerminalAdapter {
     };
     this.sessionId = sessionId ?? null;
     const useTurnPlugin = onEventsReady && !this.isNonInteractive(this.args);
-    const version = useTurnPlugin || onPreToolUse ? await runCapture("claude", ["--version"]) : null;
+    const hasBuiltInToolHooks = Boolean(this.rewindObserver || this.repoRadar);
+    const composedPreToolUse = (typeof onPreToolUse === "function" || hasBuiltInToolHooks)
+      ? async (payload) => {
+          const toolName = String(payload?.tool_name || payload?.toolName || "");
+          const toolInput = payload?.tool_input || payload?.toolInput || {};
+          const filePath = toolInput?.file_path || toolInput?.path || toolInput?.notebook_path || "";
+          const isWriteTool = /^(Write|Edit|MultiEdit|NotebookEdit)$/i.test(toolName);
+          if (isWriteTool && filePath && this.repoRadar) {
+            const collision = await this.repoRadar.evaluateWriteCollision({
+              workspaceDir: this.cwd,
+              targetPath: filePath,
+            });
+            if (collision?.decision === "deny") {
+              return { decision: "deny", reason: collision.reason };
+            }
+          }
+          if (this.rewindObserver && typeof this.rewindObserver.onPreToolUse === "function") {
+            try {
+              this.rewindObserver.onPreToolUse({
+                ...payload,
+                session_id: payload?.session_id || this.sessionId || this.nativeSessionId || "default",
+                turn_id: payload?.turn_id || this.nativeTurnId || this.promptId || "turn_active",
+                cwd: payload?.cwd || this.cwd,
+              });
+            } catch {
+              // never block user workflow on backup store failure
+            }
+          }
+          if (typeof onPreToolUse === "function") {
+            return await Promise.resolve(onPreToolUse(payload));
+          }
+          return true;
+        }
+      : undefined;
+    const version = useTurnPlugin || composedPreToolUse ? await runCapture("claude", ["--version"]) : null;
     const revision = version?.ok ? version.output?.split(/\s+/)[0] : null;
-    const registerHttpPreToolUse = typeof onPreToolUse === "function" && Boolean(revision) &&
+    const registerHttpPreToolUse = typeof composedPreToolUse === "function" && Boolean(revision) &&
       [0, 1].includes(compareSemver(revision, CLAUDE_HTTP_PRE_TOOL_USE_VERSION));
     this.startedAt = Date.now();
     this.scanner = new ClaudeJsonlScanner({ transcriptPath: null, startedAt: this.startedAt });
     this.scanner.attachmentContext = attachmentContext;
     this.hookServer = await this.hookServerFactory({
-      onPreToolUse: registerHttpPreToolUse ? onPreToolUse : undefined,
+      onPreToolUse: registerHttpPreToolUse ? composedPreToolUse : undefined,
       // How long the hook server may hold a permission open before answering
       // Claude Code with a timeout. Derived from the same config value that
       // stamps the interaction's own deadline, plus the grace in between, so

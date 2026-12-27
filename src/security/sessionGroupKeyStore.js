@@ -107,10 +107,10 @@ export function groupKeyIdFor(sessionId, key) {
  * App noticed and re-requested. Rotating is a deliberate act, not a side
  * effect of `originrouter daemon restart`.
  */
-export function ensureSessionGroupKey(stateDir, sessionId, { now = Date.now() } = {}) {
+export function ensureSessionGroupKey(stateDir, sessionId, { now = Date.now(), forceRotate = false } = {}) {
   const id = text(sessionId);
   if (!id) throw new Error("session group key requires a session id");
-  const existing = readRecord(stateDir, id);
+  const existing = forceRotate ? null : readRecord(stateDir, id);
   if (existing) return existing;
   const key = randomBytes(KEY_BYTES);
   const record = {

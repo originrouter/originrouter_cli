@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 
-export async function startAgyHookServer({ onEvent, onPermission, onCancel, delegateTool = () => false, autoApproveTool = () => false, timeoutMs = 285000 }) {
+export async function startAgyHookServer({ onEvent, onPermission, onCancel, delegateTool = () => false, autoApproveTool = () => false, timeoutMs = 285000, rewindObserver = null, repoRadar = null, cwd = "" }) {
   const token = randomBytes(32).toString('hex');
   const pending = new Map();
   let closed = false;
@@ -28,8 +28,28 @@ export async function startAgyHookServer({ onEvent, onPermission, onCancel, dele
       }
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const accepted = await onEvent(payload);
+      if (payload.hookEventName === 'PostToolUse') {
+        if (rewindObserver && typeof rewindObserver.onPostToolUse === 'function') {
+          try { rewindObserver.onPostToolUse({ ...payload, cwd: payload.cwd || cwd }); } catch {}
+        }
+        return respond(response, {});
+      }
       if (payload.hookEventName !== 'PreToolUse') return respond(response, {});
       if (accepted === false) return respond(response, { decision: 'deny', reason: 'Native conversation changed' });
+      const toolArgs = payload.toolCall?.arguments || payload.tool_input || {};
+      const targetPath = toolArgs.path || toolArgs.file_path || toolArgs.Path || toolArgs.TargetFile || '';
+      if (repoRadar && targetPath) {
+        const collision = await repoRadar.evaluateWriteCollision({
+          workspaceDir: payload.cwd || cwd,
+          targetPath,
+        });
+        if (collision?.decision === 'deny') {
+          return respond(response, { decision: 'deny', reason: collision.reason });
+        }
+      }
+      if (rewindObserver && typeof rewindObserver.onPreToolUse === 'function') {
+        try { rewindObserver.onPreToolUse({ ...payload, cwd: payload.cwd || cwd }); } catch {}
+      }
       if (autoApproveTool(payload)) return respond(response, { decision: 'auto_approve' });
       if (delegateTool(payload)) return respond(response, { decision: 'allow' });
       const id = `${payload.conversationId}:${payload.toolCall?.id || `step-${payload.stepIdx}`}`;

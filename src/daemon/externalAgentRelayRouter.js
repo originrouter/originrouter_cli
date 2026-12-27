@@ -105,6 +105,81 @@ export class ExternalAgentRelayRouter {
       return true;
     }
 
+    if (payload.type === "local_control.rewind.settings.get" || payload.type === "local_control.rewind.settings.set") {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (payload.__originrouterTeamGrant) throw Object.assign(new Error(), { code: "owner_only_rewind", statusCode: 403 });
+        if (!this.rewindSettingsService) throw Object.assign(new Error(), { code: "unsupported" });
+        if (payload.type.endsWith(".get")) {
+          result.data = await this.rewindSettingsService.get();
+        } else if (payload.sessionId && typeof payload.sessionEnabled === "boolean") {
+          this.rewindSettingsService.setSessionOverride(payload.sessionId, payload.sessionEnabled);
+          result.data = await this.rewindSettingsService.get();
+        } else {
+          result.data = await this.rewindSettingsService.set(payload.config);
+        }
+        result.ok = true;
+      } catch (error) {
+        result.error = error.code || "rewind_settings_unavailable";
+        result.reason = result.error;
+      }
+      await reply("local_control.rewind.settings.result", result);
+      return true;
+    }
+
+    if (["agent.rewind.status", "agent.rewind.preview", "agent.rewind.execute", "agent.rewind.redo"].includes(payload.type)) {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, sessionId: String(payload.sessionId || ""), ok: false };
+      try {
+        if (payload.__originrouterTeamGrant) {
+          throw Object.assign(new Error("Only the session owner may rewind"), { code: "owner_only_rewind", statusCode: 403 });
+        }
+        if (!this.fileHistoryStore) throw Object.assign(new Error(), { code: "unsupported" });
+        const stopLiveSession = this.registry?.has?.(payload.sessionId)
+          ? async () => { try { await this.registry.stopSession?.(payload.sessionId); } catch {} }
+          : null;
+        if (payload.type === "agent.rewind.status") {
+          result.data = this.fileHistoryStore.getStatus(payload.sessionId);
+        } else if (payload.type === "agent.rewind.preview") {
+          result.data = this.fileHistoryStore.previewRewind({
+            sessionId: payload.sessionId,
+            targetTurnId: payload.targetTurnId,
+            workspace: payload.workspace || "",
+            actor: "owner",
+          });
+        } else if (payload.type === "agent.rewind.execute") {
+          result.data = await this.fileHistoryStore.executeRewind({
+            sessionId: payload.sessionId,
+            targetTurnId: payload.targetTurnId,
+            mode: payload.mode || "code_and_chat",
+            workspace: payload.workspace || "",
+            conflictResolutions: payload.conflictResolutions || {},
+            conversationFile: payload.conversationFile || null,
+            stopLiveSession,
+            actor: "owner",
+          });
+        } else if (payload.type === "agent.rewind.redo") {
+          result.data = await this.fileHistoryStore.executeRedo({
+            sessionId: payload.sessionId,
+            anchorId: payload.anchorId,
+            stopLiveSession,
+            actor: "owner",
+          });
+        }
+        result.ok = true;
+      } catch (error) {
+        result.error = error.code || "rewind_operation_failed";
+        result.reason = result.error;
+        if (error.blockers) result.blockers = error.blockers;
+        if (error.conflicts) result.conflicts = error.conflicts;
+      }
+      await reply(`${payload.type}.result`, result);
+      return true;
+    }
+
     if (payload.type === "agent.context.session.request" || payload.type === "agent.context.file.request") {
       if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
           typeof payload.requestId !== "string" || !payload.requestId) return true;

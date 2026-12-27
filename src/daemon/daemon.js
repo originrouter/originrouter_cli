@@ -97,6 +97,10 @@ import { buildCollaborationCapabilities } from "../collaboration/collaborationCa
 import { AiApprovalReviewer } from "../runtime/aiApprovalReviewer.js";
 import { ExtensionService } from "../extensions/extensionService.js";
 import { AgentInjectionService } from "../context/agentInjections.js";
+import { RewindSettingsService } from "../rewind/rewindSettings.js";
+import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
+import { RepoRadarCoordinator } from "../team/repoRadar.js";
+import { EphemeralGrantBroker } from "../team/ephemeralGrantBroker.js";
 import { ExternalAgentRelayRouter } from "./externalAgentRelayRouter.js";
 import { ensureRemoteCodingIdentity } from "../crypto/remoteCodingE2ee.js";
 import { RemoteCodingBridge } from "./remoteCodingBridge.js";
@@ -599,6 +603,21 @@ export async function startDaemon(args) {
   });
   const injectionService = new AgentInjectionService({ stateDir, remote: remoteEnvironmentService, scheduled: scheduledTaskScheduler });
   externalAgentRelayRouter.injectionService = injectionService;
+  const rewindSettingsService = new RewindSettingsService({ stateDir });
+  const fileHistoryStore = new FileHistoryStore({ stateDir, settingsService: rewindSettingsService });
+  const repoRadarCoordinator = new RepoRadarCoordinator({ localDeviceId: effectiveDeviceId });
+  const ephemeralGrantBroker = new EphemeralGrantBroker({
+    onRotateGroupKey: ({ sessionId }) => {
+      try {
+        deviceE2eeRelay?.rotateSessionGroupKey?.(sessionId);
+      } catch {}
+    },
+  });
+  deviceE2eeRelay.ephemeralGrantBroker = ephemeralGrantBroker;
+  externalAgentRelayRouter.rewindSettingsService = rewindSettingsService;
+  externalAgentRelayRouter.fileHistoryStore = fileHistoryStore;
+  externalAgentRelayRouter.repoRadarCoordinator = repoRadarCoordinator;
+  externalAgentRelayRouter.ephemeralGrantBroker = ephemeralGrantBroker;
   const extensionService = new ExtensionService({
     stateDir, catalog: agentCatalog, deviceId: effectiveDeviceId,
   });
@@ -830,6 +849,10 @@ export async function startDaemon(args) {
     localPairingManager,
     injectionService,
     extensionService,
+    rewindSettingsService,
+    fileHistoryStore,
+    repoRadarCoordinator,
+    ephemeralGrantBroker,
     configProvider: () => readConfig(),
     startedAt,
     pid: process.pid,

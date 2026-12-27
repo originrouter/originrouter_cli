@@ -1734,25 +1734,37 @@ export class CollaborationStore {
     const busyParticipants = new Set(run.tasks.filter((task) => task.state === "active").map((task) => task.participant_id));
     const activeCount = run.tasks.filter((task) => task.state === "active").length;
     const capacity = Math.max(0, Number(run.budget.max_concurrency || 1) - activeCount);
-    const workspaceFor = (task) => run.agents?.[task.participant_id]?.workspace_id || "";
+    const coordinatorDevice = safeText(run.coordinator_device_id, 191) || "local";
+    const workspaceScopeFor = (task) => {
+      const agent = run.agents?.[task.participant_id];
+      const workspace = agent?.workspace_id || "";
+      if (!workspace) return "";
+      const rawDevice = safeText(agent?.device_id, 191);
+      const device = !rawDevice || rawDevice === "local" ? coordinatorDevice : rawDevice;
+      return `${device}\0${workspace}`;
+    };
     const activeWriterWorkspaces = new Set(run.tasks
       .filter((task) => task.state === "active" && task.kind === "workspace_write")
-      .map(workspaceFor)
+      .map(workspaceScopeFor)
       .filter(Boolean));
+    const selectedParticipants = new Set();
     const selectedWriterWorkspaces = new Set();
-    return run.tasks.filter((task) => (
-      task.task_key !== "__planner__"
-      && task.state === "pending"
-      && !busyParticipants.has(task.participant_id)
-      && task.depends_on.every((dependency) => complete.has(dependency))
-    )).filter((task) => {
-      if (task.kind !== "workspace_write") return true;
-      const workspace = workspaceFor(task);
-      if (!workspace) return false;
-      if (activeWriterWorkspaces.has(workspace) || selectedWriterWorkspaces.has(workspace)) return false;
-      selectedWriterWorkspaces.add(workspace);
-      return true;
-    }).slice(0, capacity);
+    const selected = [];
+    for (const task of run.tasks) {
+      if (selected.length >= capacity) break;
+      if (task.task_key === "__planner__" || task.state !== "pending") continue;
+      if (busyParticipants.has(task.participant_id) || selectedParticipants.has(task.participant_id)) continue;
+      if (!task.depends_on.every((dependency) => complete.has(dependency))) continue;
+      if (task.kind === "workspace_write") {
+        const workspaceScope = workspaceScopeFor(task);
+        if (!workspaceScope) continue;
+        if (activeWriterWorkspaces.has(workspaceScope) || selectedWriterWorkspaces.has(workspaceScope)) continue;
+        selectedWriterWorkspaces.add(workspaceScope);
+      }
+      selectedParticipants.add(task.participant_id);
+      selected.push(task);
+    }
+    return selected;
   }
 
   resetAdaptiveActiveTasks(runId) {
@@ -3478,6 +3490,24 @@ export class CollaborationStore {
               resolved_at = ?, resolved_by = 'run-lifecycle', resolution = ?
           WHERE run_id = ? AND status = 'pending'
         `).run(updatedAt, updatedAt, `run_${nextState}`, runId);
+        // Settle active/in-flight agents so terminal runs never display stale
+        // "running" / "dispatched" / "stopping" participants.
+        const settledAgentStatus = nextState === "completed"
+          ? "idle"
+          : nextState === "failed"
+            ? "failed"
+            : "cancelled";
+        this.db.prepare(`
+          UPDATE collaboration_agents
+          SET current_task_id = '',
+              status = CASE
+                WHEN status IN ('idle', 'completed', 'failed', 'cancelled') THEN status
+                WHEN ? = 'failed' AND (current_task_id IS NULL OR current_task_id = '') AND status <> 'starting' THEN 'idle'
+                ELSE ?
+              END,
+              updated_at = ?
+          WHERE run_id = ?
+        `).run(settledAgentStatus, settledAgentStatus, updatedAt, runId);
       }
     })();
     const eventType = {

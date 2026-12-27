@@ -141,16 +141,85 @@ export function buildPlannerPrompt(run, { recovery = false } = {}) {
   ].filter(Boolean).join("\n");
 }
 
+function extractBalancedJsonObject(textValue) {
+  const value = String(textValue || "");
+  let fallback = null;
+  for (let start = value.indexOf("{"); start >= 0; start = value.indexOf("{", start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < value.length; index += 1) {
+      const ch = value[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === "\"") inString = false;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const candidate = value.slice(start, index + 1);
+          try {
+            const parsed = JSON.parse(candidate);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              if (Array.isArray(parsed.tasks)) return parsed;
+              if (!fallback) fallback = parsed;
+            }
+          } catch {}
+          break;
+        }
+      }
+    }
+  }
+  return fallback;
+}
+
 function extractJson(output) {
   const value = String(output || "");
   const startMarker = "ORIGINROUTER_PLAN_JSON_START";
   const endMarker = "ORIGINROUTER_PLAN_JSON_END";
   const start = value.indexOf(startMarker);
-  const end = value.indexOf(endMarker);
-  const candidate = start >= 0 && end > start
-    ? value.slice(start + startMarker.length, end)
-    : value.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
-  return JSON.parse(candidate.trim());
+  const end = start >= 0 ? value.indexOf(endMarker, start + startMarker.length) : -1;
+  if (start >= 0 && end > start) {
+    const inner = value.slice(start + startMarker.length, end)
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "");
+    try {
+      return JSON.parse(inner.trim());
+    } catch {
+      const balancedInner = extractBalancedJsonObject(inner);
+      if (balancedInner) return balancedInner;
+      throw new Error("Planner returned invalid JSON between plan markers");
+    }
+  }
+  const direct = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  try {
+    const parsed = JSON.parse(direct);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  let fencedFallback = null;
+  for (const match of value.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const fenced = String(match[1] || "").trim();
+    if (!fenced) continue;
+    try {
+      const parsed = JSON.parse(fenced);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (Array.isArray(parsed.tasks)) return parsed;
+        if (!fencedFallback) fencedFallback = parsed;
+      }
+    } catch {}
+  }
+  const balanced = extractBalancedJsonObject(value);
+  if (balanced && Array.isArray(balanced.tasks)) return balanced;
+  if (fencedFallback) return fencedFallback;
+  if (balanced) return balanced;
+  return JSON.parse(direct);
 }
 
 export function normalizeAdaptivePlan(raw, { participantIds }) {

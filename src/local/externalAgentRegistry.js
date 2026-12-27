@@ -1482,6 +1482,34 @@ export class ExternalAgentRegistry {
     return item;
   }
 
+  /**
+   * Gracefully stop a live external agent session and wait for it to detach so
+   * Turn Rewind / Redo never truncates a JSONL file while a live process is
+   * still appending to it.
+   */
+  async stopSession(sessionId, { reason = "rewind_stop", timeoutMs = 4000 } = {}) {
+    const id = String(sessionId || "").trim();
+    const session = this.sessions.get(id);
+    if (!session) return { stopped: true, alreadyDetached: true };
+    const status = this.publicStatus(session);
+    if (session.attached === false || !LIVE_STATUSES.has(status)) {
+      return { stopped: true, alreadyDetached: true };
+    }
+    this.enqueueCommand(id, { type: "session.stop", reason });
+    const deadline = Date.now() + Math.max(250, timeoutMs);
+    while (Date.now() < deadline) {
+      const current = this.sessions.get(id);
+      if (!current || current.attached === false || !LIVE_STATUSES.has(this.publicStatus(current))) {
+        return { stopped: true, alreadyDetached: false };
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw Object.assign(
+      new Error("Live session did not stop before Turn Rewind timeout; aborting to protect transcript."),
+      { code: "rewind_session_stop_timeout", statusCode: 409 },
+    );
+  }
+
   lifecycleCandidates() {
     const items = [];
     for (const session of this.sessions.values()) {

@@ -110,7 +110,20 @@ export function publicCapabilitySnapshot(devices) {
         name: provider.name,
         models: (provider.models || []).map((model) => model.id),
       })),
-      resolved_routes: capabilities?.resolved_routes || {},
+      resolved_routes: Object.fromEntries(
+        ["codex", "claude"].map((runtime) => {
+          const raw = capabilities?.resolved_routes?.[runtime];
+          const route = raw && typeof raw === "object" && raw.main && typeof raw.main === "object"
+            ? raw.main
+            : raw;
+          const provider = cleanText(route?.provider, 191);
+          const model = cleanText(route?.model, 191);
+          return [
+            runtime,
+            provider && model ? { provider, model } : null,
+          ];
+        }).filter(([, route]) => route != null),
+      ),
       permission_profiles: (capabilities?.permission_profiles || []).map((profile) => profile.id),
       default_permission_profile: capabilities?.defaults?.permission_profile || "guarded",
       budget_policy: capabilities?.budget_policy || null,
@@ -135,10 +148,13 @@ export function collaborationConfigurationEditor(devices) {
           .map((runtime) => ({ id: runtime.id })),
         resolved_routes: Object.fromEntries(
           ["codex", "claude"].map((runtime) => {
-            const route = capabilities.resolved_routes?.[runtime]?.main;
-            return [runtime, route?.provider && route?.model
-              ? { provider: route.provider, model: route.model }
-              : null];
+            const raw = capabilities.resolved_routes?.[runtime];
+            const route = raw && typeof raw === "object" && raw.main && typeof raw.main === "object"
+              ? raw.main
+              : raw;
+            const provider = cleanText(route?.provider, 191);
+            const model = cleanText(route?.model, 191);
+            return [runtime, provider && model ? { provider, model } : null];
           }),
         ),
         providers: (capabilities.providers || []).map((provider) => ({

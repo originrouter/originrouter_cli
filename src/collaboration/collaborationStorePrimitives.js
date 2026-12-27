@@ -8,11 +8,15 @@ const SUPERVISOR_PERMISSION_PROFILES = new Set([
 const FORBIDDEN_KEYS = /token|secret|password|authorization|cookie|api[_-]?key|service[_-]?key|environment|env_dump/i;
 const SAFE_USAGE_KEYS = new Set([
   "token_limit", "token_budget", "sampled_tokens", "sampledTokens",
+  "daily_token_limit", "weekly_token_limit", "remaining_tokens",
   "token_usage", "tokenUsage", "input_tokens", "inputTokens",
   "output_tokens", "outputTokens", "reasoning_tokens", "reasoningTokens",
   "cached_input_tokens", "cachedInputTokens", "total_tokens", "totalTokens",
   "cache_read_input_tokens", "cacheReadInputTokens", "cache_write_input_tokens", "cacheWriteInputTokens",
   "cache_write_5m_input_tokens", "cacheWrite5mInputTokens", "cache_write_1h_input_tokens", "cacheWrite1hInputTokens",
+  "uncached_input_tokens", "uncachedInputTokens",
+  "cache_read_tokens", "cacheReadTokens", "cache_write_tokens", "cacheWriteTokens",
+  "cache_write_5m_tokens", "cacheWrite5mTokens", "cache_write_1h_tokens", "cacheWrite1hTokens",
   "fencing_token", "fencingToken", "contains_secret", "containsSecret",
 ]);
 
@@ -39,17 +43,37 @@ export function parseJson(value, fallback) {
 
 export function telemetryTokenUsage(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const cacheRead = value.cache_read_input_tokens
+    ?? value.cacheReadInputTokens
+    ?? value.cache_read_tokens
+    ?? value.cacheReadTokens
+    ?? value.cached_input_tokens
+    ?? value.cachedInputTokens;
+  const cacheWrite = value.cache_write_input_tokens
+    ?? value.cacheWriteInputTokens
+    ?? value.cache_write_tokens
+    ?? value.cacheWriteTokens;
+  const uncached = value.uncached_input_tokens ?? value.uncachedInputTokens;
+  const explicitInput = value.input_tokens ?? value.inputTokens;
+  const inputTokens = explicitInput ?? (
+    Number.isFinite(uncached)
+      ? uncached + (Number.isFinite(cacheRead) ? cacheRead : 0) + (Number.isFinite(cacheWrite) ? cacheWrite : 0)
+      : undefined
+  );
   return {
-    input_tokens: value.input_tokens ?? value.inputTokens,
+    input_tokens: inputTokens,
     output_tokens: value.output_tokens ?? value.outputTokens,
     reasoning_tokens: value.reasoning_tokens ?? value.reasoningTokens,
-    cache_read_input_tokens: value.cache_read_input_tokens
-      ?? value.cacheReadInputTokens
-      ?? value.cached_input_tokens
-      ?? value.cachedInputTokens,
-    cache_write_input_tokens: value.cache_write_input_tokens ?? value.cacheWriteInputTokens,
-    cache_write_5m_input_tokens: value.cache_write_5m_input_tokens ?? value.cacheWrite5mInputTokens,
-    cache_write_1h_input_tokens: value.cache_write_1h_input_tokens ?? value.cacheWrite1hInputTokens,
+    cache_read_input_tokens: cacheRead,
+    cache_write_input_tokens: cacheWrite,
+    cache_write_5m_input_tokens: value.cache_write_5m_input_tokens
+      ?? value.cacheWrite5mInputTokens
+      ?? value.cache_write_5m_tokens
+      ?? value.cacheWrite5mTokens,
+    cache_write_1h_input_tokens: value.cache_write_1h_input_tokens
+      ?? value.cacheWrite1hInputTokens
+      ?? value.cache_write_1h_tokens
+      ?? value.cacheWrite1hTokens,
   };
 }
 

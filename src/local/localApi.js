@@ -1,9 +1,11 @@
+import { existsSync, statSync } from "node:fs";
 import { handleLocalAttachmentRoute, isLocalAttachmentPath, LocalAttachmentGrants } from "./localAttachmentRoutes.js";
 import { SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { validateIncomingAttachmentRefs } from "../attachments/ossAttachmentTransfer.js";
 import { nativeSubagentOperation } from "../agent/nativeSubagents.js";
 import { renameNativeTitle } from "../agent/nativeTitleProvider.js";
 import { deleteLocalAgentConversation } from "../agent/agentConversationDeletion.js";
+import { computeRepoFingerprint } from "../team/repoFingerprint.js";
 // Stage 3: Daemon local HTTP API.
 //
 // Bound to 0.0.0.0 by default — see [DEFAULT_BIND_ADDRESS]. The browser-facing
@@ -357,6 +359,10 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     usageIndexer: ctx.usageIndexer || null,
     injectionService: ctx.injectionService || null,
     extensionService: ctx.extensionService || null,
+    rewindSettingsService: ctx.rewindSettingsService || null,
+    fileHistoryStore: ctx.fileHistoryStore || null,
+    repoRadarCoordinator: ctx.repoRadarCoordinator || null,
+    ephemeralGrantBroker: ctx.ephemeralGrantBroker || null,
     runtimeTaskStore: ctx.runtimeTaskStore || null,
     runtimeSupervisor: ctx.runtimeSupervisor || null,
     scheduledTaskScheduler: ctx.scheduledTaskScheduler || null,
@@ -1802,6 +1808,112 @@ async function dispatch(ctx, req, res) {
       } catch (error) {
         return sendError(res, error.statusCode || 500, "Injection configuration unavailable", { reason: error.code });
       }
+    }
+    if (pathname === "/agent/local/rewind/settings" && ctx.rewindSettingsService) {
+      try {
+        if (req.method === "GET") return sendOk(res, await ctx.rewindSettingsService.get());
+        if (req.method === "PUT") {
+          const body = await readJsonBody(req).catch(() => null);
+          if (body?.sessionId && typeof body?.sessionEnabled === "boolean") {
+            ctx.rewindSettingsService.setSessionOverride(body.sessionId, body.sessionEnabled);
+            return sendOk(res, await ctx.rewindSettingsService.get());
+          }
+          return sendOk(res, await ctx.rewindSettingsService.set(body?.config));
+        }
+        return sendError(res, 405, "Method not allowed");
+      } catch (error) {
+        return sendError(res, error.statusCode || 500, "Rewind settings unavailable", { reason: error.code });
+      }
+    }
+    const rewindSessionMatch = pathname.match(/^\/agent\/local\/sessions\/([^/]+)\/rewind\/(status|preview|execute|redo)$/);
+    if (rewindSessionMatch && ctx.fileHistoryStore) {
+      const sessionId = decodeURIComponent(rewindSessionMatch[1]);
+      const op = rewindSessionMatch[2];
+      try {
+        if (op === "status" && req.method === "GET") {
+          return sendOk(res, ctx.fileHistoryStore.getStatus(sessionId));
+        }
+        if (req.method !== "POST") return sendError(res, 405, "Method not allowed");
+        const body = await readJsonBody(req).catch(() => ({}));
+        if (op === "preview") {
+          return sendOk(res, ctx.fileHistoryStore.previewRewind({
+            sessionId,
+            targetTurnId: body?.targetTurnId,
+            workspace: body?.workspace || "",
+            actor: "owner",
+          }));
+        }
+        if (op === "execute") {
+          const stopLiveSession = ctx.externalAgentRegistry?.has?.(sessionId)
+            ? async () => { try { await ctx.externalAgentRegistry.stopSession?.(sessionId); } catch {} }
+            : null;
+          return sendOk(res, await ctx.fileHistoryStore.executeRewind({
+            sessionId,
+            targetTurnId: body?.targetTurnId,
+            mode: body?.mode || "code_and_chat",
+            workspace: body?.workspace || "",
+            conflictResolutions: body?.conflictResolutions || {},
+            conversationFile: body?.conversationFile || null,
+            stopLiveSession,
+            actor: "owner",
+          }));
+        }
+        if (op === "redo") {
+          const stopLiveSession = ctx.externalAgentRegistry?.has?.(sessionId)
+            ? async () => { try { await ctx.externalAgentRegistry.stopSession?.(sessionId); } catch {} }
+            : null;
+          return sendOk(res, await ctx.fileHistoryStore.executeRedo({
+            sessionId,
+            anchorId: body?.anchorId,
+            stopLiveSession,
+            actor: "owner",
+          }));
+        }
+      } catch (error) {
+        return sendError(res, error.statusCode || 500, error.message || "Rewind operation failed", {
+          reason: error.code || "rewind_operation_failed",
+          ...(error.blockers ? { blockers: error.blockers } : {}),
+          ...(error.conflicts ? { conflicts: error.conflicts } : {}),
+        });
+      }
+    }
+    if (pathname === "/agent/local/team/fingerprint" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const cwd = String(body?.cwd || "").trim();
+        if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+          return sendError(res, 400, "Valid existing directory cwd is required");
+        }
+        return sendOk(res, computeRepoFingerprint(cwd));
+      } catch (error) {
+        return sendError(res, 400, "Failed to compute repo fingerprint", { reason: error.message });
+      }
+    }
+    if (pathname === "/agent/local/team/radar/settings" && ctx.repoRadarCoordinator) {
+      if (req.method === "GET") {
+        return sendOk(res, {
+          mode: ctx.repoRadarCoordinator.mode,
+          stealth: ctx.repoRadarCoordinator.stealth,
+        });
+      }
+      if (req.method === "PUT") {
+        try {
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (typeof body?.mode === "string") ctx.repoRadarCoordinator.setMode(body.mode);
+          if (typeof body?.stealth === "boolean") ctx.repoRadarCoordinator.setStealth(body.stealth);
+          return sendOk(res, {
+            mode: ctx.repoRadarCoordinator.mode,
+            stealth: ctx.repoRadarCoordinator.stealth,
+          });
+        } catch (error) {
+          return sendError(res, 400, error.message || "Invalid radar settings");
+        }
+      }
+      return sendError(res, 405, "Method not allowed");
+    }
+    if (pathname === "/agent/local/team/radar/peers" && req.method === "GET" && ctx.repoRadarCoordinator) {
+      const fp = url.searchParams.get("repoFingerprint") || "";
+      return sendOk(res, { peers: ctx.repoRadarCoordinator.listActivePeers(fp) });
     }
     if (pathname === "/agent/local/context/file") {
       if (req.method !== "GET") return sendError(res, 403, "Context files are read-only");

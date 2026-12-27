@@ -458,6 +458,9 @@ export class AgyAdapter extends TerminalAdapter {
     const epoch = this.epoch;
     this.hookServer = await startAgyHookServer({
       timeoutMs: this.timeoutMs,
+      rewindObserver: this.rewindObserver || null,
+      repoRadar: this.repoRadar || null,
+      cwd: this.cwd || '',
       onEvent: async payload => {
         const id = payload.conversationId;
         if (payload.hookEventName === 'PreToolUse' && id && id !== this.nativeSessionId) {

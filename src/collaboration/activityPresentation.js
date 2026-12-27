@@ -25,13 +25,19 @@ const SIGNIFICANT_EVENT_TYPES = new Set([
   "plan.generated",
   "run.blocked",
   "run.cancelled",
+  "run.completed",
   "run.failed",
   "run.paused",
+  "run.plan_ready",
   "run.recovered",
   "run.resumed",
+  "run.started",
   "task.failed",
   "task.progress",
   "task.retry_scheduled",
+  "team.change_confirmed",
+  "team.change_rejected",
+  "team.change_requested",
 ]);
 
 const PERMISSION_RESOLUTION_TYPES = new Set([

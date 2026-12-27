@@ -93,7 +93,7 @@ export class CollaborationRuntime {
     configurationDeviceDirectory = async () => [],
     approvalSupervisor = null,
     deviceId = "local",
-    registrationTimeoutMs = 15_000,
+    registrationTimeoutMs = 90_000,
     pollIntervalMs = 100,
     leaseTtlMs = 30 * 60_000,
   }) {
@@ -297,6 +297,8 @@ export class CollaborationRuntime {
       timer.unref?.();
       this.mcpRequests.set(requestId, { resolve, reject, timer });
     });
+    // Prevent unhandled rejection if timeout fires while relayClient.send is still pending.
+    response.catch(() => {});
     try {
       const sent = await this.relayClient.send("collaboration.mcp.request", {
         protocolVersion: "1",
@@ -480,6 +482,7 @@ export class CollaborationRuntime {
         payload: { operation, participant_id: participantId, proposed_revision: proposal.revision },
         idempotencyKey: `team-change-requested:${proposal.revision}`,
       });
+      void this.syncRun(run.run_id);
       return {
         status: "awaiting_user_confirmation",
         attention_id: attention.attention_id,
@@ -651,10 +654,6 @@ export class CollaborationRuntime {
             outboxId: `cancel:${deliveryId}`,
           }).catch(() => null),
         );
-        this.store.updateAgent(runId, role, {
-          status: "stopping",
-          currentTaskId: "",
-        });
         continue;
       }
       if (!agent.originrouter_session_id) continue;
@@ -664,10 +663,6 @@ export class CollaborationRuntime {
           sessionId: agent.originrouter_session_id,
         });
       } catch {}
-      this.store.updateAgent(runId, role, {
-        status: "stopping",
-        currentTaskId: "",
-      });
     }
     await Promise.all(remoteCancellations);
     return this.store.getRun(runId);
@@ -840,6 +835,7 @@ export class CollaborationRuntime {
       timer.unref?.();
       this.capabilityRequests.set(requestId, { resolve, reject, timer, targetDeviceId });
     });
+    response.catch(() => {});
     try {
       const sent = await this.relayClient.send("collaboration.capabilities.request", {
         protocolVersion: "1",
@@ -895,6 +891,7 @@ export class CollaborationRuntime {
       timer.unref?.();
       this.workspaceTrustRequests.set(requestId, { resolve, reject, timer, targetDeviceId });
     });
+    response.catch(() => {});
     try {
       const sent = await this.relayClient.send("collaboration.workspace.trust.request", {
         protocolVersion: "1",
@@ -948,6 +945,7 @@ export class CollaborationRuntime {
       timer.unref?.();
       this.workspaceBrowseRequests.set(requestId, { resolve, reject, timer, targetDeviceId });
     });
+    response.catch(() => {});
     try {
       const sent = await this.relayClient.send("agent.workspace.browse", {
         requestId,
@@ -1413,11 +1411,16 @@ export class CollaborationRuntime {
         const teamChange = this.store.listAttention(run.run_id)
           .find((item) => item.kind === "team_change");
         if (teamChange) {
-          return this.store.transition(run.run_id, "blocked", {
+          const blocked = this.store.transition(run.run_id, "blocked", {
             taskPhase: "team_change_review",
           });
+          void this.syncRun(run.run_id);
+          return blocked;
         }
-        return this.store.transition(run.run_id, "completed");
+        const completed = this.store.transition(run.run_id, "completed");
+        this.stopLocalRunSessions(completed);
+        void this.syncRun(run.run_id);
+        return completed;
       }
       const hasActive = remaining.some((task) => task.state === "active");
       if (!hasActive) {
@@ -1569,6 +1572,7 @@ export class CollaborationRuntime {
         if (!this.accountBudgetBlocked && !current?.account_budget_blocked
             && current?.state === run.state && current.agents[role]?.fencing_token === agent.fencing_token) {
           this.store.updateAgent(run.run_id, role, { status: "waiting_device", currentTaskId: effectiveTaskId });
+          void this.syncRun(run.run_id);
         }
         return;
       }
@@ -1605,6 +1609,7 @@ export class CollaborationRuntime {
         status: data.queued ? "waiting_device" : "dispatched",
         currentTaskId: effectiveTaskId,
       });
+      if (data.queued) void this.syncRun(run.run_id);
       return;
     }
     let sessionId = agent.originrouter_session_id;
@@ -1653,7 +1658,12 @@ export class CollaborationRuntime {
         originrouterSessionId: launch.sessionId,
         conversationId: launch.conversationId,
       });
-      await this.waitForSession(launch.sessionId);
+      try {
+        await this.waitForSession(launch.sessionId);
+      } catch (error) {
+        try { this.registry.enqueueCommand(launch.sessionId, { type: "session.stop", sessionId: launch.sessionId }); } catch {}
+        throw error;
+      }
       active = true;
     }
     if (!active) throw new Error(`collaboration Agent ${role} did not become ready`);
@@ -1701,6 +1711,9 @@ export class CollaborationRuntime {
       const nativeSessionId = notification.payload.nativeSessionId || notification.payload.native_session_id;
       const run = this.store.getRun(binding.run_id, { includeMessages: false });
       const interrupted = !run || ["paused", "budget_exhausted"].includes(run.state) || TERMINAL_STATES.has(run.state);
+      if (interrupted && notification.type === "registered") {
+        try { this.registry.enqueueCommand(notification.sessionId, { type: "session.stop", sessionId: notification.sessionId }); } catch {}
+      }
       this.store.updateAgent(binding.run_id, binding.role, {
         status: notification.type === "registered" && !interrupted ? "running" : undefined,
         ...(nativeSessionId ? { nativeSessionId } : {}),
@@ -1715,11 +1728,20 @@ export class CollaborationRuntime {
       return;
     }
     if (notification.type !== "event") return;
-    this.store.touchAgentLease(binding.run_id, binding.role, {
-      ttlMs: this.leaseTtlMs,
-    });
     const event = notification.payload || {};
     const currentRun = this.store.getRun(binding.run_id, { includeMessages: false });
+    const terminalRun = Boolean(currentRun && TERMINAL_STATES.has(currentRun.state));
+    if (!currentRun || (terminalRun && event.type !== "session.exited" && event.type !== "agent.usage")) {
+      if (event.type !== "session.exited" && event.type !== "agent.usage") {
+        try { this.registry.enqueueCommand(notification.sessionId, { type: "session.stop", sessionId: notification.sessionId }); } catch {}
+      }
+      return;
+    }
+    if (!terminalRun) {
+      this.store.touchAgentLease(binding.run_id, binding.role, {
+        ttlMs: this.leaseTtlMs,
+      });
+    }
     const currentTaskId = currentRun?.agents?.[binding.role]?.current_task_id || "";
     const projectedEvent = executionEventProjection(event);
     this.store.recordExecutionEvent(binding.run_id, {
@@ -1730,6 +1752,22 @@ export class CollaborationRuntime {
       ...projectedEvent,
       createdAt: event.createdAt,
     });
+    if (event.type === "agent.usage" && terminalRun) {
+      const usageId = `usage-${notification.sessionId}-${event.eventId || event.localSequence}`;
+      const accountReport = this.accountUsageReport(binding.run_id, usageId, event);
+      const accountReportOutboxId = compactId(`account-usage:${usageId}`, 191);
+      const usage = this.store.recordUsage(binding.run_id, {
+        eventId: usageId,
+        agentId: currentRun?.agents?.[binding.role]?.agent_id,
+        sampledTokens: event.sampledTokens,
+        amountMicros: event.amountMicros,
+        currency: event.currency,
+        costSource: event.costSource,
+        accountReport, accountReportOutboxId,
+      });
+      if (accountReport && !usage.duplicate) void this.deliverAccountUsage(accountReportOutboxId);
+      return;
+    }
     if (event.type === "agent.interaction.requested") {
       if (!currentRun || this.accountBudgetBlocked || currentRun.account_budget_blocked
           || ["paused", "budget_exhausted"].includes(currentRun.state) || TERMINAL_STATES.has(currentRun.state)) return;
@@ -1779,6 +1817,7 @@ export class CollaborationRuntime {
           idempotencyKey: `interaction:${notification.sessionId}:${interactionId}`,
           createdAt: event.createdAt,
         });
+        void this.syncRun(binding.run_id);
       }
       return;
     }
@@ -1797,6 +1836,7 @@ export class CollaborationRuntime {
             resolvedBy: safeText(event.decisionSource, 191) || "agent-runtime",
             resolution: safeText(event.action || event.status, 64) || "resolved",
           });
+          void this.syncRun(binding.run_id);
         }
       }
       return;
@@ -2372,7 +2412,8 @@ export class CollaborationRuntime {
             taskId: payload.taskId,
             participantId: role,
             kind: interactionAttentionKind(kind),
-            title: kind === "permission" ? "Agent permission required" : "Agent needs your input",
+            title: safeText(payload.event?.payload?.approval_request?.title || payload.event?.summary, 256)
+              || (kind === "permission" ? "Agent permission required" : "Agent needs your input"),
             summary: payload.event?.payload?.contains_secret
               ? "The remote Agent is waiting for a sensitive response. Open the request to continue."
               : safeText(payload.event?.detail || payload.event?.summary, 2048),
@@ -2397,6 +2438,7 @@ export class CollaborationRuntime {
             idempotencyKey: `interaction:${safeText(payload.sessionId, 64)}:${interactionId}`,
             createdAt: payload.createdAt,
           });
+          void this.syncRun(run.run_id);
         }
       }
       if (payload.event?.type === "agent.interaction.result") {
@@ -2414,6 +2456,7 @@ export class CollaborationRuntime {
               resolvedBy: safeText(payload.event?.payload?.decision_source, 191) || "agent-runtime",
               resolution: safeText(payload.event?.payload?.action || payload.event?.payload?.status, 64),
             });
+            void this.syncRun(run.run_id);
           }
         }
       }
@@ -2607,7 +2650,13 @@ export class CollaborationRuntime {
         conversationId: launch.conversationId,
         phase: payload.phase,
       });
-      await this.waitForSession(launch.sessionId);
+      try {
+        await this.waitForSession(launch.sessionId);
+      } catch (error) {
+        this.store.updateRemoteAssignment(assignment.assignment_id, { status: "failed" });
+        try { this.registry.enqueueCommand(launch.sessionId, { type: "session.stop", sessionId: launch.sessionId }); } catch {}
+        throw error;
+      }
       active = true;
     }
     this.relayClient?.bindRoute?.(sessionId, [
@@ -2643,6 +2692,9 @@ export class CollaborationRuntime {
     if (notification.type === "registered" || notification.type === "updated") {
       const nativeSessionId = notification.payload.nativeSessionId || notification.payload.native_session_id;
       const interrupted = ["paused", "budget_exhausted", "cancelled", "failed"].includes(assignment.status);
+      if (interrupted && notification.type === "registered") {
+        try { this.registry.enqueueCommand(notification.sessionId, { type: "session.stop", sessionId: notification.sessionId }); } catch {}
+      }
       this.store.updateRemoteAssignment(assignment.assignment_id, {
         status: notification.type === "registered" && !interrupted ? "running" : assignment.status,
         ...(nativeSessionId ? { nativeSessionId } : {}),
@@ -2657,10 +2709,17 @@ export class CollaborationRuntime {
       return;
     }
     if (notification.type !== "event") return;
-    assignment = this.store.touchRemoteAssignmentLease(assignment.assignment_id, {
-      ttlMs: this.leaseTtlMs,
-    });
     const event = notification.payload || {};
+    const terminalAssignment = ["cancelled", "failed"].includes(assignment.status);
+    if (terminalAssignment && event.type !== "session.exited" && event.type !== "agent.usage") {
+      try { this.registry.enqueueCommand(notification.sessionId, { type: "session.stop", sessionId: notification.sessionId }); } catch {}
+      return;
+    }
+    if (!terminalAssignment) {
+      assignment = this.store.touchRemoteAssignmentLease(assignment.assignment_id, {
+        ttlMs: this.leaseTtlMs,
+      });
+    }
     const projectedEvent = executionEventProjection(event);
     let usageOutbox = null;
     if (event.type === "agent.usage") {
@@ -2948,11 +3007,16 @@ export class CollaborationRuntime {
     if (!run?.agents?.[role] || ["paused", "budget_exhausted"].includes(run.state)
         || TERMINAL_STATES.has(run.state)
         || Number(item.payload?.fencingToken || 0) !== Number(run.agents[role].fencing_token || 0)) return;
+    const nextStatus = delivery.queued || delivery.reason === "queued"
+      ? "waiting_device"
+      : "dispatched";
+    const previousStatus = run.agents[role].status;
     this.store.updateAgent(run.run_id, role, {
-      status: delivery.queued || delivery.reason === "queued"
-        ? "waiting_device"
-        : "dispatched",
+      status: nextStatus,
     });
+    if (previousStatus !== nextStatus && (previousStatus === "waiting_device" || nextStatus === "waiting_device")) {
+      void this.syncRun(run.run_id);
+    }
   }
 
   async flushOutbox() {
@@ -3151,11 +3215,34 @@ export class CollaborationRuntime {
     void this.syncRun(runId);
   }
 
+  effectiveProjectedState(run) {
+    if (!run) return "created";
+    const rawState = safeText(run.state, 64) || "created";
+    if (
+      TERMINAL_STATES.has(rawState)
+      || ["created", "paused", "budget_exhausted", "blocked", "awaiting_plan_confirmation", "awaiting_plan_review"].includes(rawState)
+    ) {
+      return rawState;
+    }
+    const pending = this.store.listAttention?.(run.run_id, { status: "pending" }) || [];
+    if (pending.some((item) => ["approval", "confirm", "confirmation", "team_change"].includes(item.kind))) {
+      return "waiting_approval";
+    }
+    if (pending.some((item) => ["questions", "form", "url", "input"].includes(item.kind))) {
+      return "waiting_input";
+    }
+    if (Object.values(run.agents || {}).some((agent) => agent?.status === "waiting_device")) {
+      return "waiting_device";
+    }
+    return rawState;
+  }
+
   async syncRun(runId, { syncMode = "realtime" } = {}) {
     if (!this.relayClient) return false;
     const run = this.store.getRun(runId, { includeMessages: false });
     if (!run) return false;
     try {
+      const projectedState = this.effectiveProjectedState(run);
       const payload = {
         sourceDeviceId: this.deviceId,
         // The projection is delivered to the Server control plane rather than
@@ -3176,7 +3263,7 @@ export class CollaborationRuntime {
         riskTier: run.risk_tier,
         revision: Math.max(0, Number(run.revision || 0)),
         objectivePreview: "",
-        state: run.state,
+        state: projectedState,
         taskTitle: "",
         contentRedacted: true,
         budget: run.budget,
@@ -3350,7 +3437,6 @@ export class CollaborationRuntime {
             outboxId: `cancel:${deliveryId}`,
           }).catch(() => null),
         );
-        this.store.updateAgent(runId, role, { status: "stopping", currentTaskId: "" });
         continue;
       }
       if (!agent.originrouter_session_id) continue;
@@ -3359,7 +3445,6 @@ export class CollaborationRuntime {
           type: "session.stop",
           sessionId: agent.originrouter_session_id,
         });
-        this.store.updateAgent(runId, role, { status: "stopping" });
       } catch {}
     }
     await Promise.all(remoteCancellations);

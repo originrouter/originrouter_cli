@@ -18,6 +18,16 @@ export function getSnapshot(store, runId) {
       .filter((item) => !storedAttention.some((stored) => stored.kind === item.kind));
     const attention = [...storedAttention, ...derived];
     const terminal = TERMINAL_RUN_STATES.has(projected.state);
+    let effectiveState = projected.state;
+    if (["running", "planning", "queued"].includes(effectiveState)) {
+      if (storedAttention.some((item) => ["approval", "confirm", "confirmation", "team_change"].includes(item.kind))) {
+        effectiveState = "waiting_approval";
+      } else if (storedAttention.some((item) => ["questions", "form", "url", "input"].includes(item.kind))) {
+        effectiveState = "waiting_input";
+      } else if (Object.values(run.agents || {}).some((agent) => agent?.status === "waiting_device")) {
+        effectiveState = "waiting_device";
+      }
+    }
     const retryableTask = tasks.some((task) =>
       ["failed", "cancelled", "blocked", "paused"].includes(task.state),
     );
@@ -28,7 +38,7 @@ export function getSnapshot(store, runId) {
       run: {
         ...run,
         legacy_state: run.state,
-        state: projected.state,
+        state: effectiveState,
         phase: run.phase || projected.phase,
         pause_reason: run.pause_reason || projected.pauseReason || null,
         blocked_reason: run.blocked_reason || projected.blockedReason || null,
@@ -48,11 +58,11 @@ export function getSnapshot(store, runId) {
       usage: run.usage,
       final_report: run.final_report,
       capabilities: {
-        can_confirm_plan: projected.state === "awaiting_confirmation",
+        can_confirm_plan: effectiveState === "awaiting_confirmation",
         can_resolve_approval: attention.some((item) =>
           item.status === "pending" && Array.isArray(item.actions) && item.actions.length > 0,
         ),
-        can_pause: ["planning", "queued", "running", "blocked"].includes(projected.state),
+        can_pause: ["planning", "queued", "running", "blocked", "waiting_approval", "waiting_input", "waiting_device"].includes(effectiveState),
         can_resume: (run.state === "paused" || run.state === "budget_exhausted")
           && !run.account_budget_blocked
           && !store.taskBudgetExhausted(run)

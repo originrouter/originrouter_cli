@@ -89,6 +89,9 @@ import { resolveRelayEndpoint } from "../relay/relayEndpointSelector.js";
 import { LocalAgentBridgeClient } from "../local/localAgentBridgeClient.js";
 import { TurnStateTracker, isSessionActivityEvent } from "../local/turnStateTracker.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
+import { RewindSettingsService } from "../rewind/rewindSettings.js";
+import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
+import { createTurnRewindHookObserver } from "../rewind/turnRewindHooks.js";
 import { codexAgentGatewayConfigArgs } from "../mcp/agentGatewayConfig.js";
 import { createDeviceToolApprovalHandler } from "./deviceToolApproval.js";
 import { codexInteraction } from "./codexInteraction.js";
@@ -317,6 +320,17 @@ export async function runCodexAppServerSession(rawArgs) {
     stateDir,
     uploadOwner: options.telemetryOwner === "1",
   });
+  const repoRadar = options.repoRadar || null;
+  let rewindObserver = options.rewindObserver || null;
+  if (!rewindObserver) {
+    try {
+      const settingsService = new RewindSettingsService({ stateDir });
+      const fileHistoryStore = new FileHistoryStore({ stateDir, settingsService });
+      rewindObserver = createTurnRewindHookObserver({ store: fileHistoryStore, engine: "codex", workspace: cwd });
+    } catch {
+      rewindObserver = null;
+    }
+  }
   // A launch-time --model becomes a session override rather than Codex's own
   // model string: Codex must keep asking for the route alias, or the gateway
   // has nothing to translate. Every transport with a gateway in front of the
@@ -1114,6 +1128,36 @@ export async function runCodexAppServerSession(rawArgs) {
     if (method === "item/fileChange/requestApproval" && !params?.fileChanges && params?.itemId) {
       const cached = pendingFileChanges.get(JSON.stringify([params.threadId || threadId || null, params.itemId]));
       if (cached) effectiveParams = { ...params, fileChanges: cached };
+    }
+    if (method === "item/fileChange/requestApproval") {
+      const changes = Array.isArray(effectiveParams?.fileChanges)
+        ? effectiveParams.fileChanges
+        : (effectiveParams?.changes && typeof effectiveParams.changes === "object"
+            ? Object.keys(effectiveParams.changes).map((p) => ({ path: p }))
+            : []);
+      if (repoRadar && changes.length > 0) {
+        for (const ch of changes) {
+          const targetPath = ch?.path || ch?.file_path || "";
+          if (!targetPath) continue;
+          const collision = await repoRadar.evaluateWriteCollision({
+            workspaceDir: cwd,
+            targetPath,
+          });
+          if (collision?.decision === "deny") {
+            return { decision: "decline", reason: collision.reason };
+          }
+        }
+      }
+      if (rewindObserver && typeof rewindObserver.onCodexFileChange === "function" && changes.length > 0) {
+        try {
+          rewindObserver.onCodexFileChange({
+            sessionId,
+            turnId: effectiveParams?.turnId || currentTurnId || "turn_active",
+            workspace: cwd,
+            fileChanges: changes,
+          });
+        } catch {}
+      }
     }
     const interaction = codexInteraction(method, effectiveParams, {
       sessionId, runtime: "codex-app-server", interactionId: requestInteractionId(method, effectiveParams, id),

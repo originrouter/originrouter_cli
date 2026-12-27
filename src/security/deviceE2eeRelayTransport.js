@@ -1,4 +1,5 @@
 import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
+import { rewindBridgeTypes } from "../rewind/rewindBridgeTypes.js";
 import {
   DeviceE2eeGroupSession,
   DeviceE2eeSession,
@@ -46,6 +47,7 @@ const WORKSPACE_REPLIES = new Map([
 
 export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   ...extensionBridgeTypes,
+  ...rewindBridgeTypes,
   "agent.control.subscribe",
   "agent.interactions.snapshot.request",
   "agent.interactions.snapshot",
@@ -255,6 +257,7 @@ export class DeviceE2eeRelayTransport {
     stateDir,
     controlBaseUrl,
     credentialProvider,
+    ephemeralGrantBroker = null,
   }) {
     this.relayClient = relayClient;
     this.localIdentity = localIdentity;
@@ -262,6 +265,7 @@ export class DeviceE2eeRelayTransport {
     this.stateDir = stateDir;
     this.controlBaseUrl = controlBaseUrl;
     this.credentialProvider = credentialProvider;
+    this.ephemeralGrantBroker = ephemeralGrantBroker;
     this.sessions = new Map();
     this.routes = new Map();
     this.requestOrigins = new WeakMap();
@@ -572,6 +576,53 @@ export class DeviceE2eeRelayTransport {
     return operation;
   }
 
+  /**
+   * Force-rotate the symmetric session group key (e.g. when an ephemeral
+   * team_grant is revoked or expires) so removed teammates cannot decrypt any
+   * subsequent frame.
+   */
+  rotateSessionGroupKey(sessionId) {
+    const sid = text(sessionId);
+    if (!sid) return null;
+    this.groupSessions.delete(sid);
+    return ensureSessionGroupKey(this.stateDir, sid, { forceRotate: true });
+  }
+
+  _resolveEphemeralTeamGrant(envelope) {
+    if (envelope?.routing?.scope !== "team_grant" || !this.ephemeralGrantBroker) {
+      return null;
+    }
+    const grantId = text(envelope?.routing?.grant_id);
+    if (!grantId) return null;
+    const grants = this.ephemeralGrantBroker.listActiveGrants();
+    const grant = grants.find((g) => g.grant_id === grantId);
+    if (!grant) return null;
+    if (
+      text(grant.grantee_device_id) !== text(envelope.source_device_id) ||
+      text(grant.grantee_key_id) !== text(envelope.sender_key_id)
+    ) {
+      return null;
+    }
+    const pinned = this.ephemeralGrantBroker.getEphemeralPeer({
+      groupId: grant.group_id,
+      userId: grant.grantee_user_id,
+      deviceId: grant.grantee_device_id,
+    });
+    if (!pinned || text(pinned.keyId) !== text(envelope.sender_key_id)) {
+      return null;
+    }
+    return {
+      grant,
+      peer: {
+        device_id: pinned.deviceId,
+        key_id: pinned.keyId,
+        epoch: Number(pinned.epoch || grant.grantee_epoch || 1),
+        signing_public_key: pinned.signPublicKey,
+        agreement_public_key: pinned.dhPublicKey,
+      },
+    };
+  }
+
   async _handleInboundSerial(envelope) {
     if (envelope?.protocol !== "e2ee-v2") return null;
     // The CLI publishes group envelopes; it does not consume them. One arriving
@@ -585,7 +636,14 @@ export class DeviceE2eeRelayTransport {
     }
     const localIdentity = this._refreshLocalIdentity();
     this._pruneSessions();
-    await this._verifyPeerDirectoryHead(envelope?.routing?.directory_head);
+    const isTeamGrantFrame = envelope?.routing?.scope === "team_grant";
+    const resolvedGrant = isTeamGrantFrame ? this._resolveEphemeralTeamGrant(envelope) : null;
+    if (isTeamGrantFrame && !resolvedGrant) {
+      return null;
+    }
+    if (!resolvedGrant) {
+      await this._verifyPeerDirectoryHead(envelope?.routing?.directory_head);
+    }
     let session = this.sessions.get(envelope.session_id);
     let opened;
     if (session) {
@@ -617,10 +675,12 @@ export class DeviceE2eeRelayTransport {
         return null;
       }
     } else {
-      const peer = await this._peer(
-        envelope.source_device_id,
-        envelope.sender_key_id,
-      );
+      const peer = resolvedGrant
+        ? resolvedGrant.peer
+        : await this._peer(
+            envelope.source_device_id,
+            envelope.sender_key_id,
+          );
       let accepted;
       try {
         accepted = DeviceE2eeSession.accept({
@@ -647,6 +707,18 @@ export class DeviceE2eeRelayTransport {
       this.sessions.set(envelope.session_id, session);
     }
     const payload = { ...opened.payload, type: opened.type };
+    if (resolvedGrant) {
+      const authz = this.ephemeralGrantBroker.authorizeIncomingAction({
+        grantId: resolvedGrant.grant.grant_id,
+        senderUserId: resolvedGrant.grant.grantee_user_id,
+        senderDeviceId: envelope.source_device_id,
+        messageType: payload.type,
+        sessionId: payload.sessionId || payload.session_id || envelope.routing?.session_id || null,
+      });
+      if (!authz.allowed) {
+        return null;
+      }
+    }
     if (payload.type === DEVICE_E2EE_SESSION_RESET_TYPE) {
       // The peer has forgotten us. Drop our half before anything else looks at
       // the payload, so the very next envelope from it opens a clean session.
@@ -717,6 +789,20 @@ export class DeviceE2eeRelayTransport {
         value: session.sessionId,
         enumerable: false,
       },
+      ...(resolvedGrant
+        ? {
+            __originrouterTeamGrant: {
+              value: {
+                grantId: resolvedGrant.grant.grant_id,
+                groupId: resolvedGrant.grant.group_id,
+                sessionId: resolvedGrant.grant.session_id,
+                role: resolvedGrant.grant.role,
+                granteeUserId: resolvedGrant.grant.grantee_user_id,
+              },
+              enumerable: false,
+            },
+          }
+        : {}),
     });
   }
 

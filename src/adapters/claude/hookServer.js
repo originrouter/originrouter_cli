@@ -255,7 +255,7 @@ export function startClaudeHookServer({
 
       const chunks = [];
       request.on("data", (chunk) => chunks.push(chunk));
-      request.on("end", () => {
+      request.on("end", async () => {
         const raw = Buffer.concat(chunks).toString("utf8");
         let payload = {};
         try {
@@ -263,13 +263,28 @@ export function startClaudeHookServer({
         } catch {}
 
         if (request.url === "/hook/pre-tool-use" && typeof onPreToolUse === "function") {
-          let allowed = false;
+          let outcome = false;
           try {
-            allowed = onPreToolUse(payload) === true;
+            outcome = await Promise.resolve(onPreToolUse(payload));
           } catch { /* Leave the native permission flow in control. */ }
-          const body = allowed ? {
-            hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
-          } : {};
+          let body = {};
+          if (outcome === true) {
+            body = {
+              hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
+            };
+          } else if (outcome && typeof outcome === "object" && outcome.decision === "deny") {
+            body = {
+              hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                ...(outcome.reason ? { permissionDecisionReason: String(outcome.reason) } : {}),
+              },
+            };
+          } else if (outcome && typeof outcome === "object" && outcome.decision === "allow") {
+            body = {
+              hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" },
+            };
+          }
           response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(body));
           return;
         }
