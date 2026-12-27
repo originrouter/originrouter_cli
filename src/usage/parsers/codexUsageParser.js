@@ -66,6 +66,12 @@ export function parseCodexUsage(row, state, { usage, tool, turn, compact, lineIn
   }
   if (!delta) return;
   usage(`tc:${lineIndex}`, state.currentModel, codexTokens(delta));
-  meta.contextUsedTokens = knownCount(last?.input_tokens);
+  if (knownCount(last?.input_tokens) !== null) {
+    const lastTokens = codexTokens(last);
+    meta.contextUsedTokens = last.input_tokens;
+    meta.lastUncachedInputTokens = lastTokens.uncachedInputTokens;
+    meta.lastCacheReadTokens = lastTokens.cacheReadTokens;
+    meta.lastCacheWriteTokens = lastTokens.cacheWriteTokens;
+  }
   meta.contextWindowTokens = knownCount(info.model_context_window);
 }

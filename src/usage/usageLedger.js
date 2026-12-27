@@ -4,7 +4,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { activeAccountStateDir } from "../persistence/accounts.js";
-import { normalizedModel, sumTokens, tokenFields, tokens } from "./usageTypes.js";
+import { count, normalizedModel, sumTokens, tokenFields, tokens } from "./usageTypes.js";
 
 const tokenColumns = [...tokenFields, "totalTokens"].map((key) =>
   [key.replace(/[A-Z]/g, (char) => `_${char.toLowerCase()}`), key]);
@@ -12,6 +12,24 @@ const tokenSelect = tokenColumns.map(([column, key]) => `${column} AS ${key}`).j
 const tokenSchema = tokenColumns.map(([column]) => `${column} INTEGER NOT NULL`).join(", ");
 const tokenNames = tokenColumns.map(([column]) => column).join(", ");
 const tokenJSON = tokenColumns.map(([, key]) => `json_extract(input.payload, '$.${key}')`).join(", ");
+const lastInputColumns = ["last_uncached_input_tokens", "last_cache_read_tokens", "last_cache_write_tokens"];
+
+function sessionContext(context, meta) {
+  const usedTokens = context && Object.hasOwn(context, "usedTokens")
+    ? context.usedTokens : meta?.context_used_tokens ?? null;
+  const windowUnreliable = context?.windowUnreliable === true;
+  const windowTokens = windowUnreliable ? null : context && Object.hasOwn(context, "windowTokens")
+    ? context.windowTokens : meta?.context_window_tokens ?? null;
+  const { cacheReadTokens, uncachedInputTokens, cacheWriteTokens } = context?.lastInput ?? {
+    cacheReadTokens: meta?.last_cache_read_tokens,
+    uncachedInputTokens: meta?.last_uncached_input_tokens,
+    cacheWriteTokens: meta?.last_cache_write_tokens,
+  };
+  const lastInput = cacheReadTokens == null && uncachedInputTokens == null && cacheWriteTokens == null
+    ? null : { cacheReadTokens: count(cacheReadTokens), uncachedInputTokens: count(uncachedInputTokens),
+      cacheWriteTokens: count(cacheWriteTokens) };
+  return { usedTokens, windowTokens, ...(windowUnreliable ? { windowUnreliable } : {}), lastInput };
+}
 
 function compareTotals(a, b) {
   return b.totals.totalTokens - a.totals.totalTokens;
@@ -69,6 +87,7 @@ export class UsageLedger {
         turn_count INTEGER NOT NULL, tool_call_count INTEGER NOT NULL, compaction_count INTEGER NOT NULL,
         context_used_tokens INTEGER, context_window_tokens INTEGER,
         latest_model TEXT NOT NULL, latest_raw_model TEXT NOT NULL, origin TEXT NOT NULL,
+        last_uncached_input_tokens INTEGER, last_cache_read_tokens INTEGER, last_cache_write_tokens INTEGER,
         PRIMARY KEY(agent_type,native_session_id)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_usage_meta_parent ON session_meta(agent_type,parent_session_id);
@@ -81,6 +100,12 @@ export class UsageLedger {
         PRIMARY KEY(file_path,dedupe_key)
       ) STRICT;
     `);
+    this.db.transaction(() => {
+      const columns = new Set(this.db.pragma("table_info(session_meta)").map(({ name }) => name));
+      for (const column of lastInputColumns) {
+        if (!columns.has(column)) this.db.exec(`ALTER TABLE session_meta ADD COLUMN ${column} INTEGER`);
+      }
+    }).immediate();
     this.fileStatement = this.db.prepare("SELECT * FROM indexed_files WHERE file_path = ?");
     this.filesForNative = this.db.prepare(`SELECT * FROM indexed_files
       WHERE agent_type = ? AND native_session_id = ? ORDER BY mtime_ms DESC, file_path`);
@@ -145,9 +170,15 @@ export class UsageLedger {
     const firstAt = states.map((state) => state.meta.firstAt).filter(Boolean).sort()[0] ?? null;
     const lastAt = states.map((state) => state.meta.lastAt).filter(Boolean).sort().at(-1) ?? null;
     const sizeOf = (field) => new Set(states.flatMap((state) => state[field])).size;
-    this.db.prepare(`INSERT OR REPLACE INTO session_meta VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    this.db.prepare(`INSERT OR REPLACE INTO session_meta (
+      agent_type, native_session_id, parent_session_id, workspace_path, title, first_at, last_at,
+      turn_count, tool_call_count, compaction_count, context_used_tokens, context_window_tokens,
+      latest_model, latest_raw_model, origin,
+      last_uncached_input_tokens, last_cache_read_tokens, last_cache_write_tokens
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       agent, id, parent, workspace, title, firstAt, lastAt, sizeOf("turns"), sizeOf("tools"), sizeOf("compactions"),
-      meta.contextUsedTokens ?? null, meta.contextWindowTokens ?? null, normalizedModel(agent, latestRaw), latestRaw, origin);
+      meta.contextUsedTokens ?? null, meta.contextWindowTokens ?? null, normalizedModel(agent, latestRaw), latestRaw, origin,
+      meta.lastUncachedInputTokens ?? null, meta.lastCacheReadTokens ?? null, meta.lastCacheWriteTokens ?? null);
     this.db.prepare(`
       INSERT INTO usage_records(
         agent_type,native_session_id,dedupe_key,parent_session_id,workspace_path,origin,
@@ -194,10 +225,7 @@ export class UsageLedger {
       workspacePath: meta.workspace_path, title: meta.title, createdAt: meta.first_at, updatedAt: meta.last_at,
       turnCount: meta.turn_count, toolCallCount: meta.tool_call_count, compactionCount: meta.compaction_count,
       latestModel: meta.latest_model, latestRawModel: meta.latest_raw_model,
-      context: {
-        usedTokens: context?.usedTokens ?? meta.context_used_tokens,
-        windowTokens: context?.windowTokens ?? meta.context_window_tokens,
-      },
+      context: sessionContext(context, meta),
       totals: sumTokens(rows),
       primary,
       subagents: {
@@ -223,7 +251,7 @@ export class UsageLedger {
       schemaVersion: 1, sessionId, nativeSessionId, agentType: agent, origin,
       title: title ?? null, workspacePath: workspacePath ?? null, createdAt: null, updatedAt: null,
       turnCount: 0, toolCallCount: 0, compactionCount: 0, latestModel: null, latestRawModel: null,
-      context: context ?? { usedTokens: null, windowTokens: null },
+      context: sessionContext(context),
       totals: tokens(), primary: tokens(), subagents: { count: 0, totals: tokens(), items: [] },
       byModel: [], routedCost: routedCost ?? null, indexing,
     };

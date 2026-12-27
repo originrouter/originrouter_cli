@@ -17,7 +17,7 @@ async function fixture(t) {
   const parsers = usageParsers({ home, claudeHome: join(home, ".claude"), codexHome: join(home, ".codex"), codexSqliteHome: home });
   const indexer = new UsageIndexer({ ledger, parsers, timeZone: "Asia/Shanghai" });
   t.after(async () => { await indexer.close(); ledger.close(); await rm(home, { force: true, recursive: true }); });
-  return { ledger, indexer, async write(path, content) {
+  return { home, ledger, indexer, async write(path, content) {
     const file = join(home, path);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, content);
@@ -50,8 +50,46 @@ test("Claude replaces assistant blocks and rolls up descendants exactly once", a
   assert.deepEqual([result.totals.cacheWrite5mTokens, result.totals.cacheWrite1hTokens], [6, 9]);
   assert.equal(result.subagents.count, 2);
   assert.equal(result.compactionCount, 1);
-  assert.deepEqual(result.context, { usedTokens: 16, windowTokens: null });
+  assert.deepEqual(result.context, { usedTokens: 16, windowTokens: null,
+    lastInput: { uncachedInputTokens: 1, cacheReadTokens: 10, cacheWriteTokens: 5 } });
   assert.equal(ledger.records({ from: "2026-12-13", to: "2026-12-13" }).length, 3);
+});
+
+test("Claude counts sidechain usage without changing the main context", async (t) => {
+  const { indexer, write } = await fixture(t);
+  await write(".claude/projects/a/main.jsonl", lines(claude("main"), {
+    type: "assistant", isSidechain: true,
+    message: { id: "side", model: "claude-haiku", usage: { input_tokens: 60, output_tokens: 4 } },
+  }));
+  const result = await indexer.sessionUsage("main", "claude");
+  assert.equal(result.totals.totalTokens, 84);
+  assert.equal(result.latestRawModel, "claude-opus");
+  assert.deepEqual(result.context, { usedTokens: 16, windowTokens: null,
+    lastInput: { uncachedInputTokens: 1, cacheReadTokens: 10, cacheWriteTokens: 5 } });
+});
+
+test("an existing 15-column ledger migrates and keeps its session data", async (t) => {
+  const { home, ledger, indexer, write } = await fixture(t);
+  const path = await write(".claude/projects/a/main.jsonl", lines(claude("main")));
+  await indexer.scan();
+  for (const column of ["last_uncached_input_tokens", "last_cache_read_tokens", "last_cache_write_tokens"]) {
+    ledger.db.exec(`ALTER TABLE session_meta DROP COLUMN ${column}`);
+  }
+  ledger.db.prepare("UPDATE indexed_files SET parser_version = 1").run();
+  assert.equal(ledger.db.pragma("table_info(session_meta)").length, 15);
+
+  const dbPath = join(home, "usage-ledger.sqlite3");
+  const migrated = new UsageLedger({ dbPath });
+  const reopened = new UsageLedger({ dbPath });
+  t.after(() => { migrated.close(); reopened.close(); });
+  assert.equal(reopened.db.pragma("table_info(session_meta)").length, 18);
+  const prior = migrated.sessionUsage({ agent: "claude", nativeSessionId: "main", sessionId: "main" });
+  assert.equal(prior.totals.totalTokens, 20);
+  assert.equal(prior.context.lastInput, null);
+  const rebuilt = await indexer.sessionUsage("main", "claude");
+  assert.equal(ledger.file(path).parser_version, 2);
+  assert.deepEqual(rebuilt.totals, prior.totals);
+  assert.deepEqual(rebuilt.context.lastInput, { uncachedInputTokens: 1, cacheReadTokens: 10, cacheWriteTokens: 5 });
 });
 
 function rawUsage(input, cache, output, reasoning = 0) {
@@ -88,7 +126,8 @@ test("Codex persists cumulative parser state through append, duplicate and reset
   assert.equal(result.totals.cacheReadTokens, 113);
   assert.equal(result.totals.reasoningTokens, 5);
   assert.equal(result.totals.totalTokens, 181);
-  assert.deepEqual(result.context, { usedTokens: 10, windowTokens: 475000 });
+  assert.deepEqual(result.context, { usedTokens: 10, windowTokens: 475000,
+    lastInput: { uncachedInputTokens: 2, cacheReadTokens: 8, cacheWriteTokens: 0 } });
   await writeFile(path, lines(codex(first, first)));
   assert.equal((await indexer.sessionUsage("main")).totals.totalTokens, 105);
   await writeFile(path, lines(codex(rawUsage(200, 80, 5, 1), first)));
@@ -113,6 +152,8 @@ test("AGY replaces terminal steps and retains real canceled and failed usage", a
   assert.equal(result.latestModel, "gemini-4-neon");
   assert.equal(result.latestRawModel, "gemini-pro-orchestrator-neon-XHIGH");
   assert.equal(result.compactionCount, 1);
+  assert.deepEqual(result.context, { usedTokens: 12, windowTokens: null,
+    lastInput: { uncachedInputTokens: 10, cacheReadTokens: 2, cacheWriteTokens: 0 } });
 });
 
 test("session usage replies only within the requesting encrypted device session", async () => {

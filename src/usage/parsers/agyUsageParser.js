@@ -22,6 +22,9 @@ export function parseAgyUsage(row, state, { usage, tool, turn, compact }) {
   if (row.step_index >= (state.contextStep ?? -1)) {
     state.contextStep = row.step_index;
     state.meta.contextUsedTokens = totalInput(values);
+    state.meta.lastUncachedInputTokens = values.uncachedInputTokens;
+    state.meta.lastCacheReadTokens = values.cacheReadTokens;
+    state.meta.lastCacheWriteTokens = 0;
     state.meta.latestRawModel = row.model || state.meta.latestRawModel;
   }
 }

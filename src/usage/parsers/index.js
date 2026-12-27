@@ -71,7 +71,7 @@ export function usageParsers({
 } = {}) {
   return {
     claude: {
-      version: 1,
+      version: 2,
       parse: parseClaudeUsage,
       async *relatedFiles(roots, known) {
         const projects = new Set(known.filter((file) => roots.has(file.nativeSessionId)).map((file) =>
@@ -106,7 +106,7 @@ export function usageParsers({
       },
     },
     codex: {
-      version: 1,
+      version: 2,
       parse: parseCodexUsage,
       async metadata() {
         const files = (await entries(codexSqliteHome)).map((entry) => entry.name)
@@ -152,7 +152,7 @@ export function usageParsers({
       },
     },
     agy: {
-      version: 1,
+      version: 2,
       parse: parseAgyUsage,
       metadata(root) {
         return readDb(join(root, "conversation_summaries.db"), (db) => {

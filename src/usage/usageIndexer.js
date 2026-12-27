@@ -1,6 +1,7 @@
 import { open } from "node:fs/promises";
 import { setImmediate as yieldToDaemon } from "node:timers/promises";
 
+import { getProxySnapshot } from "../context/proxyPayloadTap.js";
 import { deviceUsage } from "./usageDevice.js";
 import { usageParsers } from "./parsers/index.js";
 import { dateKey, isoTime, knownCount } from "./usageTypes.js";
@@ -312,17 +313,33 @@ export class UsageIndexer {
     if (savedId && this.catalog?.isCollaborationConversation?.(savedId)) return null;
     await this.refreshSession(agent, nativeSessionId);
     if (this.closed) return null;
-    const context = live?.attached && (live.usage?.contextUsedTokens != null || live.usage?.contextWindowTokens != null) ? {
-      usedTokens: knownCount(live.usage?.contextUsedTokens),
-      windowTokens: knownCount(live.usage?.contextWindowTokens),
-    } : null;
+    const runtimeUsage = live?.attached ? live.usage : null;
+    const context = {};
+    if (runtimeUsage) {
+      const used = knownCount(runtimeUsage.contextUsedTokens);
+      if (used != null) context.usedTokens = used;
+      if (Object.hasOwn(runtimeUsage, "contextWindowTokens")) {
+        context.windowTokens = knownCount(runtimeUsage.contextWindowTokens);
+      }
+      const cacheReadTokens = knownCount(runtimeUsage.lastCacheReadTokens);
+      const uncachedInputTokens = knownCount(runtimeUsage.lastUncachedInputTokens);
+      const cacheWriteTokens = knownCount(runtimeUsage.lastCacheWriteTokens);
+      if (cacheReadTokens != null || uncachedInputTokens != null || cacheWriteTokens != null) {
+        context.lastInput = { cacheReadTokens, uncachedInputTokens, cacheWriteTokens };
+      }
+    }
     const data = {
       agent, sessionId, nativeSessionId, indexing: this.indexing,
       context, routedCost: routeCost(live?.usage), origin: live || conversation || savedId ? "originrouter" : "native",
       title: live?.title || conversation?.title, workspacePath: live?.cwd || conversation?.workspace_path,
     };
-    const usage = this.ledger.sessionUsage(data);
-    if (usage) return { ...usage, title: data.title || usage.title, workspacePath: data.workspacePath || usage.workspacePath };
-    return live || conversation ? this.ledger.emptySession(data) : null;
+    const usage = this.ledger.sessionUsage(data) ??
+      (live || conversation ? this.ledger.emptySession(data) : null);
+    if (!usage) return null;
+    const { usedTokens, windowTokens } = usage.context;
+    if (getProxySnapshot(sessionId) && usedTokens != null && windowTokens != null && usedTokens > windowTokens) {
+      usage.context = { ...usage.context, windowTokens: null, windowUnreliable: true };
+    }
+    return { ...usage, title: data.title || usage.title, workspacePath: data.workspacePath || usage.workspacePath };
   }
 }

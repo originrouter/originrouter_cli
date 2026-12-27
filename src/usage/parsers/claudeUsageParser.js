@@ -31,6 +31,11 @@ export function parseClaudeUsage(row, state, { usage, tool, turn, compact }) {
   const id = message.id || row.requestId || row.uuid;
   if (!id) return;
   usage(id, message.model, values);
-  meta.contextUsedTokens = totalInput(values);
-  meta.latestRawModel = message.model || meta.latestRawModel;
+  if (!row.isSidechain) {
+    meta.contextUsedTokens = totalInput(values);
+    meta.lastUncachedInputTokens = values.uncachedInputTokens;
+    meta.lastCacheReadTokens = values.cacheReadTokens;
+    meta.lastCacheWriteTokens = values.cacheWriteTokens;
+    meta.latestRawModel = message.model || meta.latestRawModel;
+  }
 }
