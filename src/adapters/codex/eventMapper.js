@@ -353,7 +353,7 @@ export function mapCodexNotification(method, params = {}) {
   return [];
 }
 
-function mapCodexAppServerEventInternal(message) {
+function mapCodexAppServerEventInternal(message, isMainThread) {
   const type = message?.type;
   if (!type) return [];
 
@@ -363,7 +363,7 @@ function mapCodexAppServerEventInternal(message) {
 
   if (type === "token_count") {
     const total = message.total || message.info?.total || message.info || message;
-    const last = message.last || message.info?.last || {};
+    const last = message.last || message.info?.last || message.info?.last_token_usage || {};
     const totalTokens = Number(
       total.totalTokens ?? total.total_tokens
       ?? (Number(total.inputTokens ?? total.input_tokens ?? 0)
@@ -379,6 +379,11 @@ function mapCodexAppServerEventInternal(message) {
     const outputTokens = Math.max(0, Number(active.outputTokens ?? active.output_tokens ?? 0) || 0);
     const cachedInputTokens = Math.max(0, Number(active.cachedInputTokens ?? active.cached_input_tokens ?? 0) || 0);
     const reasoningTokens = Math.max(0, Number(active.reasoningOutputTokens ?? active.reasoning_output_tokens ?? 0) || 0);
+    const modelContextWindow = Number(message.modelContextWindow ?? message.model_context_window ??
+      message.info?.modelContextWindow ?? message.info?.model_context_window);
+    const lastInput = last.inputTokens ?? last.input_tokens;
+    const cacheRead = Math.min(inputTokens, cachedInputTokens);
+    const cacheWrite = Number(last.cacheWriteInputTokens ?? last.cache_write_input_tokens);
     return [{
       type: "agent.usage",
       provider: "codex",
@@ -392,6 +397,14 @@ function mapCodexAppServerEventInternal(message) {
       amountMicros: null,
       currency: null,
       costSource: "unsupported",
+      ...(isMainThread && Number.isSafeInteger(lastInput) && lastInput >= 0 ? {
+        contextUsedTokens: lastInput,
+        contextWindowTokens: Number.isSafeInteger(modelContextWindow) && modelContextWindow > 0
+          ? modelContextWindow : null,
+        lastCacheReadTokens: cacheRead,
+        lastUncachedInputTokens: lastInput - cacheRead,
+        lastCacheWriteTokens: Number.isSafeInteger(cacheWrite) && cacheWrite > 0 ? cacheWrite : 0,
+      } : {}),
     }];
   }
 
@@ -560,8 +573,8 @@ function gatewayResponseId(message) {
   return candidates.find((value) => typeof value === "string" && value.trim()) || null;
 }
 
-export function mapCodexAppServerEvent(message) {
-  const events = mapCodexAppServerEventInternal(message);
+export function mapCodexAppServerEvent(message, { isMainThread = true } = {}) {
+  const events = mapCodexAppServerEventInternal(message, isMainThread);
   const responseId = gatewayResponseId(message);
   return responseId
     ? events.map((event) => ({ ...event, gatewayResponseId: responseId }))

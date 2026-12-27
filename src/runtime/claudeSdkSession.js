@@ -1,4 +1,5 @@
 import { estimateTokens } from "../context/tokenEstimator.js";
+import { sanitizeContextUsage, waitForContextUsage } from "../context/claudeContextUsage.js";
 import { appendedInstructions, deviceToolGroups } from "../context/agentInjections.js";
 import { ATTACHMENT_CAPABILITIES, resolveControlledWorkspacePath, SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
 import { buildClaudeSdkUserContent, stageMessageAttachments, stagedClientRefs } from "../attachments/attachmentDelivery.js";
@@ -1566,6 +1567,23 @@ export async function runClaudeSdkSession(rawArgs) {
   ]);
   let compactRequest = null;
   let clearingSession = false;
+  let contextRequest = 0;
+  const readContextUsage = async () => {
+    const query = queryRef;
+    if (!query || typeof query.getContextUsage !== "function" || stopped || clearingSession) return null;
+    const request = ++contextRequest;
+    const nativeId = claudeSessionId;
+    const raw = await query.getContextUsage();
+    const snapshot = sanitizeContextUsage(raw, { cwd });
+    if (snapshot && query === queryRef && nativeId === claudeSessionId && !stopped && !clearingSession &&
+        request === contextRequest) {
+      await sendAgentEvent({
+        type: "agent.activity", provider: "claude", activity: "context_usage",
+        visibility: "diagnostic", summary: "", detail: "", metadata: snapshot,
+      });
+    }
+    return snapshot;
+  };
 
   const injectCommandText = async (line, command) => {
     await sendAgentEvent({
@@ -1690,17 +1708,13 @@ export async function runClaudeSdkSession(rawArgs) {
         return true;
       }
       case "usage": {
-        const usage = queryRef
-          ? await queryRef.getContextUsage().catch((error) => ({
-              error: String(error?.message || "usage_read_failed"),
-            }))
-          : null;
-        const ok = Boolean(usage && !usage.error);
+        const usage = await readContextUsage().catch(() => null);
+        const ok = usage !== null;
         await sendAgentEvent(commandResult(command, {
           accepted: ok,
           action: "usage",
           data: usage || {},
-          ...(usage?.error ? { reason: usage.error } : {}),
+          ...(!ok ? { reason: "usage_read_failed" } : {}),
         }));
         return ok;
       }
@@ -2492,7 +2506,10 @@ export async function runClaudeSdkSession(rawArgs) {
         const chunk = outputSampler.flush(streamTurnId);
         if (chunk) enqueueOutputSample(streamTurnId, chunk);
       }
-      for (const mapped of mapClaudeSdkMessage(message, { includeChildContent: collaborationWorker })) {
+      for (const mapped of mapClaudeSdkMessage(message, {
+        includeChildContent: collaborationWorker,
+        primaryModel: sessionModel?.model || model,
+      })) {
         // The SDK result has its own message UUID, not the turn token used by
         // the supervisor. Carry the token captured at stream start so an old
         // or unidentifiable abort cannot authorize a continuation.
@@ -2551,6 +2568,10 @@ export async function runClaudeSdkSession(rawArgs) {
             });
           }
           await syncCatalog("running");
+        }
+        if (message.type === "result" &&
+            ["agent.task.completed", "agent.task.failed", "agent.task.aborted"].includes(event.type)) {
+          await waitForContextUsage(readContextUsage);
         }
         await sendAgentEvent(applyConfiguredPricing(event, {
           // A session override moves the session onto another provider, so the

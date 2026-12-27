@@ -1,5 +1,6 @@
 import { isAuthoritativeTurnIdle, isDeviceToolInteractionId } from "../runtime/pendingInteractionRegistry.js";
 import { usageEventTokens } from "../usage/usageTypes.js";
+import { clearProxySnapshot } from "../context/proxyPayloadTap.js";
 import { randomUUID } from "node:crypto";
 import { defaultConversationTitle, looksLikePlaceholderTitle } from "../agent/agentTitleSource.js";
 import { redactAgentActivityText } from "../agent/bridgeProjections.js";
@@ -173,6 +174,7 @@ function isInternalTelemetryActivity(event) {
   if (event?.type !== "agent.activity") return false;
   return new Set([
     "commands_changed",
+    "context_usage",
     "hook",
     "mcp_status",
     "memory_recall",
@@ -616,6 +618,7 @@ export class ExternalAgentRegistry {
       contextMetadata: null,
       contextMcpStatus: null,
       contextRuntimeVersion: null,
+      contextUsage: null,
       pid: Number(payload?.pid) || null,
       startedBy: safeText(payload?.startedBy || payload?.started_by, 64) || "app-remote",
       managed: true,
@@ -701,6 +704,7 @@ export class ExternalAgentRegistry {
     let initialTurnState = "idle";
     let initialTurnSeq = existingTurnSeq;
     if (conversationChanged) {
+      clearProxySnapshot(sessionId);
       initialTurnState = "idle";
       const maxSeq = Math.max(existingTurnSeq, incomingTurnSeq);
       initialTurnSeq = maxSeq > 0
@@ -812,7 +816,11 @@ export class ExternalAgentRegistry {
         ? payload.commandMenu.slice(0, 128)
         : existing?.commandMenu || [],
       promptCapabilities: existing?.promptCapabilities || {},
-      usage: existing?.usage || null,
+      usage: conversationChanged ? null : existing?.usage || null,
+      contextUsage: conversationChanged ? null : existing?.contextUsage || null,
+      contextMetadata: conversationChanged ? null : existing?.contextMetadata || null,
+      contextMcpStatus: conversationChanged ? null : existing?.contextMcpStatus || null,
+      contextRuntimeVersion: conversationChanged ? null : existing?.contextRuntimeVersion || null,
       commandSequence: existing?.commandSequence || 0,
       commandStreamId: existing?.commandStreamId || `local_commands_${randomUUID()}`,
       pendingInteractions:
@@ -999,6 +1007,12 @@ export class ExternalAgentRegistry {
     // onto the row that already holds this conversation without the reader
     // going anywhere.
     if (conversationChangedFor(session, payload)) {
+      clearProxySnapshot(sessionId);
+      session.usage = null;
+      session.contextUsage = null;
+      session.contextMetadata = null;
+      session.contextMcpStatus = null;
+      session.contextRuntimeVersion = null;
       if (nextConversationId) {
         session.conversationId = nextConversationId;
         session.conversationLabel = nextConversationId;
@@ -1199,13 +1213,26 @@ export class ExternalAgentRegistry {
       session.contextMcpStatus = event.metadata?.servers;
       session.contextRuntimeVersion = safeText(event.metadata?.runtimeVersion, 80);
     }
+    if (event?.type === "agent.activity" && event.activity === "context_usage") {
+      session.contextUsage = event.metadata?.available === true ? event.metadata : null;
+    }
     if (event?.type === 'agent.usage') {
       const tokenUsage = usageEventTokens(event);
       if (tokenUsage) event = { ...event, tokenUsage };
       // Runtime context reports and billed-token events can arrive separately.
-      for (const key of ["contextUsedTokens", "contextWindowTokens"]) {
-        if (event[key] == null && session.usage?.[key] != null) {
-          event = { ...event, [key]: session.usage[key] };
+      const previous = session.usage;
+      if (previous) {
+        const preserve = [];
+        if (!Object.hasOwn(event, "contextUsedTokens")) {
+          preserve.push("contextUsedTokens", "lastCacheReadTokens", "lastUncachedInputTokens", "lastCacheWriteTokens");
+        }
+        if (!Object.hasOwn(event, "contextWindowTokens")) preserve.push("contextWindowTokens");
+        if (!tokenUsage && event.amountMicros == null) {
+          preserve.push("sampledTokens", "tokenUsage", "amountMicros", "currency", "costSource");
+        }
+        event = { ...event };
+        for (const key of preserve) {
+          if (Object.hasOwn(previous, key)) event[key] = previous[key];
         }
       }
       session.usage = { ...event };

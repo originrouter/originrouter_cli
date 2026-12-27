@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { UsageLedger } from "../src/usage/usageLedger.js";
 import { UsageIndexer } from "../src/usage/usageIndexer.js";
 import { usageParsers } from "../src/usage/parsers/index.js";
+import { clearProxySnapshot, saveProxySnapshot, summarizeProxyPayload } from "../src/context/proxyPayloadTap.js";
 
 const timestamp = "2026-12-12T23:00:00Z";
 const lines = (...rows) => rows.map((row) => JSON.stringify({ timestamp, ...row })).join("\n") + "\n";
@@ -101,6 +102,24 @@ function codex(total, last) {
     total_token_usage: total, last_token_usage: last, model_context_window: 475000,
   }}};
 }
+
+test("proxy overflow and explicit null never resurrect the indexed window", async (t) => {
+  const { indexer, write } = await fixture(t);
+  const id = "routed";
+  t.after(() => clearProxySnapshot(id));
+  const usage = rawUsage(500000, 8, 2);
+  await write(".codex/sessions/routed.jsonl", lines(codex(usage, usage)));
+  assert.equal((await indexer.sessionUsage(id, "codex")).context.windowTokens, 475000);
+  saveProxySnapshot(id, summarizeProxyPayload("/v1/responses", { input: [] }));
+  const result = await indexer.sessionUsage(id, "codex");
+  assert.equal(result.context.windowTokens, null);
+  assert.equal(result.context.windowUnreliable, true);
+
+  clearProxySnapshot(id);
+  indexer.registry = { sessions: new Map([[id, { attached: true, agent: "codex",
+    usage: { contextUsedTokens: 20, contextWindowTokens: null } }]]) };
+  assert.equal((await indexer.sessionUsage(id, "codex")).context.windowTokens, null);
+});
 
 test("Codex persists cumulative parser state through append, duplicate and reset", async (t) => {
   const { ledger, indexer, write } = await fixture(t);

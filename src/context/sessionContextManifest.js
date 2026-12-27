@@ -82,6 +82,10 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
   const workspacePath = session.cwd || "";
   const inventory = await scanner(runtime, workspacePath, { home, stateDir });
   const wire = getProxySnapshot(sessionId);
+  let contextUsage = session.contextUsage?.available ? session.contextUsage : null;
+  if (wire && contextUsage?.maxTokens > 0 && contextUsage.totalTokens > contextUsage.maxTokens) {
+    contextUsage = { ...contextUsage, maxTokens: null, windowUnreliable: true };
+  }
   const metadata = session.contextMetadata || {};
   const runtimeTools = texts(metadata.tools);
   const toolNames = runtimeTools.filter((name) => !name.startsWith("mcp__"));
@@ -100,7 +104,7 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
     deviceId: session.deviceId || deviceId || "",
     runtime, runtimeVersion: redactText(metadata.claude_code_version || session.contextRuntimeVersion),
     configMode: wire ? "managed_proxy" : (session.managed ? "managed" : "native"),
-    workspacePath, wireSummary: wire?.wireSummary || { available: false },
+    workspacePath, wireSummary: wire?.wireSummary || { available: false }, contextUsage,
     originrouterInjections: injectionManifest(session, mcpServers),
     mcpServers,
     builtinTools: { provenance: "runtime", known: Array.isArray(metadata.tools), count: toolNames.length, names: toolNames },

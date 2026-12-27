@@ -1257,7 +1257,8 @@ export async function runCodexAppServerSession(rawArgs) {
       }
     }
     const eventThread = rawEvent.thread_id || rawEvent.params?.threadId;
-    if (threadId && eventThread && eventThread !== threadId && rawEvent.type !== "token_count") return;
+    const isChildThread = Boolean(threadId && eventThread && eventThread !== threadId);
+    if (isChildThread && rawEvent.type !== "token_count") return;
     // Codex names the thread itself, a turn or two in, and announces it.
     // This is the conversation's real title, and it is the one the App shows.
     if (rawEvent.type === "codex.notification" && rawEvent.method === "thread/name/updated") {
@@ -1306,7 +1307,7 @@ export async function runCodexAppServerSession(rawArgs) {
         compactRequest = null;
       }
     }
-    for (let event of mapCodexAppServerEvent(rawEvent)) {
+    for (let event of mapCodexAppServerEvent(rawEvent, { isMainThread: !isChildThread })) {
       if (["agent.task.complete", "agent.task.aborted"].includes(event.type) && threadStatusTracker.hasActiveChildren()) {
         // Main thread paused while spawned subagent child threads are still active.
         event = { ...event, fullyIdle: false, backgroundActive: true };

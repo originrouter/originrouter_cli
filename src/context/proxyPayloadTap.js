@@ -32,6 +32,13 @@ export function summarizeProxyPayload(path, document, headers = {}) {
   }
   const blocks = (Array.isArray(system) ? system : [system]).filter((block) => block != null);
   const tools = Array.isArray(document.tools) ? document.tools : [];
+  const toolName = (tool) => String(tool?.name || tool?.function?.name || tool?.type || "");
+  const mcpToolDefs = tools.filter((tool) => toolName(tool).startsWith("mcp__"));
+  const systemToolDefs = tools.filter((tool) => !toolName(tool).startsWith("mcp__"));
+  const toolsSchema = tools.length ? estimateTokens(tools) : 0;
+  const mcpWeight = mcpToolDefs.length ? estimateTokens(mcpToolDefs) : 0;
+  const systemWeight = systemToolDefs.length ? estimateTokens(systemToolDefs) : 0;
+  const mcpTools = mcpWeight > 0 ? Math.round(toolsSchema * mcpWeight / (mcpWeight + systemWeight)) : 0;
   // The local collector accepts text only from this structure, never headers,
   // message content, schemas, or serialized request bodies.
   return {
@@ -40,7 +47,9 @@ export function summarizeProxyPayload(path, document, headers = {}) {
     model: redactText(document.model, secrets).slice(0, 191),
     estimatedTokens: {
       systemPrompt: estimateTokens(system),
-      toolsSchema: tools.length ? estimateTokens(tools) : 0,
+      toolsSchema,
+      systemTools: toolsSchema - mcpTools,
+      mcpTools,
       messages: Array.isArray(dialogue) && !dialogue.length ? 0 : estimateTokens(dialogue),
     },
     systemBlocks: blocks.slice(0, 32).map((block, index) => {
@@ -48,7 +57,7 @@ export function summarizeProxyPayload(path, document, headers = {}) {
       return { index, charCount: text.length, estimatedTokens: estimateTokens(text),
         preview: redactText(text, secrets).slice(0, 500) };
     }),
-    toolNames: tools.slice(0, 1024).map((tool) => redactText(tool?.name || tool?.function?.name || tool?.type, secrets).slice(0, 191)).filter(Boolean),
+    toolNames: tools.slice(0, 1024).map((tool) => redactText(toolName(tool), secrets).slice(0, 191)).filter(Boolean),
     messageCount: Array.isArray(dialogue) ? dialogue.length : typeof dialogue === "string" ? 1 : 0,
   };
 }
@@ -59,6 +68,11 @@ export function saveProxySnapshot(sessionId, data) {
   const estimatedTokens = Object.fromEntries(["systemPrompt", "toolsSchema", "messages"]
     .map((key) => [key, count(data.estimatedTokens?.[key])]));
   estimatedTokens.total = Object.values(estimatedTokens).reduce((sum, value) => sum + value, 0);
+  const { systemTools, mcpTools } = data.estimatedTokens ?? {};
+  if (Number.isSafeInteger(systemTools) && systemTools >= 0 &&
+      Number.isSafeInteger(mcpTools) && mcpTools >= 0 && systemTools + mcpTools === estimatedTokens.toolsSchema) {
+    Object.assign(estimatedTokens, { systemTools, mcpTools });
+  }
   const text = (value, size) => redactText(value).slice(0, size);
   const capturedAt = typeof data.capturedAt === "string" ? Date.parse(data.capturedAt) : NaN;
   if (!Number.isFinite(capturedAt)) return false;
@@ -83,6 +97,10 @@ export function saveProxySnapshot(sessionId, data) {
 
 export function getProxySnapshot(sessionId) {
   return snapshots.get(sessionId);
+}
+
+export function clearProxySnapshot(sessionId) {
+  snapshots.delete(sessionId);
 }
 
 export function publishProxySnapshot(stateDir, sessionId, path, body, headers) {

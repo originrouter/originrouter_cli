@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { TurnStateTracker } from "../src/local/turnStateTracker.js";
+import { isSessionActivityEvent, TurnStateTracker } from "../src/local/turnStateTracker.js";
+import { mapClaudeSdkMessage } from "../src/runtime/claudeSdkEvents.js";
+import { mapCodexAppServerEvent } from "../src/adapters/codex/eventMapper.js";
 import { ExternalAgentRegistry } from "../src/local/externalAgentRegistry.js";
 import { LocalAgentBridgeClient } from "../src/local/localAgentBridgeClient.js";
 import {
@@ -9,6 +11,57 @@ import {
   createRuntimeEventReporter,
   startAgentSessionHeartbeat,
 } from "../src/agent/bridgeReporter.js";
+
+test("diagnostic context usage keeps the idle clock intact", () => {
+  const snapshot = { type: "agent.activity", activity: "context_usage", visibility: "diagnostic" };
+  assert.equal(isSessionActivityEvent(snapshot), false);
+  let now = 100;
+  const registry = new ExternalAgentRegistry({ now: () => now });
+  registry.register({ sessionId: "run", agent: "claude" });
+  const session = registry.require("run");
+  session.idleStopRequestedAtMs = 110;
+  now = 130;
+  registry.appendEvent("run", snapshot);
+  assert.equal(session.lastActivityAtMs, 100);
+  assert.equal(session.idleStopRequestedAtMs, 110);
+});
+
+test("child Codex usage and context-only events preserve the main context and route cost", () => {
+  const registry = new ExternalAgentRegistry();
+  registry.register({ sessionId: "codex-main", agent: "codex" });
+  const mapped = (inputTokens, modelContextWindow, isMainThread) => mapCodexAppServerEvent({
+    type: "token_count", last: { inputTokens, cachedInputTokens: 3 }, modelContextWindow,
+  }, { isMainThread })[0];
+  const main = mapped(10, 100, true);
+  assert.equal(main.lastUncachedInputTokens, 7);
+  registry.appendEvent("codex-main", main);
+  const child = mapped(5, 20, false);
+  assert.equal(Object.hasOwn(child, "contextUsedTokens"), false);
+  registry.appendEvent("codex-main", { ...child, amountMicros: 80, currency: "USD", costSource: "configured" });
+  const session = registry.require("codex-main");
+  assert.equal(session.usage.contextUsedTokens, 10);
+  assert.equal(session.usage.contextWindowTokens, 100);
+  assert.equal(session.usage.lastCacheReadTokens, 3);
+  const priced = session.usage;
+  registry.appendEvent("codex-main", { type: "agent.usage", contextUsedTokens: 12, amountMicros: null });
+  for (const key of ["amountMicros", "currency", "costSource", "sampledTokens", "tokenUsage"]) {
+    assert.deepEqual(session.usage[key], priced[key]);
+  }
+  assert.equal(session.usage.contextUsedTokens, 12);
+  assert.equal(session.usage.lastCacheReadTokens, undefined);
+});
+
+test("Claude usage matches the primary model and clears ambiguous windows", () => {
+  const usage = (modelUsage, primaryModel) => mapClaudeSdkMessage({
+    type: "result", usage: { input_tokens: 20 }, modelUsage,
+  }, { primaryModel })[0];
+  const models = { "claude-main": { contextWindow: 1000 }, "claude-child": { contextWindow: 100, inputTokens: 500 } };
+  assert.equal(usage(models, "CLAUDE-MAIN[1m]").contextWindowTokens, 1000);
+  assert.equal(usage(models, "unknown").contextWindowTokens, null);
+  assert.equal(usage({ "claude-main": models["claude-main"] }, "alias").contextWindowTokens, 1000);
+  assert.equal(usage({ ...models, "claude-main": {} }, "claude-main").contextWindowTokens, null);
+  assert.equal(usage(models, "claude-main").contextUsedTokens, undefined);
+});
 
 test("TurnStateTracker advances turnSeq monotonically across turns, interactions, and resets", () => {
   const tracker = new TurnStateTracker();

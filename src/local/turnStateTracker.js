@@ -25,6 +25,7 @@ export function normalizeTurnSeq(value) {
 
 const INTERNAL_TELEMETRY_ACTIVITIES = new Set([
   "commands_changed",
+  "context_usage",
   "hook",
   "mcp_status",
   "memory_recall",

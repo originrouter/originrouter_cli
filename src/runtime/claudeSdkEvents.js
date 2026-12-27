@@ -68,7 +68,19 @@ function gatewayResponseId(message) {
   return candidates.find((value) => typeof value === "string" && value.trim()) || null;
 }
 
-export function mapClaudeSdkMessage(message, { includeChildContent = true } = {}) {
+function primaryModelContextWindow(modelUsage, primaryModel) {
+  const entries = Object.entries(modelUsage);
+  const normal = (key) => key.trim().toLowerCase().replace(/\[1m\]$/, "");
+  const exact = typeof primaryModel === "string"
+    ? entries.find(([key]) => key === primaryModel) ??
+      entries.find(([key]) => normal(key) === normal(primaryModel))
+    : null;
+  const entry = exact ?? (entries.length === 1 ? entries[0] : null);
+  const window = Number(entry?.[1]?.contextWindow);
+  return Number.isSafeInteger(window) && window > 0 ? window : null;
+}
+
+export function mapClaudeSdkMessage(message, { includeChildContent = true, primaryModel = null } = {}) {
   // SDK forwarding includes the child's own assistant blocks and tool results.
   // Delegation and completion notices from the parent still belong to its transcript.
   if (!includeChildContent && message.parent_tool_use_id &&
@@ -170,6 +182,7 @@ export function mapClaudeSdkMessage(message, { includeChildContent = true } = {}
 
   if (message.type === "result") {
     const usage = message.usage && typeof message.usage === "object" ? message.usage : {};
+    const modelUsage = message.modelUsage && typeof message.modelUsage === "object" ? message.modelUsage : null;
     const sampledTokens = Number(usage.input_tokens || 0)
       + Number(usage.output_tokens || 0)
       + Number(usage.cache_creation_input_tokens || 0)
@@ -193,6 +206,7 @@ export function mapClaudeSdkMessage(message, { includeChildContent = true } = {}
         amountMicros: null,
         currency: null,
         costSource: "unsupported",
+        ...(modelUsage ? { contextWindowTokens: primaryModelContextWindow(modelUsage, primaryModel) } : {}),
         eventId: messageEventId(message, "usage"),
       });
     }
