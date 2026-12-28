@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readlink, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isAbsolute, relative } from "node:path";
 import { execCommandFile } from "../utils/spawn.js";
 
@@ -121,9 +122,16 @@ export class WorkspacePortService {
       item.trusted && (workspaceId ? item.workspace_id === workspaceId :
         !workspacePath || item.canonical_path === workspacePath));
 
+    const home = homedir();
+    const excludedRoots = new Set([
+      "/",
+      process.env.USERPROFILE,
+      home,
+      await realpath(home).catch(() => ""),
+    ].filter(Boolean));
     const workspaces = (await Promise.all(roots.map(async (item) => ({
       ...item, root: await realpath(item.canonical_path).catch(() => ""),
-    })))).filter((item) => item.root && !["/", process.env.USERPROFILE].includes(item.root));
+    })))).filter((item) => item.root && !excludedRoots.has(item.root));
     if (!workspaces.length) return [];
     const platform = this.platform;
     let listeners;
