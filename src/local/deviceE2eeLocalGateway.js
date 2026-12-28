@@ -389,6 +389,13 @@ export class DeviceE2eeLocalGateway {
     const host = localAddress || "127.0.0.1";
     const url = new URL(`http://${host.includes(":") ? `[${host}]` : host}:${localPort}`);
     url.pathname = path;
+    // The gateway can proxy through the daemon's loopback socket even when the
+    // requesting App is on another host. Port forwards belong to the App host.
+    if (url.pathname === "/ports/forward" || url.pathname.startsWith("/ports/forward/")) {
+      throw Object.assign(new Error("Workspace forwarding requires the desktop host."), {
+        code: "workspace_forward_requires_loopback",
+      });
+    }
     for (const [key, value] of Object.entries(rpc.query || {})) {
       if (value != null) url.searchParams.set(key, String(value));
     }

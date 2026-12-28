@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import ssh2 from 'ssh2';
 
@@ -122,6 +123,7 @@ class OutputTail {
  */
 export class SshConnectionManager {
   constructor({ targetProvider, credentialProvider, accountProvider, settingsProvider = () => DEFAULT_BEHAVIOR, clientFactory = () => new Client(), idleMs = 5 * 60_000, now = () => Date.now() } = {}) {
+    this.workspaceForwards = new Map();
     if (typeof targetProvider !== 'function' || typeof credentialProvider !== 'function' || typeof accountProvider !== 'function') {
       throw new TypeError('targetProvider, credentialProvider and accountProvider are required');
     }
@@ -275,6 +277,7 @@ export class SshConnectionManager {
         };
         client.on('error', () => {
           if (settled) {
+            this.closeWorkspacePortForwardsFor(entry);
             entry.dead = true;
             if (this.connections.get(entry.key) === entry) this.connections.delete(entry.key);
             try { client.end(); } catch {}
@@ -282,6 +285,7 @@ export class SshConnectionManager {
           finish(fail(rejectedHostKey ? 'REMOTE_ENV_HOST_KEY_MISMATCH' : 'REMOTE_ENV_CONNECT_FAILED', rejectedHostKey ? 'SSH host key did not match the verified fingerprint' : 'SSH connection failed'));
         });
         client.on('close', () => {
+          this.closeWorkspacePortForwardsFor(entry);
           entry.dead = true;
           if (this.connections.get(entry.key) === entry) this.connections.delete(entry.key);
           finish(fail('REMOTE_ENV_CONNECT_FAILED', 'SSH connection closed before authentication completed'));
@@ -320,6 +324,91 @@ export class SshConnectionManager {
     const result = session.tail.then(perform, perform).finally(() => { session.pending--; });
     session.tail = result.catch(() => {});
     return result;
+  }
+
+  workspacePortForwards(handle) {
+    return [...this.workspaceForwards.values()].filter((item) => item.handle === handle && item.localPort)
+      .map((item) => ({ tunnel_id: item.id, local_port: item.localPort, token: item.token }));
+  }
+
+  async forwardWorkspacePort(owner, handle, destinationPort, token) {
+    if (!Number.isInteger(destinationPort) || destinationPort < 1024 || destinationPort > 65535) {
+      throw fail('REMOTE_ENV_INVALID', 'invalid workspace port');
+    }
+    return this.withSession(owner, handle, async (session) => {
+      const previous = this.workspacePortForwards(handle).find((item) => item.token === token);
+      if (previous) return previous;
+      if (this.workspaceForwards.size >= 16) throw fail('REMOTE_ENV_LIMIT', 'too many SSH port forwards');
+      const id = randomUUID();
+      const sockets = new Set();
+      const item = { id, token, handle, session, sockets, localPort: null };
+      const server = createServer((socket) => {
+        if (session.closed || session.entry.dead || sockets.size >= 64) {
+          socket.destroy();
+          return;
+        }
+        sockets.add(socket);
+        let stream;
+        socket.on('error', () => socket.destroy());
+        socket.on('close', () => { sockets.delete(socket); stream?.destroy(); });
+        session.entry.client.forwardOut(
+          '127.0.0.1', socket.remotePort || 0, '127.0.0.1', destinationPort, (error, channel) => {
+            if (error || socket.destroyed || session.closed || session.entry.dead) {
+              channel?.destroy();
+              socket.destroy();
+              return;
+            }
+            stream = channel;
+            channel.on('error', () => socket.destroy());
+            channel.on('close', () => socket.destroy());
+            socket.pipe(channel).pipe(socket);
+          },
+        );
+      });
+      item.server = server;
+      this.workspaceForwards.set(id, item);
+      try {
+        const listen = (port) => new Promise((resolve, reject) => {
+          const ready = () => { server.off('error', failed); resolve(); };
+          const failed = (error) => { server.off('listening', ready); reject(error); };
+          server.once('error', failed);
+          server.listen({ host: '127.0.0.1', port, exclusive: true }, ready);
+        });
+        try {
+          await listen(destinationPort);
+        } catch (error) {
+          if (error.code !== 'EADDRINUSE' || session.closed || session.entry.dead) throw error;
+          await listen(0);
+        }
+        if (session.closed || session.entry.dead || this.workspaceForwards.get(id) !== item) {
+          throw fail('REMOTE_ENV_DISCONNECTED', 'SSH connection closed during forwarding');
+        }
+        item.localPort = server.address().port;
+        server.on('error', () => this.closeWorkspacePortForward(handle, id));
+        return { tunnel_id: id, local_port: item.localPort, token };
+      } catch (error) {
+        this.closeWorkspacePortForward(handle, id);
+        if (server.listening) server.close();
+        throw error;
+      }
+    });
+  }
+
+  closeWorkspacePortForward(handle, id) {
+    const item = this.workspaceForwards.get(id);
+    if (!item || item.handle !== handle) return false;
+    this.workspaceForwards.delete(id);
+    for (const socket of item.sockets) socket.destroy();
+    item.server.close();
+    return true;
+  }
+
+  closeWorkspacePortForwardsFor(connection) {
+    for (const item of this.workspaceForwards.values()) {
+      if (item.session === connection || item.session.entry === connection) {
+        this.closeWorkspacePortForward(item.handle, item.id);
+      }
+    }
   }
 
   async sessionInfo(owner, handle) {
@@ -619,6 +708,7 @@ export class SshConnectionManager {
    */
   retire(session) {
     session.closed = true;
+    this.closeWorkspacePortForwardsFor(session);
     session.abort.abort();
     if (this.behaviorFor(session.account).killRemoteProcesses) {
       for (const job of session.jobs.values()) this.terminateJob(job);

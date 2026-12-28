@@ -4,6 +4,9 @@ import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { connect } from 'node:net';
+import { once } from 'node:events';
 import test from 'node:test';
 import ssh2 from 'ssh2';
 import { SshConnectionManager, sshHostFingerprint } from '../src/remoteEnvironment/sshConnectionManager.js';
@@ -14,6 +17,7 @@ import { DeviceToolApprovalBroker } from '../src/mcp/deviceToolApprovalBroker.js
 import { PendingInteractionRegistry } from '../src/runtime/pendingInteractionRegistry.js';
 import { createDeviceToolApprovalHandler } from '../src/runtime/deviceToolApproval.js';
 import { ExternalAgentRegistry } from '../src/local/externalAgentRegistry.js';
+import { WorkspacePortService } from '../src/runtime/workspacePortService.js';
 
 const { Server, utils } = ssh2;
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
@@ -45,6 +49,17 @@ async function fixture({settings = undefined} = {}) {
       if (ctx.method === 'publickey' && ctx.key.data.equals(parsedClientKey.getPublicSSH())
         && (!ctx.signature || parsedClientKey.verify(ctx.blob, ctx.signature, ctx.hashAlgo))) return ctx.accept();
       return ctx.reject();
+    });
+    client.on('tcpip', (accept, reject, info) => {
+      if (info.destIP !== '127.0.0.1') return reject();
+      const socket = connect(info.destPort, '127.0.0.1');
+      socket.once('error', () => reject());
+      socket.once('connect', () => {
+        const stream = accept();
+        stream.on('error', () => socket.destroy());
+        stream.on('close', () => socket.destroy());
+        socket.pipe(stream).pipe(socket);
+      });
     });
     client.on('ready', () => client.on('session', (accept) => {
       const session = accept();
@@ -679,4 +694,72 @@ test('a behavior that was never written leaves the device promise intact', async
     await service.handle('set_behavior', {killRemoteProcesses:false, backgroundTasks:true});
     assert.deepEqual(await service.manager.behavior(), {killRemoteProcesses:false, backgroundTasks:true});
   } finally { service.close(); rmSync(stateDir,{recursive:true,force:true}); }
+});
+
+test("workspace forwarding serves a real HTTP request over SSH and closes its loopback listener", async () => {
+  const fixtureState = await fixture();
+  const upstream = createServer((_, response) => response.end("workspace preview"));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  try {
+    const session = await fixtureState.manager.open("agent-preview", "host-1");
+    const forward = await fixtureState.manager.forwardWorkspacePort(
+      "agent-preview", session.handle, upstream.address().port, "listener-token",
+    );
+    assert.deepEqual(fixtureState.manager.workspacePortForwards(session.handle), [forward]);
+    const local = `http://127.0.0.1:${forward.local_port}`;
+    const response = await fetch(local, { signal: AbortSignal.timeout(3000) });
+    assert.equal(await response.text(), "workspace preview");
+    const forwardEntry = fixtureState.manager.workspaceForwards.get(forward.tunnel_id);
+    assert.equal(forwardEntry.server.address().address, "127.0.0.1");
+    await fixtureState.manager.close("agent-preview", session.handle);
+    assert.deepEqual(fixtureState.manager.workspacePortForwards(session.handle), []);
+    await assert.rejects(fetch(local, { signal: AbortSignal.timeout(3000) }));
+  } finally {
+    await fixtureState.stop();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test("workspace ports scope real SSH listeners and stop the selected process", {
+  skip: process.platform !== "darwin", timeout: 25_000,
+}, async () => {
+  const ssh = await fixture();
+  const upstream = spawn(process.execPath, ["-e", `
+    const server = require('node:http').createServer((_, response) => response.end('scoped preview'));
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+  `], { cwd: join(ssh.root, "one"), stdio: ["ignore", "pipe", "ignore"] });
+  const exited = once(upstream, "exit");
+  try {
+    const [chunk] = await once(upstream.stdout, "data");
+    const port = Number(String(chunk).trim());
+    const session = await ssh.manager.open("agent-preview", "host-1");
+    const ports = new WorkspacePortService({
+      workspaces: () => [{ workspace_id: "ws-preview", canonical_path: join(ssh.root, "one"), trusted: true }],
+      sessions: () => [],
+      remote: { manager: ssh.manager, store: { dir: () => "user-a" } },
+    });
+    const localRows = (await ports.list({ workspace_id: "ws-preview", workspace_path: "~/redacted" })).ports;
+    assert.ok(localRows.some((row) => row.port === port && row.workspace_id === "ws-preview"));
+    const scope = { ssh_handle: session.handle };
+    await ssh.manager.chdir("agent-preview", session.handle, join(ssh.root, "two"));
+    assert.equal((await ports.list(scope)).ports.some((row) => row.port === port), false);
+    await ssh.manager.chdir("agent-preview", session.handle, join(ssh.root, "one"));
+    const listener = (await ports.list(scope)).ports.find((row) => row.port === port);
+    assert.equal(listener.pid, upstream.pid);
+    const forward = await ports.forward({ ...scope, token: listener.token });
+    const local = `http://127.0.0.1:${forward.local_port}`;
+    assert.equal(await (await fetch(local, { signal: AbortSignal.timeout(3000) })).text(), "scoped preview");
+    assert.deepEqual(await ports.disconnect({ ...scope, tunnel_id: forward.tunnel_id }), { stopped: true });
+    await assert.rejects(fetch(local, { signal: AbortSignal.timeout(3000) }));
+    const forwardedAgain = await ports.forward({ ...scope, token: listener.token });
+    assert.deepEqual(await ports.stop({ ...scope, token: listener.token }), { stopped: true });
+    assert.deepEqual(await exited, [null, "SIGTERM"]);
+    assert.deepEqual(ssh.manager.workspacePortForwards(session.handle), []);
+    await assert.rejects(fetch(`http://127.0.0.1:${forwardedAgain.local_port}`, { signal: AbortSignal.timeout(3000) }));
+    await assert.rejects(ports.stop({ ...scope, token: listener.token }), { code: "workspace_port_changed" });
+  } finally {
+    upstream.kill();
+    await ssh.stop();
+  }
 });

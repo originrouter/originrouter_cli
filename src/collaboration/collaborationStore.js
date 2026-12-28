@@ -456,6 +456,8 @@ export class CollaborationStore {
       && explicitSessionContinuation
       && continuationRequested,
     );
+    const directPreset = input.preset_direct === true && input.planning_source === "preset" && input.risk_tier !== "red";
+    const directTurn = sessionContinuation || directPreset;
     const requestedSupervisorProfile = safeText(
       input.supervisor_permission_profile ?? input.session_permission_profile,
       64,
@@ -540,11 +542,15 @@ export class CollaborationStore {
         ["green", "yellow", "red"].includes(input.risk_tier ?? input.riskTier)
           ? (input.risk_tier ?? input.riskTier)
           : "green",
-        planner.participant_id, sessionContinuation ? "confirmed" : "draft", JSON.stringify(budget),
+        planner.participant_id, directTurn ? "confirmed" : "draft", JSON.stringify(budget),
         JSON.stringify({ sampled_tokens: 0, amount_micros: 0, currency: null, unpriced_events: 0 }),
         safeText(input.coordinator_device_id ?? input.coordinatorDeviceId, 191),
         createdAt, createdAt,
       );
+      if (input.preset_id) {
+        this.db.prepare("UPDATE collaboration_runs SET preset_id=?, preset_name=?, preset_direct=?, preset_spec_json=? WHERE run_id=?")
+          .run(safeText(input.preset_id, 96), safeText(input.preset_name, 128), Number(directPreset), JSON.stringify(input.preset_spec || {}), runId);
+      }
       const insert = this.db.prepare(`
         INSERT INTO collaboration_agents(
           agent_id, run_id, role, runtime, device_id, workspace_id, provider, model,
@@ -574,15 +580,15 @@ export class CollaborationStore {
       `).run(
         primaryTaskId,
         runId,
-        sessionContinuation ? "Handle Session turn" : "Design collaboration plan",
-        sessionContinuation ? "session_turn" : "plan_design",
-        sessionContinuation ? "__session_turn__" : "__planner__",
+        directTurn ? "Handle Session turn" : "Design collaboration plan",
+        directTurn ? "session_turn" : "plan_design",
+        directTurn ? "__session_turn__" : "__planner__",
         planner.participant_id,
-        sessionContinuation
+        directTurn
           ? "Handle the user's new objective using the existing Session Team. Delegate through the OriginRouter Agent gateway when another participant is useful."
           : "",
-        sessionContinuation ? "workspace_write" : "read_only",
-        sessionContinuation ? "A direct final answer for this user turn." : "A structured plan for user review.",
+        directTurn ? "workspace_write" : "read_only",
+        directTurn ? "A direct final answer for this user turn." : "A structured plan for user review.",
         createdAt,
         createdAt,
       );
@@ -1340,6 +1346,22 @@ export class CollaborationStore {
     `).all().map((row) => row.run_id);
   }
 
+  countRunningWork({ runtime, deviceId } = {}) {
+    const where = `run.state IN (
+      'designing', 'executing', 'researching', 'decomposing', 'planning',
+      'plan_approved', 'implementing', 'revision_requested', 'rework_requested',
+      'waiting_approval', 'waiting_input'
+    )`;
+    if (!runtime) {
+      return this.db.prepare(`SELECT COUNT(*) AS count FROM collaboration_runs run WHERE ${where}`).get().count;
+    }
+    return this.db.prepare(`
+      SELECT COUNT(DISTINCT run.run_id) AS count
+      FROM collaboration_runs run JOIN collaboration_agents agent ON agent.run_id = run.run_id
+      WHERE ${where} AND agent.runtime = ? AND agent.device_id = ?
+    `).get(runtime, deviceId).count;
+  }
+
   listActiveRuns({ limit = 100 } = {}) {
     return this.db.prepare(`
       SELECT * FROM collaboration_runs
@@ -1774,7 +1796,7 @@ export class CollaborationStore {
     this.db.transaction(() => {
       this.db.prepare("UPDATE collaboration_tasks SET state = 'pending', updated_at = ? WHERE run_id = ? AND state = 'active'")
         .run(updatedAt, runId);
-      this.db.prepare("UPDATE collaboration_agents SET current_task_id = '', originrouter_session_id = '', status = 'idle', updated_at = ? WHERE run_id = ? AND current_task_id <> ''")
+      this.db.prepare("UPDATE collaboration_agents SET current_task_id = '', status = 'idle', updated_at = ? WHERE run_id = ? AND current_task_id <> ''")
         .run(updatedAt, runId);
       this.touchRun(runId, updatedAt);
     })();
@@ -1825,9 +1847,9 @@ export class CollaborationStore {
 
   findAgentBySession(sessionId) {
     const row = this.db.prepare(
-      "SELECT run_id, role FROM collaboration_agents WHERE originrouter_session_id = ?",
+      "SELECT run_id, role, conversation_id FROM collaboration_agents WHERE originrouter_session_id = ?",
     ).get(safeText(sessionId, 64));
-    return row ? { run_id: row.run_id, role: row.role } : null;
+    return row || null;
   }
 
   upsertRemoteAssignment(input = {}) {

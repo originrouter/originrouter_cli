@@ -362,6 +362,10 @@ export function installCollaborationSchema(store) {
     store.ensureColumn("collaboration_runs", "approval_revision", "INTEGER NOT NULL DEFAULT 0");
     store.ensureColumn("collaboration_runs", "budget_revision", "INTEGER NOT NULL DEFAULT 0");
     store.ensureColumn("collaboration_runs", "revision", "INTEGER NOT NULL DEFAULT 1");
+    store.ensureColumn("collaboration_runs", "preset_id", "TEXT NOT NULL DEFAULT ''");
+    store.ensureColumn("collaboration_runs", "preset_name", "TEXT NOT NULL DEFAULT ''");
+    store.ensureColumn("collaboration_runs", "preset_spec_json", "TEXT NOT NULL DEFAULT '{}'");
+    store.ensureColumn("collaboration_runs", "preset_direct", "INTEGER NOT NULL DEFAULT 0");
     store.ensureColumn("collaboration_runs", "phase", "TEXT NOT NULL DEFAULT ''");
     store.ensureColumn("collaboration_runs", "pause_reason", "TEXT NOT NULL DEFAULT ''");
     store.ensureColumn("collaboration_runs", "blocked_reason", "TEXT NOT NULL DEFAULT ''");

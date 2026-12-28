@@ -80,6 +80,40 @@ test("selected workflow reaches the planner and the accepted run", async () => {
   assert.equal(accepted.run.workflow_template_id, "plan_implement_verify");
 });
 
+test("Bots refinement sends redacted capabilities and preserves selected device and runtime", async () => {
+  let uploaded;
+  const participant = { ...proposal.participants[0], participant_id: "worker", device_id: "mac-mini" };
+  const remoteProposal = { ...proposal, max_concurrency: 2, participants: [proposal.participants[0], participant] };
+  const { planner } = fixture({
+    async create(body) { uploaded = body; return serverSession({ proposal: remoteProposal }); },
+  });
+  planner.listDevices = async () => [{ deviceId: "mac-mini", online: true, trustStatus: "trusted" }];
+  const node = (role, lead) => ({
+    node_id: role, role_label: role, responsibility: "Check the parser", is_coordinator: lead,
+    permission_mode: lead ? "ask" : "read_only", preferred_runtime: "claude",
+    device_preference: { mode: "current" },
+  });
+  const config = await planner.create({
+    objective: "Check the parser", coordinator_workspace_reference: "/workspace",
+    preset: { preset_id: "test-preset", name: "Test", spec: {
+      protocol_version: "1", topology_kind: "parallel", nodes: [node("planner", true), node("worker", false)],
+      edges: [{ from: "planner", to: "worker", kind: "dispatch" }],
+    } },
+    preset_bindings: {
+      planner: { runtime: "codex" }, worker: { device_id: "mac-mini", runtime: "codex" },
+    },
+  });
+  assert.equal(config.state, "proposal_ready", config.fallback_reason);
+  assert.equal(config.proposal.auto_configuration.requires_explicit_confirmation, true);
+  assert.equal(JSON.stringify(uploaded).includes("/workspace"), false);
+  assert.equal(uploaded.request.preset_skeleton.spec.nodes[1].device_preference.device_id, "mac-mini");
+  assert.equal(uploaded.request.preset_skeleton.spec.nodes[1].preferred_runtime, "codex");
+  const { run } = await planner.accept(config.configuration_id, { expectedProposalToken: config.proposal_token });
+  assert.equal(run.preset_id, "test-preset");
+  assert.equal(run.agents.worker.device_id, "mac-mini");
+  assert.equal(run.preset_spec.nodes[1].permission_mode, "read_only");
+});
+
 test("the selected Session permission is preserved and supervises Agent approvals", async () => {
   const { planner } = fixture({
     async create() { return serverSession(); },

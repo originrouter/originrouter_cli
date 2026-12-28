@@ -37,7 +37,7 @@ export class PlanImplementVerifyCoordinator {
     const run = this.store.getRun(runId, { includeMessages: false });
     if (!run) throw new Error("collaboration run not found");
     if (run.template_id === "adaptive_collaboration") {
-      if (run.session_continuation) {
+      if (run.session_continuation || run.preset_direct) {
         return this.move(runId, "executing", { taskState: "active", taskPhase: "session_turn" });
       }
       return this.move(runId, "designing", { taskState: "active", taskPhase: "plan_design" });

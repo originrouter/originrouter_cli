@@ -1,3 +1,4 @@
+import { deviceMaintenanceOperations } from "../runtime/deviceMaintenance.js";
 import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
 import { readContextFile, sessionContextErrorReason } from "../context/staticScanner.js";
@@ -71,6 +72,28 @@ export class ExternalAgentRelayRouter {
         targetDeviceId: payload.__originrouterSourceDeviceId,
       }, { replySessionId });
     };
+
+    if (Object.hasOwn(deviceMaintenanceOperations, payload.type)) {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (payload.__originrouterTeamGrant) {
+          throw Object.assign(new Error(), { code: "device_maintenance_owner_only" });
+        }
+        if (deviceMaintenanceOperations[payload.type].loopbackOnly) {
+          throw Object.assign(new Error(), { code: "workspace_forward_requires_loopback" });
+        }
+        if (!this.deviceMaintenance) throw Object.assign(new Error(), { code: "unsupported" });
+        result.data = await this.deviceMaintenance(payload.type, payload);
+        result.ok = true;
+      } catch (error) {
+        result.reason = error.code || "device_maintenance_unavailable";
+        result.error = result.reason;
+      }
+      await reply(deviceMaintenanceOperations[payload.type].response, result);
+      return true;
+    }
 
     if (extensionBridgeTypes.includes(payload.type) && !payload.type.endsWith(".result")) {
       if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||

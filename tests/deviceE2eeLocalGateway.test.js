@@ -257,6 +257,18 @@ session.open(await firstResponse);
 session.open(await secondResponse);
 assert.equal(internalCalls, 2);
 assert.equal(maxActiveRequests, 1);
+for (const [method, path] of [
+  ["POST", "/ports/forward"],
+  ["DELETE", "/ports/forward/11111111-1111-1111-1111-111111111111"],
+]) {
+  const portForward = session.seal("local.rpc.request", {
+    requestId: `port-forward-${method}`, method, path,
+  }, { routing: { directory_head: deviceE2eeDirectoryHead(cachedDirectory) } });
+  await assert.rejects(gateway.handleEnvelope(portForward, { localPort: 3000 }), {
+    code: "workspace_forward_requires_loopback",
+  });
+}
+assert.equal(internalCalls, 2);
 
 // A daemon may stay running while login or `security rotate` replaces the
 // identity file. The next handshake must use the new key and invalidate every

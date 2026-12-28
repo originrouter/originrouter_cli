@@ -65,30 +65,52 @@ const c = (code) => (useColor ? code : "");
  * @param {number} [options.timeoutMs=4000]
  * @returns {Promise<CheckResult[]>}
  */
-export async function runDoctor(options = {}) {
+export async function runDoctorChecks(options = {}) {
   const stateDir = options.stateDir || getStateDir();
   const apiBaseUrl = currentControlUrl(options.apiBaseUrl || DEFAULT_ORIGINROUTER_CONTROL_BASE_URL);
   const suretyBaseUrl = options.suretyBaseUrl || _inferSuretyBaseUrl(apiBaseUrl);
   const timeoutMs = options.timeoutMs ?? 4000;
   const config = options.config || _readConfigSafe();
 
-  const checks = [
-    await _checkSignin(stateDir),
-    await _checkTokenVerify(stateDir),
-    _checkCodingKeyShape(stateDir),
-    _checkBackgroundService(stateDir),
-    ..._checkLinuxUserLinger(),
-    _checkNetworkProxy(),
-    _checkRuntimeIntegrity(),
-    _checkWorkspacePermissions(stateDir),
-    ...(process.platform === "win32" ? [_checkWindowsGitBash(), _checkWindowsPowerShellPolicy()] : []),
-    _checkDuplicateInstalls(),
-    _checkRoutesConfig(config),
-    await _checkReachable(`${suretyBaseUrl}/healthz`, "Surety", timeoutMs),
-    await _checkReachable(`${apiBaseUrl}/health`, "Gateway", timeoutMs),
-    _checkWorkerConfigured(config),
+  const [signin, token, surety, gateway] = await Promise.all([
+    _checkSignin(stateDir),
+    _checkTokenVerify(stateDir),
+    _checkReachable(`${suretyBaseUrl}/healthz`, "Surety", timeoutMs),
+    _checkReachable(`${apiBaseUrl}/health`, "Gateway", timeoutMs),
+  ]);
+  const entries = [
+    ["signin", signin],
+    ["token", token],
+    ["coding_key", _checkCodingKeyShape(stateDir)],
+    ["background_service", _checkBackgroundService(stateDir)],
+    ..._checkLinuxUserLinger().map((check) => ["linux_user_linger", check]),
+    ["network_proxy", _checkNetworkProxy()],
+    ["runtime_integrity", _checkRuntimeIntegrity()],
+    ["permissions", _checkWorkspacePermissions(stateDir)],
+    ...(process.platform === "win32" ? [
+      ["windows_git_bash", _checkWindowsGitBash()],
+      ["windows_powershell_policy", _checkWindowsPowerShellPolicy()],
+    ] : []),
+    ["cli_installations", _checkDuplicateInstalls()],
+    ["routes", _checkRoutesConfig(config)],
+    ["surety", surety],
+    ["gateway", gateway],
+    ["worker", _checkWorkerConfigured(config)],
   ];
-  return checks;
+  const summary = { passed: 0, warned: 0, failed: 0, skipped: 0 };
+  const countKey = { pass: "passed", warn: "warned", fail: "failed", skip: "skipped" };
+  const checks = entries.map(([id, check]) => {
+    summary[countKey[check.status]]++;
+    return { id, name: check.name, status: check.status, detail: check.detail, action_hint: check.next };
+  });
+  return { summary, checked_at: new Date().toISOString(), checks };
+}
+
+export async function runDoctor(options = {}) {
+  const { checks } = await runDoctorChecks(options);
+  return checks.map(({ name, status, detail, action_hint }) => ({
+    name, status, detail, next: action_hint,
+  }));
 }
 
 /**

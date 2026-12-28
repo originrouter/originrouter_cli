@@ -365,7 +365,9 @@ export function sessionTurnPrompt(run, task) {
     "Use the exact participant_id returned by list_participants or shown in the roster. Do not address a participant by display name, device name, filesystem path, or an invented alias.",
     "",
     "DELEGATION AND LIFECYCLE",
-    "Delegate only when another participant's device, workspace, runtime, or expertise materially helps. Complete simple work yourself.",
+    run.preset_direct
+      ? `Execute the preset's dispatch and review edges in order. Keep independent branches concurrent when the Run allows it. Respect read-only roles. Preset: ${JSON.stringify(run.preset_spec)}`
+      : "Delegate only when another participant's device, workspace, runtime, or expertise materially helps. Complete simple work yourself.",
     "Before delegating, identify the participant, bounded instructions, mode, and concrete deliverable. Do not delegate secrets, credentials, or unrelated work.",
     "Treat each delegate_task or ask_agent response as a task id, not as completed work. Use get_task_result to observe the task until it is completed, failed, blocked, cancelled, or explicitly pending.",
     "Do not duplicate a task merely because a result is delayed. Do not claim another Agent's work is complete without a completed result and usable evidence.",

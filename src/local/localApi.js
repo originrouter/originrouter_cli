@@ -1,3 +1,4 @@
+import { deviceMaintenanceOperations } from "../runtime/deviceMaintenance.js";
 import { existsSync, statSync } from "node:fs";
 import { handleLocalAttachmentRoute, isLocalAttachmentPath, LocalAttachmentGrants } from "./localAttachmentRoutes.js";
 import { SessionAttachmentStore } from "../attachments/sessionAttachmentStore.js";
@@ -361,6 +362,7 @@ export async function startLocalApi(ctx, { port = 0, apiTokenPath: apiTokenPathO
     injectionService: ctx.injectionService || null,
     extensionService: ctx.extensionService || null,
     rewindSettingsService: ctx.rewindSettingsService || null,
+    deviceMaintenance: ctx.deviceMaintenance || null,
     fileHistoryStore: ctx.fileHistoryStore || null,
     repoRadarCoordinator: ctx.repoRadarCoordinator || null,
     ephemeralGrantBroker: ctx.ephemeralGrantBroker || null,
@@ -1164,6 +1166,24 @@ async function dispatch(ctx, req, res) {
         });
       }
     }
+    const botControl = pathname.match(/^\/collaboration\/local\/runs\/([^/]+)\/(?:agents\/([^/]+)\/(history|file|steer)|(interactions))$/);
+    if (botControl && ctx.collaborationRuntime) {
+      const [, run, role, action, interactions] = botControl;
+      const operation = interactions ? "list_interactions" : action === "history" ? "participant_history" : action === "file" ? "participant_file" : "steer_agent";
+      const method = action === "steer" ? "POST" : "GET";
+      if (req.method !== method) return sendError(res, 405, "Method not allowed");
+      if (!LOOPBACK_ADDRESSES.has(String(req.socket.remoteAddress || "").toLowerCase())) {
+        return sendError(res, 403, "Bots control requires loopback or E2EE");
+      }
+      try {
+        const input = method === "POST" ? await readJsonBody(req) : Object.fromEntries(url.searchParams);
+        return sendOk(res, await ctx.collaborationRuntime.handleControlOperation(operation, {
+          ...input, run_id: decodeURIComponent(run), participant_id: decodeURIComponent(role || ""),
+        }));
+      } catch (error) {
+        return sendError(res, 400, error.message, { reason: error.code || "bots_control_unavailable" });
+      }
+    }
     if (pathname === "/collaboration/local/runs") {
       if (req.method === "GET") {
         if (url.searchParams.has("category") || url.searchParams.has("page")) {
@@ -1809,6 +1829,27 @@ async function dispatch(ctx, req, res) {
         return sendError(res, 405, "Method not allowed");
       } catch (error) {
         return sendError(res, error.statusCode || 500, "Injection configuration unavailable", { reason: error.code });
+      }
+    }
+    const tunnelPath = pathname.match(/^\/ports\/forward\/([a-fA-F0-9-]{36})$/);
+    const maintenancePath = tunnelPath && req.method === "DELETE" ? "/ports/forward" : pathname;
+    const maintenance = Object.entries(deviceMaintenanceOperations).filter(([, operation]) => operation.path === maintenancePath);
+    if (maintenance.length) {
+      const match = maintenance.find(([, operation]) => req.method === operation.method);
+      if (!match) return sendError(res, 405, "Method not allowed");
+      const [type] = match;
+      if (!LOOPBACK_ADDRESSES.has(String(req.socket.remoteAddress || "").toLowerCase())) {
+        return sendError(res, 403, "Device maintenance requires loopback or E2EE", { reason: "device_maintenance_e2ee_required" });
+      }
+      if (!ctx.deviceMaintenance) return sendError(res, 404, "Device maintenance unavailable", { reason: "unsupported" });
+      try {
+        const query = Object.fromEntries(url.searchParams);
+        const body = req.method === "GET" ? query : { ...query, ...await readJsonBody(req) };
+        if (tunnelPath) body.tunnel_id = tunnelPath[1];
+        return sendOk(res, await ctx.deviceMaintenance(type, body));
+      } catch (error) {
+        return sendError(res, error.statusCode || (error instanceof SyntaxError ? 400 : 500),
+          "Device maintenance request failed", { reason: error.code || "device_maintenance_unavailable" });
       }
     }
     if (pathname === "/agent/local/rewind/settings" && ctx.rewindSettingsService) {

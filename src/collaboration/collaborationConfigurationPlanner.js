@@ -1,3 +1,4 @@
+import { checkedPreset, resolvePresetParticipants } from "./botsPreset.js";
 import {
   attachCollaborationConfigurationEditor,
   publicCapabilitySnapshot,
@@ -55,7 +56,7 @@ export class CollaborationConfigurationPlanner {
   async create(input = {}) {
     const objective = text(input.objective);
     if (!objective) throw configurationError("CONFIGURATION_OBJECTIVE_REQUIRED", "A collaboration objective is required.");
-    const runtime = normalizeCoordinator(input.coordinator_runtime || input.coordinatorRuntime || "codex");
+    let runtime = normalizeCoordinator(input.coordinator_runtime || input.coordinatorRuntime || "codex");
     const devices = await this.collectDevices(input);
     const reference = text(input.coordinator_workspace_reference || input.coordinatorWorkspaceReference, 4096);
     let workspaceId = "";
@@ -71,6 +72,22 @@ export class CollaborationConfigurationPlanner {
       workspaceId = text(matches[0].workspace_id, 191);
     }
     const hints = this.safeHints(input);
+    if (hints.preset_skeleton) {
+      const directory = {
+        deviceId: this.deviceId,
+        configurationDeviceDirectory: () => devices,
+        capabilitiesForDevice: (id) => devices.find((device) => device.deviceId === id)?.capabilities,
+      };
+      const bindings = await resolvePresetParticipants(hints.preset_skeleton, input, directory);
+      runtime = bindings.find((item) => item.planner).runtime;
+      hints.preset_skeleton.spec.nodes = hints.preset_skeleton.spec.nodes.map((node) => {
+        const binding = bindings.find((item) => item.participant_id === node.node_id);
+        return {
+          ...node, preferred_runtime: binding.runtime,
+          device_preference: { mode: "device_id", device_id: binding.device_id, fallback: "prompt" },
+        };
+      });
+    }
     let selectedSnapshot = null;
     if (["custom", "ai_review"].includes(hints.supervisor_permission_profile)) {
       try {
@@ -167,6 +184,9 @@ export class CollaborationConfigurationPlanner {
       workspace_mode: proposal.workspace_mode || session.request?.workspace_mode || "auto",
       resolved_workspace_mode: proposal.resolved_workspace_mode || session.request?.resolved_workspace_mode || proposal.workspace_mode || session.request?.workspace_mode || "auto",
       planning_source: "server_model",
+      preset_id: session.request?.preset_skeleton?.preset_id,
+      preset_name: session.request?.preset_skeleton?.name,
+      preset_spec: session.request?.preset_skeleton?.spec,
       coordinator_runtime: session.coordinator_runtime,
     }, { coordinatorDeviceId: this.deviceId });
     const selectedPermission = session.request?.supervisor_snapshot_digest
@@ -234,6 +254,7 @@ export class CollaborationConfigurationPlanner {
     }
     return {
       ...(workflow ? { workflow_template_id: workflow } : {}),
+      ...(input.preset ? { preset_skeleton: checkedPreset(input.preset) } : {}),
       ...(supervisorProfile ? { supervisor_permission_profile: supervisorProfile } : {}),
       workspace_mode: text(input.workspace_mode || input.workspaceMode || "auto", 32),
       collaboration_mode: text(input.collaboration_mode || input.collaborationMode, 32),
@@ -423,6 +444,9 @@ export class CollaborationConfigurationPlanner {
     if (!this.applyRemote(configurationId, remote)) return;
     let session = this.local(configurationId);
     for (let attempt = 0; attempt < 6 && session.state === "awaiting_tool"; attempt += 1) {
+      if (session.request?.preset_skeleton) {
+        throw configurationError("PRESET_PLANNER_EXTRA_TOOLS", "Preset refinement uses the redacted capability snapshot only.");
+      }
       const results = (session.tool_requests || []).map((request) => this.executeReadOnlyTool(session, request));
       remote = await this.serverClient.toolResults(session.server_configuration_id, {
         expected_revision: session.server_revision,
@@ -501,6 +525,21 @@ export class CollaborationConfigurationPlanner {
     });
     const continuation = await this.validateContinuation(session, devices);
     const normalized = continuation.team_configuration || serverNormalized;
+    const skeleton = session.request?.preset_skeleton?.spec;
+    if (skeleton) {
+      const nodes = new Map(skeleton.nodes.map((node) => [node.node_id, node]));
+      const coordinator = skeleton.nodes.find((node) => node.is_coordinator);
+      const participants = new Set(normalized.participants.map((item) => item.participant_id));
+      const missingDependency = skeleton.edges.some((edge) =>
+        ["dispatch", "review"].includes(edge.kind) && participants.has(edge.to) && !participants.has(edge.from));
+      if (!normalized.participants.find((item) => item.planner && item.participant_id === coordinator.node_id) ||
+          missingDependency || normalized.participants.some((item) => {
+            const role = nodes.get(item.participant_id);
+            return !role || role.preferred_runtime !== item.runtime || role.device_preference.device_id !== item.device_id;
+          })) {
+        throw configurationError("PRESET_PLANNER_CHANGED_STRUCTURE", "The refined team must preserve the preset's role bindings and dependencies.");
+      }
+    }
     const selectedWorkspaceId = session.request?.coordinator_workspace_id;
     const selectedWorkflow = session.request?.workflow_template_id;
     if (selectedWorkflow && normalized.workflow_template_id !== selectedWorkflow) {
@@ -523,7 +562,7 @@ export class CollaborationConfigurationPlanner {
     }
     return {
       ...normalized,
-      auto_configuration: ["unrestricted", "custom", "ai_review"].includes(supervisorProfile)
+      auto_configuration: session.request?.preset_skeleton || ["unrestricted", "custom", "ai_review"].includes(supervisorProfile)
         ? { ...normalized.auto_configuration, requires_explicit_confirmation: true, safe_to_skip_confirmation: false }
         : normalized.auto_configuration,
       workspace_mode: session.request?.workspace_mode || normalized.workspace_mode || "auto",

@@ -1,3 +1,7 @@
+import { WorkspacePortService } from "../runtime/workspacePortService.js";
+import { AgentCliVersionService } from "../runtime/agentCliVersionService.js";
+import { KeepAwakeService } from "../runtime/keepAwakeService.js";
+import { createDeviceMaintenance } from "../runtime/deviceMaintenance.js";
 import { completeManagedUpdateOnDaemonStart } from "../update/coordinator.js";
 import { DaemonUpdateScheduler } from "../update/daemonUpdater.js";
 import { detectInstallContext } from "../update/installContext.js";
@@ -839,7 +843,29 @@ export async function startDaemon(args) {
       console.error(`[agent-presence] ${error.message}`);
     }
   };
+  const agentCliVersions = new AgentCliVersionService({
+    activeSessions: (agent) => externalAgentRegistry.list().filter((session) =>
+      session.agent_type === agent && session.attached).length
+      + collaborationStore.countRunningWork({ runtime: agent, deviceId: effectiveDeviceId }),
+  });
+  const keepAwake = new KeepAwakeService({
+    subscribe: (listener) => externalAgentRegistry.subscribe((event) => {
+      if (event.type !== "event" || event.payload?.turn_state) listener();
+    }),
+    hasActivity: () => collaborationStore.countRunningWork() > 0
+      || externalAgentRegistry.list().some((session) =>
+        session.attached && ["starting", "running", "waiting_approval", "waiting_input"].includes(session.turn_state)),
+  });
+  collaborationRuntime.botsAttachmentStore = attachmentStore;
+  const ports = new WorkspacePortService({
+    workspaces: () => agentCatalog.listWorkspaces({ deviceId: effectiveDeviceId, limit: 500 }),
+    sessions: () => externalAgentRegistry.list(),
+    remote: remoteEnvironmentService,
+  });
+  const deviceMaintenance = createDeviceMaintenance({ agentCli: agentCliVersions, keepAwake, ports, stateDir });
+  externalAgentRelayRouter.deviceMaintenance = deviceMaintenance;
   const localApiCtx = {
+    deviceMaintenance,
     stateDir, attachmentStore,
     usageIndexer,
     sessionManager,
@@ -1127,6 +1153,7 @@ export async function startDaemon(args) {
       console.error(`[daemon] local api close: ${e.message}`);
     }
     try {
+      keepAwake.close();
       collaborationRuntime.close();
     } catch (e) {
       console.error(`[daemon] collaboration runtime close: ${e.message}`);

@@ -1,3 +1,4 @@
+import { deviceMaintenanceTypes } from "../runtime/deviceMaintenance.js";
 import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
 import { rewindBridgeTypes } from "../rewind/rewindBridgeTypes.js";
 import { teamBridgeTypes } from "../team/teamBridgeTypes.js";
@@ -50,6 +51,7 @@ const WORKSPACE_REPLIES = new Map([
 export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   ...extensionBridgeTypes,
   ...rewindBridgeTypes,
+  ...deviceMaintenanceTypes,
   ...teamBridgeTypes,
   "agent.control.subscribe",
   "agent.interactions.snapshot.request",
@@ -137,6 +139,8 @@ export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   "agent.event",
   "collaboration.remote.dispatch",
   "collaboration.remote.event",
+  "collaboration.remote.steer",
+  "collaboration.remote.steer.result",
   "collaboration.remote.interaction.resolve",
   "collaboration.remote.pause",
   "collaboration.capabilities.request",

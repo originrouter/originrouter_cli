@@ -1688,7 +1688,7 @@ export class ExternalAgentRegistry {
     return session.conversationId;
   }
 
-  workspaceFileContext(sessionId) {
+  workspaceFileContext(sessionId, { allowCollaboration = false } = {}) {
     let session;
     try {
       session = this.require(sessionId);
@@ -1706,8 +1706,8 @@ export class ExternalAgentRegistry {
         transcriptPath: this.catalog?.getConversationTranscriptLocator?.(conversationId) || "",
       };
     }
-    if (session.sessionKind === "collaboration" ||
-        this.catalog?.isCollaborationConversation?.(session.conversationId)) {
+    if (!allowCollaboration && (session.sessionKind === "collaboration" ||
+        this.catalog?.isCollaborationConversation?.(session.conversationId))) {
       throw Object.assign(new Error("collaboration_session_only"), { code: "collaboration_session_only" });
     }
     const trustedArtifactDirs = resolveAgentArtifactRoots(session);
@@ -1719,7 +1719,8 @@ export class ExternalAgentRegistry {
 
   history(sessionId, options) {
     const session = this.require(sessionId);
-    const history = this.#readSessionTranscript(session, options);
+    const transcriptPath = this.transcriptPathForSession(sessionId);
+    const history = this.#readSessionTranscript({ ...session, transcriptPath }, options);
     if (options?.historyVersion === 2 && options.body) {
       if (!history.bodyChunk) throw new Error("History body unavailable");
       return history;
@@ -1741,6 +1742,26 @@ export class ExternalAgentRegistry {
       nativeSessionId: session.nativeSessionId,
       detailProfile: session.detailProfile,
       detailSource: session.detailSource,
+    };
+  }
+
+  collaborationHistoryFromCatalog(sessionId, conversationId, options) {
+    const matches = (saved) => saved?.runs?.some((run) => run.originrouter_session_id === sessionId);
+    let saved = conversationId ? this.catalog?.getConversation?.(conversationId) : null;
+    if (!matches(saved)) saved = this.catalog?.getConversation?.(sessionId);
+    if (!matches(saved)) {
+      throw Object.assign(new Error("Bot history is unavailable."), { code: "BOT_SESSION_UNAVAILABLE" });
+    }
+    this.catalog.requireUndeletedIdentity({ conversationId: saved.conversation_id, sessionId });
+    return {
+      ...this.#readSessionTranscript({
+        conversationId: saved.conversation_id,
+        agent: saved.agent_type,
+        cwd: saved.workspace_path,
+        transcriptPath: this.catalog.getConversationTranscriptLocator(saved.conversation_id),
+      }, options),
+      conversationId: saved.conversation_id,
+      nativeSessionId: saved.native_session_id,
     };
   }
 

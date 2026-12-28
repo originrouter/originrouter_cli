@@ -16,6 +16,7 @@ class Registry {
   constructor() { this.sessions = new Map(); this.listeners = new Set(); this.commands = []; }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   list() { return [...this.sessions.values()]; }
+  has(id) { return this.sessions.has(id); }
   add(id) { this.sessions.set(id, { session_id: id, status: "running" }); }
   enqueueCommand(sessionId, command) { this.commands.push({ sessionId, command }); return command; }
   emit(sessionId, event) {
@@ -213,6 +214,27 @@ const assignment = worker.store.getRemoteAssignment(`assign-${run.run_id}-worker
 assert.ok(assignment);
 assert.equal(assignment.fencing_token, current.agents.worker.fencing_token);
 const workerSession = assignment.originrouter_session_id;
+await worker.runtime.flushOutbox();
+assert.equal(source.store.getRun(run.run_id).agents.worker.originrouter_session_id, workerSession);
+assert.ok(controls.some((item) => item.type === "collaboration.run.project" &&
+  item.payload.participants.some((participant) => participant.originrouter_session_id === workerSession)));
+const steer = {
+  run_id: run.run_id, participant_id: "worker",
+  message: "Include the timeout edge case", request_id: "worker-correction",
+};
+assert.deepEqual(await source.runtime.handleControlOperation("steer_agent", steer), { accepted: true, coordinator_notified: true });
+assert.deepEqual(await source.runtime.handleControlOperation("steer_agent", steer), { accepted: true, coordinator_notified: true });
+assert.equal(worker.registry.commands.filter((item) =>
+  item.sessionId === workerSession && item.command.message === steer.message).length, 1);
+assert.equal(source.registry.commands.filter((item) =>
+  item.sessionId === leadSession && item.command.messageId === `steer-sync-${steer.request_id}`).length, 1);
+assert.ok(envelopes.every((item) => !JSON.stringify(item).includes(steer.message)));
+worker.store.updateRemoteAssignment(assignment.assignment_id, { status: "idle" });
+const lateSteer = { ...steer, request_id: "late-worker-correction", message: "A later correction" };
+await assert.rejects(source.runtime.handleControlOperation("steer_agent", lateSteer), { code: "BOT_STEER_TASK_CHANGED" });
+assert.ok(!worker.registry.commands.some((item) => item.command.messageId === lateSteer.request_id));
+assert.ok(!source.registry.commands.some((item) => item.command.messageId === `steer-sync-${lateSteer.request_id}`));
+worker.store.updateRemoteAssignment(assignment.assignment_id, { status: "running" });
 // Blocking and restoring the budget must fence the old remote attempt and
 // actually deliver a fresh task to the resumed worker.
 await source.runtime.handleRelayEvent({ type: "collaboration.budget.status", targetDeviceId: "device-a", run_id: run.run_id, blocked: true });
@@ -255,6 +277,22 @@ await new Promise((resolve) => setImmediate(resolve));
 const resumedAssignment = worker.store.getRemoteAssignment(assignment.assignment_id);
 assert.ok(resumedAssignment.fencing_token > assignment.fencing_token);
 assert.equal(resumedAssignment.status, "running");
+await worker.runtime.flushOutbox();
+await worker.transport.send("collaboration.remote.event", {
+  protocolVersion: "1", sourceDeviceId: "device-b", targetDeviceId: "device-a",
+  assignmentId: assignment.assignment_id, runId: run.run_id, taskId: assignment.task_id,
+  role: assignment.role, attempt: assignment.attempt, fencingToken: assignment.fencing_token,
+  sessionId: "stale-wrapper", eventId: "late-session-bound",
+  event: { type: "session.bound", payload: { session_id: "stale-wrapper", device_id: "device-b" } },
+});
+assert.equal(source.store.getRun(run.run_id).agents.worker.originrouter_session_id, resumedAssignment.originrouter_session_id);
+await source.transport.send("collaboration.remote.steer", {
+  protocolVersion: "1", sourceDeviceId: "device-a", targetDeviceId: "device-b",
+  runId: run.run_id, taskId: assignment.task_id, role: assignment.role,
+  attempt: assignment.attempt, fencingToken: assignment.fencing_token,
+  sessionId: workerSession, requestId: "stale-steer", message: "Stale instruction",
+});
+assert.ok(!worker.registry.commands.some((item) => item.command.messageId === "stale-steer"));
 const lateUsage = {
   type: "collaboration.remote.usage", sourceDeviceId: "device-b", targetDeviceId: "device-a",
   assignmentId: assignment.assignment_id, runId: run.run_id, taskId: assignment.task_id,
