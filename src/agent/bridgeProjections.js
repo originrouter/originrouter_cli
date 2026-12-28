@@ -1,4 +1,5 @@
 import { effortLevelsFromList } from "../runtime/agentEffort.js";
+import { normalizeModelContextWindow } from "../config/providerModels.js";
 
 function sliceWellFormed(value, maxLen) {
   let text = value.slice(0, maxLen);
@@ -50,6 +51,12 @@ function safeLocalControlProviders(value) {
       // deliberate — a level no runtime can spell is a row that fails when
       // it is tapped.
       const effortLevels = object ? effortLevelsFromList(object.effortLevels) : [];
+      const contextWindow = object
+        ? normalizeModelContextWindow(
+            object.contextWindow !== undefined ? object.contextWindow : object.context_window,
+            { strict: false },
+          )
+        : null;
       models.push({
         id,
         enabled,
@@ -58,6 +65,7 @@ function safeLocalControlProviders(value) {
           ? { pricing: object.pricing }
           : {}),
         ...(effortLevels.length ? { effortLevels } : {}),
+        ...(contextWindow != null ? { contextWindow } : {}),
       });
     }
     if (models.length > 0) provider.models = models;
@@ -627,11 +635,19 @@ function safeRemoteShareCatalog(value) {
     const provider = safeText(item?.provider, 640);
     if (!provider || seen.has(provider)) continue;
     seen.add(provider);
+    const sourceProvider = safeText(item?.sourceProvider ?? item?.source_provider, 64);
     const effortLevels = effortLevelsFromList(item?.effortLevels);
+    const contextWindow = normalizeModelContextWindow(
+      item?.contextWindow !== undefined ? item.contextWindow : item?.context_window,
+      { strict: false },
+    );
     catalog.push({
       provider,
       model: safeText(item?.model, 512),
+      ...(sourceProvider ? { sourceProvider } : {}),
+      ...(item?.pricing && typeof item.pricing === "object" ? { pricing: item.pricing } : {}),
       ...(effortLevels.length ? { effortLevels } : {}),
+      ...(contextWindow != null ? { contextWindow } : {}),
     });
   }
   return catalog;

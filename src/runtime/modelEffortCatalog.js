@@ -21,8 +21,8 @@
 
 import { ensureFreshAccessToken } from "./oauthTokenRefresher.js";
 import { effortLevelsForModel, effortLevelsFromList } from "./agentEffort.js";
-import { providerModelEntries } from "../config/providerModels.js";
-import { fetchCodingModelCatalogue } from "./codingModelCatalogue.js";
+import { normalizeModelContextWindow, providerModelEntries } from "../config/providerModels.js";
+import { loadCodingModelCatalogueWithCache } from "./codingModelCatalogue.js";
 
 // The levels Codex's own catalogue gives the models it ships with.
 //
@@ -101,6 +101,120 @@ const CODEX_MODEL_PERSISTENT_TURN_BUDGET = Object.freeze({
   "gpt-6.3-astra": Object.freeze({ budget_seconds: 86400, refresh_interval_seconds: 43200 }),
 });
 
+// Static fallback table of known model context windows (lowercase keys).
+// Keeps offline / timed-out launches from degrading 1M+ models back to 200K.
+export const KNOWN_MODEL_CONTEXT_WINDOWS = Object.freeze({
+  // Claude
+  "claude-opus-5-6": 1_000_000,
+  "claude-sonnet-5-6": 1_000_000,
+  "claude-opus-5-5": 1_000_000,
+  "claude-sonnet-5-5": 1_000_000,
+  "claude-haiku-5-5": 1_000_000,
+  "claude-opus-5": 1_000_000,
+  "claude-sonnet-5": 1_000_000,
+  "claude-opus-4-8": 1_000_000,
+  "claude-opus-4-7": 1_000_000,
+  "claude-opus-4-6": 200_000,
+  "claude-sonnet-4-6": 200_000,
+  "claude-opus-4-5": 200_000,
+  "claude-sonnet-4-5": 200_000,
+  "claude-haiku-4-5": 200_000,
+  // OpenAI / GPT
+  "gpt-6.3-astra": 1_050_000,
+  "gpt-6.2-astra": 1_050_000,
+  "gpt-6.2-sol": 1_050_000,
+  "gpt-6.1-sol": 1_050_000,
+  "gpt-6.1-terra": 1_050_000,
+  "gpt-6-astra": 1_050_000,
+  "gpt-6-sol": 1_050_000,
+  "gpt-6-luna": 1_050_000,
+  "gpt-5.6-sol": 1_050_000,
+  "gpt-5.6-terra": 1_050_000,
+  "gpt-5.6-luna": 1_050_000,
+  "gpt-5.5": 1_050_000,
+  "gpt-4o": 128_000,
+  "gpt-4o-mini": 128_000,
+  "o3": 200_000,
+  "o4-mini": 200_000,
+  // Composer
+  "composer-2.5": 200_000,
+  "composer-2.5-free": 200_000,
+  "composer-2.5-fast": 200_000,
+  // Grok
+  "grok-4.7": 500_000,
+  "grok-4.7-free": 500_000,
+  "grok-4.7-fast": 500_000,
+  "grok-4.6": 500_000,
+  "grok-4.6-free": 500_000,
+  "grok-4.6-fast": 500_000,
+  "grok-4.5": 500_000,
+  "grok-4.5-free": 500_000,
+  "grok-4.5-fast": 500_000,
+  "grok-4.3": 1_000_000,
+  "grok-4-fast": 2_000_000,
+  "grok-3": 128_000,
+  "grok-3-mini": 128_000,
+  // DeepSeek
+  "deepseek-v4.1-flash": 1_000_000,
+  "deepseek-v4.1-flash-free": 1_000_000,
+  "deepseek-v4-pro": 1_000_000,
+  "deepseek-chat": 128_000,
+  "deepseek-reasoner": 128_000,
+  // GLM
+  "glm-5.4": 1_000_000,
+  "glm-5.3": 1_000_000,
+  "glm-5.3-flash": 1_000_000,
+  "glm-5.2": 1_000_000,
+  "glm-5.1": 200_000,
+  "glm-5": 200_000,
+  "glm-4.7": 200_000,
+  "glm-4.6": 200_000,
+  "glm-4.5-air": 128_000,
+  // MiniMax
+  "minimax-m4": 1_000_000,
+  "minimax-m3.1-flash": 1_000_000,
+  "minimax-m3.1-flash-free": 1_000_000,
+  "minimax-m3": 1_000_000,
+  // Gemini
+  "gemini-4-hydrogen": 1_000_000,
+  "gemini-4-hydrogen-free": 1_000_000,
+  "gemini-3.8-flash": 1_000_000,
+  "gemini-3.8-flash-free": 1_000_000,
+  "gemini-3.7-flash": 1_000_000,
+  "gemini-3.6-flash": 1_000_000,
+  "gemini-3.5-flash": 1_000_000,
+  "gemini-3.5-flash-lite": 1_000_000,
+  "gemini-3.5-flash-lite-free": 1_000_000,
+  "gemini-3.1-pro-preview": 1_000_000,
+  "gemini-3.1-flash-lite": 1_000_000,
+  "gemini-3-flash-preview": 1_000_000,
+  "gemini-2.5-pro": 1_000_000,
+  "gemini-2.5-flash": 1_000_000,
+  // Kimi / SWE
+  "kimi-k2.7-code": 256_000,
+  "kimi-k2.6": 256_000,
+  "swe-2-1": 1_000_000,
+  "swe-2": 1_000_000,
+  "swe-2-flash": 1_000_000,
+});
+
+export function knownContextWindow(modelId) {
+  const id = String(modelId || "").trim().toLowerCase();
+  if (!id) return null;
+  if (Object.prototype.hasOwnProperty.call(KNOWN_MODEL_CONTEXT_WINDOWS, id)) {
+    return KNOWN_MODEL_CONTEXT_WINDOWS[id];
+  }
+  // Support `<provider>/<model>` strings (e.g. remote-share or CLI --model).
+  const slash = id.indexOf("/");
+  if (slash > 0 && slash < id.length - 1) {
+    const bare = id.slice(slash + 1);
+    if (Object.prototype.hasOwnProperty.call(KNOWN_MODEL_CONTEXT_WINDOWS, bare)) {
+      return KNOWN_MODEL_CONTEXT_WINDOWS[bare];
+    }
+  }
+  return null;
+}
+
 function knownPersistentTurnBudget(modelId) {
   return CODEX_MODEL_PERSISTENT_TURN_BUDGET[modelId] ?? null;
 }
@@ -141,19 +255,90 @@ export async function fetchCloudEffortCatalogue({
   fetchFn = globalThis.fetch,
   env = process.env,
   ensureFreshAccessTokenFn = ensureFreshAccessToken,
+  useCache,
 } = {}) {
-  const catalogue = await fetchCodingModelCatalogue({
+  const catalogue = await loadCodingModelCatalogueWithCache({
     stateDir,
     fetchFn,
     env,
     ensureFreshAccessTokenFn,
+    ...(useCache !== undefined ? { useCache } : {}),
   });
   return catalogue.map((model) => ({
     id: model.id,
     name: model.name,
     effortLevels: model.effortLevels,
+    ...(model.contextWindow != null ? { contextWindow: model.contextWindow } : {}),
+    ...(model.maxOutputTokens != null ? { maxOutputTokens: model.maxOutputTokens } : {}),
     ...(model.persistentTurnBudget ? { persistentTurnBudget: model.persistentTurnBudget } : {}),
   }));
+}
+
+export function readerContextWindow(config, modelId, providerName = null) {
+  const id = String(modelId || "").trim();
+  if (!id) return null;
+  const wanted = id.toLowerCase();
+  const slash = wanted.indexOf("/");
+  const prefixedProvider = slash > 0 ? wanted.slice(0, slash) : null;
+  const prefixedModel = slash > 0 && slash < wanted.length - 1 ? wanted.slice(slash + 1) : null;
+  const providers = Object.entries(config?.providers || {});
+  let fallback = null;
+  for (const [name, provider] of providers) {
+    const providerMatches = Boolean(
+      providerName && (name === providerName || provider?.name === providerName),
+    );
+    const prefixMatches = Boolean(
+      prefixedProvider
+      && (name.toLowerCase() === prefixedProvider
+        || String(provider?.name || "").toLowerCase() === prefixedProvider),
+    );
+    for (const entry of providerModelEntries(provider)) {
+      const ctx = normalizeModelContextWindow(entry.contextWindow, { strict: false });
+      if (ctx == null) continue;
+      const entryId = String(entry.id || "").trim().toLowerCase();
+      const exactMatch = entryId === wanted;
+      const splitMatch = prefixMatches && entryId === prefixedModel;
+      if (!exactMatch && !splitMatch) continue;
+      if (providerMatches || splitMatch) return ctx;
+      if (fallback == null) fallback = ctx;
+    }
+  }
+  return fallback;
+}
+
+export function resolveModelContextWindow({
+  config = null,
+  modelId = null,
+  providerName = null,
+  catalogue = [],
+} = {}) {
+  const id = String(modelId || "").trim();
+  if (!id) return null;
+  // 1. User-declared (or remote-share propagated) context window on provider config.
+  const declared = readerContextWindow(config, id, providerName);
+  if (declared != null) return declared;
+  // 2. Cloud coding catalogue (array or built catalogue).
+  const wanted = id.toLowerCase();
+  const slash = wanted.indexOf("/");
+  const bare = slash > 0 && slash < wanted.length - 1 ? wanted.slice(slash + 1) : null;
+  if (catalogue && typeof catalogue.contextWindowFor === "function") {
+    const fromBuilt = catalogue.contextWindowFor(id) ?? (bare ? catalogue.contextWindowFor(bare) : null);
+    if (fromBuilt != null) return fromBuilt;
+  } else if (Array.isArray(catalogue)) {
+    for (const item of catalogue) {
+      const itemId = String(item?.id || "").trim().toLowerCase();
+      if (!itemId) continue;
+      if (itemId === wanted || (bare && itemId === bare)) {
+        const ctx = normalizeModelContextWindow(
+          item?.contextWindow ?? item?.extra_properties?.context_window ?? item?.context_window,
+          { strict: false },
+        );
+        if (ctx != null) return ctx;
+      }
+    }
+  }
+  // 3. Static fallback table.
+  return knownContextWindow(id);
 }
 
 // The levels the reader wrote for a model of their own.
@@ -207,6 +392,7 @@ export async function loadEffortCatalogue({
   fetchFn = globalThis.fetch,
   env = process.env,
   ensureFreshAccessTokenFn = ensureFreshAccessToken,
+  useCache,
 } = {}) {
   let cloud = [];
   try {
@@ -215,6 +401,7 @@ export async function loadEffortCatalogue({
       fetchFn,
       env,
       ensureFreshAccessTokenFn,
+      ...(useCache !== undefined ? { useCache } : {}),
     });
   } catch {
     cloud = [];
@@ -222,9 +409,11 @@ export async function loadEffortCatalogue({
   const models = new Map();
   for (const id of knownEffortModelIds()) {
     const persistentTurnBudget = knownPersistentTurnBudget(id);
+    const contextWindow = knownContextWindow(id);
     models.set(id, {
       id,
       effortLevels: knownEffortLevels(id),
+      ...(contextWindow != null ? { contextWindow } : {}),
       ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
     });
   }
@@ -233,17 +422,22 @@ export async function loadEffortCatalogue({
     // The catalogue speaks for itself: a model it lists without levels is a
     // model it says nothing about, and what we knew about it still stands.
     const persistentTurnBudget = model.persistentTurnBudget ?? knownPersistentTurnBudget(model.id);
+    const contextWindow = normalizeModelContextWindow(model.contextWindow, { strict: false })
+      ?? knownContextWindow(model.id);
     models.set(model.id, {
       id: model.id,
       name: model.name || model.id,
       effortLevels: model.effortLevels?.length
         ? [...model.effortLevels]
         : knownEffortLevels(model.id),
+      ...(contextWindow != null ? { contextWindow } : {}),
       ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
     });
   }
   return [...models.values()];
 }
+
+export const loadModelCatalogue = loadEffortCatalogue;
 
 // The catalogue the proxy answers a model list from.
 //
@@ -264,12 +458,19 @@ export function buildEffortCatalogue({ models = [], aliasModels = [] } = {}) {
   for (const model of list) {
     const id = String(model?.id || "").trim();
     if (!id || entries.has(id)) continue;
-    entries.set(id, {
+    const contextWindow = normalizeModelContextWindow(
+      model.contextWindow ?? model.extra_properties?.context_window ?? model.context_window,
+      { strict: false },
+    ) ?? knownContextWindow(id);
+    const info = {
       levels: effortLevelsForModel(id, list),
       default: knownDefaultEffort(id),
       multiAgent: knownMultiAgentEffort(id),
       persistentTurnBudget: model.persistentTurnBudget ?? knownPersistentTurnBudget(id),
-    });
+      ...(contextWindow != null ? { contextWindow } : {}),
+    };
+    entries.set(id, info);
+    if (!entries.has(id.toLowerCase())) entries.set(id.toLowerCase(), info);
   }
   return {
     models: list,
@@ -279,6 +480,12 @@ export function buildEffortCatalogue({ models = [], aliasModels = [] } = {}) {
       const id = String(modelId || "").trim();
       if (!id) return null;
       return entries.get(id) ?? entries.get(id.toLowerCase()) ?? null;
+    },
+    contextWindowFor(modelId) {
+      const id = String(modelId || "").trim();
+      if (!id) return null;
+      const entry = entries.get(id) ?? entries.get(id.toLowerCase()) ?? null;
+      return entry?.contextWindow ?? knownContextWindow(id);
     },
   };
 }

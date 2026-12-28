@@ -65,8 +65,7 @@ export async function inventoryRules(paths) {
   return { rules, ruleLinkSource: canLink ? (has("CLAUDE.md") ? "CLAUDE.md" : "AGENTS.md") : null };
 }
 
-export async function accessRule(action, paths, input, { remote }) {
-  if (action !== "rules.get" && remote) throw contextError(403, "direct_required");
+export async function accessRule(action, paths, input) {
   if (action === "rules.link") {
     if (!paths.workspace) throw contextError(403, "context_path_forbidden");
     const { ruleLinkSource } = await inventoryRules(paths);

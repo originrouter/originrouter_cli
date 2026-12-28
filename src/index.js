@@ -4,16 +4,19 @@ import { DEFAULT_BIND_ADDRESS } from "./local/localApi.js";
 import { loopbackDialHost } from "./local/localApiHttp.js";
 import {
   CLAUDE_CONFIG_KEYS,
+  CLAUDE_CONTEXT_ENV_KEYS,
   CLAUDE_CREDENTIAL_SETTINGS_FIELDS,
   CLAUDE_TRANSPORT_ENV_KEYS,
   buildAgentProviderEnv,
   buildClaudeSettingsOverride,
   maskSecret,
   remoteCodingRouteTarget,
+  resolveClaudeContextEnv,
   setClaudeConfigValue,
   unsetClaudeConfigValue,
   willRouteRemoteCoding,
 } from "./config/claudeConfig.js";
+import { loadEffortCatalogue } from "./runtime/modelEffortCatalog.js";
 import { readClaudeForeignSettings } from "./adapters/claude/settingsConflicts.js";
 import {
   addProvider,
@@ -1241,20 +1244,20 @@ function envVarsFor(agent) {
 // resolved route. Sessions pin those keys through the --settings (flagSettings)
 // layer, which outranks every filesystem settings layer except enterprise
 // managed settings.
-export function claudeSettingsLayerReport(agent, providerResult, cwd = process.cwd()) {
+export function claudeSettingsLayerReport(agent, providerResult, cwd = process.cwd(), { contextEnv = null } = {}) {
   if (agent !== "claude") return [];
-  const override = buildClaudeSettingsOverride(providerResult);
+  const override = buildClaudeSettingsOverride(providerResult, { contextEnv });
   const layers = readClaudeForeignSettings(cwd);
   if (layers.length === 0) return [];
+  const checkedKeys = [...CLAUDE_TRANSPORT_ENV_KEYS, ...CLAUDE_CONTEXT_ENV_KEYS];
 
   const lines = ["\nClaude settings files (merged above the process environment):"];
   for (const layer of layers) {
     const layerEnv = layer.settings.env && typeof layer.settings.env === "object"
       ? layer.settings.env
       : {};
-    // Only transport keys matter here: a settings file may legitimately set
-    // unrelated variables, and those are the user's business.
-    const envKeys = CLAUDE_TRANSPORT_ENV_KEYS.filter((key) =>
+    // Transport and managed context keys are what OriginRouter pins.
+    const envKeys = checkedKeys.filter((key) =>
       Object.prototype.hasOwnProperty.call(layerEnv, key));
     const credentialFields = CLAUDE_CREDENTIAL_SETTINGS_FIELDS.filter((field) =>
       typeof layer.settings[field] === "string" && layer.settings[field].length > 0);
@@ -1273,9 +1276,11 @@ export function claudeSettingsLayerReport(agent, providerResult, cwd = process.c
     if (envKeys.length > 0) lines.push(`    env: ${envKeys.join(", ")}`);
     if (credentialFields.length > 0) lines.push(`    ${credentialFields.join(", ")}`);
     if (hasModelField) lines.push(`    model: ${layer.settings.model}`);
+    const hasContextOverride = Boolean(contextEnv && envKeys.some((key) =>
+      Object.prototype.hasOwnProperty.call(contextEnv, key)));
     if (layer.outranksUs) {
       lines.push("    -> enterprise-managed: outranks OriginRouter, these values win");
-    } else if (override) {
+    } else if (override || hasContextOverride) {
       lines.push("    -> overridden by OriginRouter at launch");
     } else {
       // No route resolved, so nothing is pinned and this file decides.
@@ -1399,6 +1404,23 @@ async function handleEnvPrint(args) {
     }
   }
   const providerEnv = { ...(providerResult?.env || {}) };
+  let claudeContextEnv = null;
+  if (agent === "claude" && !providerError) {
+    let catalogue = [];
+    if (providerResult?.source === "originrouter-coding") {
+      try {
+        catalogue = await loadEffortCatalogue({ stateDir: getStateDir() });
+      } catch {
+        catalogue = [];
+      }
+    }
+    claudeContextEnv = resolveClaudeContextEnv({
+      config,
+      providerResult: providerResult || {},
+      catalogue,
+    });
+    Object.assign(providerEnv, claudeContextEnv);
+  }
   if (providerResult?.source === "originrouter-coding") {
     if (agent === "claude") {
       providerEnv.ANTHROPIC_API_KEY = "";
@@ -1454,7 +1476,7 @@ async function handleEnvPrint(args) {
   // The section above reports only the process environment. Claude Code's own
   // settings files sit above it, so without this the report can say "(unset)"
   // for a key a settings file is actively forcing.
-  for (const line of claudeSettingsLayerReport(agent, providerResult)) {
+  for (const line of claudeSettingsLayerReport(agent, providerResult, process.cwd(), { contextEnv: claudeContextEnv })) {
     console.log(line);
   }
 }

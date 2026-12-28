@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -31,6 +32,7 @@ import {
   buildAgentProviderEnv,
   buildClaudeSettingsOverride,
   remoteCodingRouteTarget,
+  resolveClaudeContextEnv,
   willRouteRemoteCoding,
 } from "../config/claudeConfig.js";
 import { createTelemetryPipeline } from "../telemetry/index.js";
@@ -111,7 +113,10 @@ import {
   readClaudeConversationHistory,
 } from "./claudeConversationHistory.js";
 import { mapClaudeSdkMessage } from "./claudeSdkEvents.js";
-import { withClaudePermissionSafety } from "../adapters/claude/hookSettings.js";
+import {
+  withClaudePermissionSafety,
+  withClaudeRuntimeSettings,
+} from "../adapters/claude/hookSettings.js";
 import { RewindSettingsService } from "../rewind/rewindSettings.js";
 import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
 import { createTurnRewindHookObserver } from "../rewind/turnRewindHooks.js";
@@ -252,21 +257,29 @@ export function resolveClaudeSdkModelSelection(options = {}, providerResult = {}
 // billing notice — where our broker's requests would never be generated.
 export function createClaudeRuntimeSettingsOverride(
   providerResult = {},
-  { temporaryRoot = tmpdir(), effort = null } = {},
+  { temporaryRoot = tmpdir(), effort = null, contextEnv = null } = {},
 ) {
   // A launch-time level is pinned through the same settings layer the
   // runtime's own flag overrides live in, because the first query is exactly
   // the one a post-hoc `applyFlagSettings` arrives too late for. The keys
   // are the same ones applyEffort writes; the file merely speaks first.
-  const settings = {
-    ...withClaudePermissionSafety(buildClaudeSettingsOverride(providerResult)),
+  const baseOverride = buildClaudeSettingsOverride(providerResult);
+  let currentSettings = {
+    ...withClaudePermissionSafety(withClaudeRuntimeSettings(baseOverride, contextEnv)),
     ...(effort ? claudeEffortSettings(effort) : {}),
   };
   const directory = mkdtempSync(join(temporaryRoot, "originrouter-claude-settings-"));
   const path = join(directory, "settings.json");
+  const writeAtomically = (settingsObj) => {
+    const tmpPath = join(directory, `.settings-${randomUUID()}.tmp`);
+    writeFileSync(tmpPath, `${JSON.stringify(settingsObj)}\n`, { mode: 0o600 });
+    try { chmodSync(tmpPath, 0o600); } catch {}
+    renameSync(tmpPath, path);
+    try { chmodSync(path, 0o600); } catch {}
+  };
   try {
     chmodSync(directory, 0o700);
-    writeFileSync(path, `${JSON.stringify(settings)}\n`, { mode: 0o600 });
+    writeFileSync(path, `${JSON.stringify(currentSettings)}\n`, { mode: 0o600 });
   } catch (error) {
     rmSync(directory, { recursive: true, force: true });
     throw error;
@@ -274,6 +287,26 @@ export function createClaudeRuntimeSettingsOverride(
   let cleaned = false;
   return {
     path,
+    currentEnv() {
+      return currentSettings?.env ? { ...currentSettings.env } : {};
+    },
+    updateContextEnv(nextContextEnv) {
+      if (cleaned) return null;
+      const mergedEnv = { ...(baseOverride?.env || {}) };
+      if (nextContextEnv && typeof nextContextEnv === "object") {
+        for (const [key, value] of Object.entries(nextContextEnv)) {
+          if (value != null && String(value).trim() !== "") {
+            mergedEnv[key] = String(value).trim();
+          }
+        }
+      }
+      currentSettings = {
+        ...currentSettings,
+        ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
+      };
+      writeAtomically(currentSettings);
+      return mergedEnv;
+    },
     cleanup() {
       if (cleaned) return;
       cleaned = true;
@@ -1236,6 +1269,69 @@ export async function runClaudeSdkSession(rawArgs) {
     await reportSessionEffort();
   };
 
+  let appliedContextEnv = null;
+  const computeClaudeContextEnv = async () => {
+    const latestConfig = (() => {
+      try {
+        const stored = readConfig();
+        if (!stored || typeof stored !== "object") return config;
+        return {
+          ...config,
+          ...(stored.agent ? { agent: stored.agent } : {}),
+          ...(!launchProvider && stored.providers ? { providers: stored.providers } : {}),
+        };
+      } catch {
+        return config;
+      }
+    })();
+    const catalogue = providerResult.source === "originrouter-coding"
+      ? await effortCataloguePromise()
+      : [];
+    return resolveClaudeContextEnv({
+      config: latestConfig,
+      providerResult,
+      sessionModel,
+      catalogue,
+    });
+  };
+  const reconcileContextWindowWithModel = async () => {
+    if (options.nativeConfig === true) return;
+    const rawNext = await computeClaudeContextEnv();
+    const next = { ...rawNext };
+    // If a previous model explicitly raised CLAUDE_CODE_MAX_CONTEXT_TOKENS
+    // (e.g. 1M) and the new model's context window is unknown, fall back to
+    // 200K rather than leaving the old larger window active.
+    if (
+      appliedContextEnv?.CLAUDE_CODE_MAX_CONTEXT_TOKENS
+      && !next.CLAUDE_CODE_MAX_CONTEXT_TOKENS
+    ) {
+      next.CLAUDE_CODE_MAX_CONTEXT_TOKENS = "200000";
+      const compactNum = Number(next.CLAUDE_CODE_AUTO_COMPACT_WINDOW || 0);
+      if (compactNum > 200_000) {
+        next.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "200000";
+      }
+    }
+    const unchanged =
+      (appliedContextEnv?.CLAUDE_CODE_MAX_CONTEXT_TOKENS || "")
+        === (next.CLAUDE_CODE_MAX_CONTEXT_TOKENS || "")
+      && (appliedContextEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW || "")
+        === (next.CLAUDE_CODE_AUTO_COMPACT_WINDOW || "");
+    if (unchanged) return;
+    appliedContextEnv = next;
+    let mergedEnv = null;
+    try {
+      mergedEnv = runtimeSettingsOverride?.updateContextEnv?.(next) || null;
+    } catch {}
+    if (!queryRef || typeof queryRef.applyFlagSettings !== "function") return;
+    try {
+      const envToApply = mergedEnv || {
+        ...(buildClaudeSettingsOverride(providerResult)?.env || {}),
+        ...next,
+      };
+      await queryRef.applyFlagSettings({ env: envToApply });
+    } catch {}
+  };
+
   // Per-session model selection. The agent's own model string never changes:
   // it keeps asking the proxy for the route alias, and the compatibility
   // gateway substitutes the concrete model this session pinned. That is why
@@ -1295,6 +1391,7 @@ export async function runClaudeSdkSession(rawArgs) {
         // The model the levels were read from is gone, so the levels are
         // read again: the route's model may take a different set.
         await reconcileEffortWithModel();
+        await reconcileContextWindowWithModel();
         return true;
       }
       // Refused here, not merely hidden in the App: on a transport with no
@@ -1329,6 +1426,7 @@ export async function runClaudeSdkSession(rawArgs) {
       // changed: the levels are read again, and a level the new model does
       // not take is dropped rather than left standing.
       await reconcileEffortWithModel();
+      await reconcileContextWindowWithModel();
       return true;
     } catch (error) {
       await reportSessionModel(payload?.requestId || null, {
@@ -1515,7 +1613,11 @@ export async function runClaudeSdkSession(rawArgs) {
     // answers agent.task.completed at the other end.
     await emitSideEvent({ type: "agent.task.started", provider: "claude" });
     let response = "";
-    const sideEnv = inheritSystemProxyEnv({ ...process.env, ...providerResult.env });
+    const sideEnv = inheritSystemProxyEnv({
+      ...process.env,
+      ...providerResult.env,
+      ...(appliedContextEnv || {}),
+    });
     if (process.platform === "win32" && !sideEnv.CLAUDE_CODE_GIT_BASH_PATH) {
       const gitBash = detectWindowsGitBash({ env: sideEnv });
       if (gitBash.available && gitBash.path) sideEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash.path;
@@ -2290,14 +2392,21 @@ export async function runClaudeSdkSession(rawArgs) {
         );
       }
     }
+    const initialContextEnv = await computeClaudeContextEnv();
+    appliedContextEnv = initialContextEnv;
     runtimeSettingsOverride = createClaudeRuntimeSettingsOverride(providerResult, {
       effort: sessionEffort,
+      contextEnv: initialContextEnv,
     });
     const originrouterMcp = String(options.runId || "").startsWith("acr_")
       ? agentGatewayMcpConfig(sessionId, {stateDir})
       : null;
     const deviceMcp = agentGatewayMcpConfig(sessionId, {deviceTools:true,deviceToolGroups:toolGroups,stateDir});
-    const sdkEnv = inheritSystemProxyEnv({ ...process.env, ...providerResult.env });
+    const sdkEnv = inheritSystemProxyEnv({
+      ...process.env,
+      ...providerResult.env,
+      ...initialContextEnv,
+    });
     if (process.platform === "win32" && !sdkEnv.CLAUDE_CODE_GIT_BASH_PATH) {
       const gitBash = detectWindowsGitBash({ env: sdkEnv });
       if (gitBash.available && gitBash.path) sdkEnv.CLAUDE_CODE_GIT_BASH_PATH = gitBash.path;

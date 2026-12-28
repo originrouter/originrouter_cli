@@ -48,13 +48,7 @@ export async function handleRemoteShareStatusPayload(ctx, { config = null } = {}
     ? status.currentProviders
     : configured.providers || [];
   const catalog = remoteShareProviders(activeConfig, providerNames)
-    .flatMap((provider) => remoteShareModelEntries(provider))
-    .map(({ provider, model, sourceProvider, pricing }) => ({
-      provider,
-      model,
-      sourceProvider,
-      pricing,
-    }));
+    .flatMap((provider) => remoteShareModelEntries(provider));
   return {
     ...status,
     enabled: configured.enabled === true,
@@ -115,12 +109,6 @@ export async function handleRemoteShareControl(ctx, res, action, body) {
     ...result,
     ...configured,
     catalog: providers
-      .flatMap((provider) => remoteShareModelEntries(provider))
-      .map(({ provider, model, sourceProvider, pricing }) => ({
-        provider,
-        model,
-        sourceProvider,
-        pricing,
-      })),
+      .flatMap((provider) => remoteShareModelEntries(provider)),
   });
 }

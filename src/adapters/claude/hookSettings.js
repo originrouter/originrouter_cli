@@ -128,6 +128,31 @@ export function withClaudePermissionSafety(settings) {
   };
 }
 
+export function withClaudeRuntimeSettings(settings, contextEnv = null) {
+  const base = settings && typeof settings === "object" && !Array.isArray(settings)
+    ? settings
+    : {};
+  if (!contextEnv || typeof contextEnv !== "object") return { ...base };
+  const baseEnv = base.env && typeof base.env === "object" && !Array.isArray(base.env)
+    ? { ...base.env }
+    : {};
+  const rawMaxContext = contextEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? contextEnv.contextWindow;
+  const rawAutoCompact = contextEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? contextEnv.autoCompactWindow;
+  const maxContextNum = Number(rawMaxContext);
+  if (rawMaxContext != null && String(rawMaxContext).trim() !== "" && Number.isInteger(maxContextNum) && maxContextNum > 0) {
+    baseEnv.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(maxContextNum);
+  }
+  const autoCompactNum = Number(rawAutoCompact);
+  if (rawAutoCompact != null && String(rawAutoCompact).trim() !== "" && Number.isInteger(autoCompactNum) && autoCompactNum > 0) {
+    baseEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(autoCompactNum);
+  }
+  if (Object.keys(baseEnv).length === 0) return { ...base };
+  return {
+    ...base,
+    env: baseEnv,
+  };
+}
+
 export function generateClaudeHookSettings({
   port,
   registerPermissionRequest = true,
@@ -137,6 +162,7 @@ export function generateClaudeHookSettings({
   // same file because `--settings` is Claude Code's flagSettings layer, which
   // outranks every filesystem settings layer. Omitted under --native-config.
   settingsOverride = null,
+  claudeContextEnv = null,
   attachmentDir = null,
   allowDeviceToolsMcp = false,
   // How long the hook server may hold a permission open, in ms — the same
@@ -215,7 +241,9 @@ export function generateClaudeHookSettings({
   // auto mode either. (`--settings` is the flagSettings layer, which outranks
   // user/project/local files, so this is the one place a session-wide pin
   // actually holds.)
-  const payload = withClaudePermissionSafety({ ...(settingsOverride || {}), hooks });
+  const payload = withClaudePermissionSafety(
+    withClaudeRuntimeSettings({ ...(settingsOverride || {}), hooks }, claudeContextEnv),
+  );
   if (allowDeviceToolsMcp) {
     const allow = Array.isArray(payload.permissions.allow) ? payload.permissions.allow : [];
     payload.permissions.allow = [...new Set([...allow, "mcp__originrouter_device__*"])];

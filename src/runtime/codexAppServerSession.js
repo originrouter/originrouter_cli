@@ -146,7 +146,9 @@ import {
 import {
   loadEffortCatalogue,
   readerEffortLevels,
+  resolveModelContextWindow,
 } from "./modelEffortCatalog.js";
+import { resolveActiveConcreteTarget } from "../config/claudeConfig.js";
 import {
   AGENT_COMMAND_TYPE,
   AGENT_SIDE_CLOSED_EVENT,
@@ -2083,6 +2085,21 @@ export async function runCodexAppServerSession(rawArgs) {
         "This Codex conversation was created with an OriginRouter route, but no Codex route is currently configured on this device.",
       );
     }
+    const activeCodexTarget = options.nativeConfig === true
+      ? null
+      : resolveActiveConcreteTarget("codex", {
+          config,
+          providerResult,
+          sessionModel,
+        });
+    const codexContextWindow = activeCodexTarget?.model
+      ? resolveModelContextWindow({
+          config,
+          modelId: activeCodexTarget.model,
+          providerName: activeCodexTarget.provider,
+          catalogue: effortCatalogue,
+        })
+      : null;
     await client.connect({
       cwd,
       env: { ...process.env, ...providerResult.env },
@@ -2100,6 +2117,7 @@ export async function runCodexAppServerSession(rawArgs) {
             ...(modelControlForTransport(providerResult.source) === "supported" ? {
               modelCatalogUrl: `${String(routedBaseUrl).replace(/\/+$/, "")}/codex-models`,
             } : {}),
+            ...(codexContextWindow != null ? { contextWindow: codexContextWindow } : {}),
             envKey: "OPENAI_API_KEY",
             wireApi: "responses",
           }

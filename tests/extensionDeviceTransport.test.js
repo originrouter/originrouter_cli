@@ -98,6 +98,7 @@ test("Direct API serves the sanitized snapshot and applies the same authorizatio
     assert.equal(replies[0][1].data.wireSummary.available, true);
     assert.equal(replies[0][1].targetDeviceId, "reader");
     assert.equal(replies[0][2].replySessionId, "pairwise");
+    await extensionService.handle("policy.set", { remoteWritePolicy: "direct_only" }, { remote: false });
     await router.handle({ ...e2ee, type: "local_control.extensions.rules.set", path: join(workspace, "AGENTS.md"), workspacePath: workspace });
     assert.equal(replies[1][1].reason, "direct_required");
     await router.handle({ ...e2ee, type: "agent.context.session.request", sessionId: "worker" });

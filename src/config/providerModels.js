@@ -2,6 +2,8 @@ const MAX_PROVIDER_MODELS = 256;
 const MAX_MODEL_ID_LENGTH = 512;
 const MAX_MODEL_EFFORT_LEVELS = 16;
 const MAX_EFFORT_LEVEL_LENGTH = 64;
+export const MIN_MODEL_CONTEXT_WINDOW = 4096;
+export const MAX_MODEL_CONTEXT_WINDOW = 10_000_000;
 const PRICE_FIELDS = Object.freeze([
   "input",
   "output",
@@ -112,6 +114,73 @@ function normalizeModelEffortLevels(value, { strict = true } = {}) {
   return levels;
 }
 
+export function normalizeModelContextWindow(value, { strict = true } = {}) {
+  if (value == null || value === "") return null;
+  if (typeof value === "boolean") {
+    if (strict) {
+      throw new Error(
+        `model contextWindow must be an integer in [${MIN_MODEL_CONTEXT_WINDOW}, ${MAX_MODEL_CONTEXT_WINDOW}]`,
+      );
+    }
+    return null;
+  }
+  let parsed = null;
+  if (typeof value === "number") {
+    if (!Number.isInteger(value)) {
+      if (strict) {
+        throw new Error(
+          `model contextWindow must be an integer in [${MIN_MODEL_CONTEXT_WINDOW}, ${MAX_MODEL_CONTEXT_WINDOW}]`,
+        );
+      }
+      return null;
+    }
+    parsed = value;
+  } else if (typeof value === "string") {
+    const text = value.trim().replaceAll(",", "").toLowerCase();
+    if (!text) return null;
+    if (/^\d+$/.test(text)) {
+      parsed = Number.parseInt(text, 10);
+    } else {
+      const match = text.match(/^(\d+(?:\.\d+)?)\s*([km])$/);
+      if (!match) {
+        if (strict) {
+          throw new Error(
+            `model contextWindow '${value}' must be an integer or K/M token count`,
+          );
+        }
+        return null;
+      }
+      const amount = Number(match[1]);
+      const multiplier = match[2] === "m" ? 1_000_000 : 1_000;
+      if (!Number.isFinite(amount)) {
+        if (strict) throw new Error(`model contextWindow '${value}' is invalid`);
+        return null;
+      }
+      parsed = Math.round(amount * multiplier);
+    }
+  } else {
+    if (strict) {
+      throw new Error(
+        `model contextWindow must be an integer in [${MIN_MODEL_CONTEXT_WINDOW}, ${MAX_MODEL_CONTEXT_WINDOW}]`,
+      );
+    }
+    return null;
+  }
+  if (
+    !Number.isSafeInteger(parsed)
+    || parsed < MIN_MODEL_CONTEXT_WINDOW
+    || parsed > MAX_MODEL_CONTEXT_WINDOW
+  ) {
+    if (strict) {
+      throw new Error(
+        `model contextWindow must be between ${MIN_MODEL_CONTEXT_WINDOW} and ${MAX_MODEL_CONTEXT_WINDOW}`,
+      );
+    }
+    return null;
+  }
+  return parsed;
+}
+
 export function normalizeProviderModelEntries(value, {
   strict = true,
   legacyModel = null,
@@ -145,12 +214,19 @@ export function normalizeProviderModelEntries(value, {
     const effortLevels = object
       ? normalizeModelEffortLevels(object.effortLevels, { strict })
       : [];
+    const contextWindow = object
+      ? normalizeModelContextWindow(
+          object.contextWindow !== undefined ? object.contextWindow : object.context_window,
+          { strict },
+        )
+      : null;
     entries.push({
       id,
       enabled,
       remoteEnabled,
       ...(pricing ? { pricing } : {}),
       ...(effortLevels.length ? { effortLevels } : {}),
+      ...(contextWindow != null ? { contextWindow } : {}),
     });
     if (entries.length > MAX_PROVIDER_MODELS) {
       throw new Error(`provider models cannot exceed ${MAX_PROVIDER_MODELS} entries`);
@@ -216,6 +292,7 @@ export function remoteShareModelEntries(provider, { legacyRemoteEnabled = false 
       // side picks a level the model really takes, not one this device
       // guessed.
       ...(entry.effortLevels?.length ? { effortLevels: entry.effortLevels } : {}),
+      ...(entry.contextWindow != null ? { contextWindow: entry.contextWindow } : {}),
     }));
 }
 

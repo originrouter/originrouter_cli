@@ -129,10 +129,14 @@ export function buildCodexModelProviderConfigArgs(modelProvider) {
     [`model_providers.${id}.env_key`, modelProvider.envKey || "OPENAI_API_KEY"],
     [`model_providers.${id}.wire_api`, modelProvider.wireApi || "responses"],
   ];
-  return config.flatMap(([key, value]) => [
+  const args = config.flatMap(([key, value]) => [
     "-c",
     `${key}=${JSON.stringify(String(value))}`,
   ]);
+  if (Number.isInteger(modelProvider.contextWindow) && modelProvider.contextWindow > 0) {
+    args.push("-c", `model_context_window=${modelProvider.contextWindow}`);
+  }
+  return args;
 }
 
 export async function isCodexAppServerAvailable(options) {

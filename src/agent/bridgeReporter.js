@@ -1237,6 +1237,9 @@ export async function reportLocalControlRuntime(payload, {
     ...(payload?.sessionLifecycle && typeof payload.sessionLifecycle === "object"
       ? { session_lifecycle: payload.sessionLifecycle }
       : {}),
+    ...(payload?.claudeRuntime && typeof payload.claudeRuntime === "object"
+      ? { claude_runtime: payload.claudeRuntime }
+      : {}),
     ...(compatibility ? { compatibility } : {}),
     ...(payload?.updates?.supported === true ? { updates: payload.updates } : {}),
   };

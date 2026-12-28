@@ -32,6 +32,9 @@ import {
 import { getStateDir } from "../persistence/state.js";
 import { NOOP_ANTHROPIC_API_KEY } from "../proxy/litellm.js";
 import { credentialForSession } from "../proxy/sessionModels.js";
+import { defaultModelForSlot } from "./deviceDefaults.js";
+import { claudeRuntimeFromConfig } from "../runtime/agentClaudeRuntime.js";
+import { resolveModelContextWindow } from "../runtime/modelEffortCatalog.js";
 
 // Stage 8.0: placeholder API key we inject into OPENAI_API_KEY when routing
 // Codex through the local LiteLLM proxy. LiteLLM does not validate this —
@@ -375,6 +378,101 @@ export const CLAUDE_TRANSPORT_ENV_KEYS = Object.freeze([
   "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ]);
 
+export const CLAUDE_CONTEXT_ENV_KEYS = Object.freeze([
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+]);
+
+export function resolveActiveConcreteTarget(agent, {
+  config = null,
+  providerResult = {},
+  sessionModel = null,
+} = {}) {
+  const sessionModelId = String(sessionModel?.model || "").trim();
+  if (sessionModelId) {
+    return {
+      provider: String(sessionModel?.provider || "").trim() || null,
+      model: sessionModelId,
+    };
+  }
+  const routeMainModel = String(providerResult?.routes?.main?.model || "").trim();
+  if (routeMainModel) {
+    return {
+      provider: String(
+        providerResult?.routes?.main?.provider || providerResult?.provider?.name || "",
+      ).trim() || null,
+      model: routeMainModel,
+    };
+  }
+  const providerModel = String(providerResult?.provider?.model || "").trim();
+  if (providerModel) {
+    return {
+      provider: String(providerResult?.provider?.name || "").trim() || null,
+      model: providerModel,
+    };
+  }
+  if (providerResult?.source === "originrouter-coding") {
+    const fallbackModel = defaultModelForSlot(agent, "main");
+    if (fallbackModel) {
+      return {
+        provider: String(providerResult?.provider?.name || "").trim() || null,
+        model: fallbackModel,
+      };
+    }
+  }
+  if (config) {
+    const routes = getAgentRoutes(config, agent);
+    const configuredModel = String(routes?.main?.model || "").trim();
+    if (configuredModel) {
+      return {
+        provider: String(routes?.main?.provider || "").trim() || null,
+        model: configuredModel,
+      };
+    }
+  }
+  return null;
+}
+
+export function resolveClaudeContextEnv({
+  config = null,
+  providerResult = {},
+  sessionModel = null,
+  catalogue = [],
+} = {}) {
+  const { autoCompactWindow } = claudeRuntimeFromConfig(config);
+  const source = String(providerResult?.source || "");
+  const isRouted = ["routes", "originrouter-coding", "remote-coding"].includes(source);
+  if (!isRouted) {
+    return {
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow),
+    };
+  }
+  const target = resolveActiveConcreteTarget("claude", {
+    config,
+    providerResult,
+    sessionModel,
+  });
+  const contextWindow = target?.model
+    ? resolveModelContextWindow({
+        config,
+        modelId: target.model,
+        providerName: target.provider,
+        catalogue,
+      })
+    : null;
+  if (contextWindow != null) {
+    return {
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextWindow),
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.min(autoCompactWindow, contextWindow)),
+    };
+  }
+  return {
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow),
+  };
+}
+
+export const resolveClaudeContextSettings = resolveClaudeContextEnv;
+
 // Third-party provider switches. Claude Code reads these straight off the
 // environment and, when any is truthy, sends the request to Bedrock /
 // Vertex / Foundry instead of ANTHROPIC_BASE_URL. Measured: a single
@@ -415,7 +513,7 @@ export const CLAUDE_CREDENTIAL_SETTINGS_FIELDS = Object.freeze([
 // Builds the flagSettings payload for a resolved provider result.
 // Returns null when there is nothing to pin, so "no OriginRouter route
 // configured" stays byte-for-byte native behavior.
-export function buildClaudeSettingsOverride(providerResult = {}) {
+export function buildClaudeSettingsOverride(providerResult = {}, options = {}) {
   const source = String(providerResult?.source || "");
   if (!source || source === "inherited" || source === "native-config") return null;
 
@@ -427,6 +525,24 @@ export function buildClaudeSettingsOverride(providerResult = {}) {
     }
   }
   if (Object.keys(env).length === 0) return null;
+
+  const contextEnv = options?.contextEnv
+    || (options?.config
+      ? resolveClaudeContextEnv({
+          config: options.config,
+          providerResult,
+          sessionModel: options.sessionModel ?? null,
+          catalogue: options.catalogue ?? [],
+        })
+      : null);
+  if (contextEnv && typeof contextEnv === "object") {
+    for (const key of CLAUDE_CONTEXT_ENV_KEYS) {
+      const value = contextEnv[key];
+      if (value != null && String(value).trim() !== "") {
+        env[key] = String(value).trim();
+      }
+    }
+  }
 
   // OriginRouter owns both credential variables, so whichever one the route
   // does not use is pinned empty rather than left absent. An absent key is

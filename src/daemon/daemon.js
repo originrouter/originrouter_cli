@@ -71,6 +71,7 @@ import { createSupersedeBackoff } from "./supersedeBackoff.js";
 import { agentDetailDefaultFromConfig } from "../runtime/agentDetailProfile.js";
 import { agentDefaultsSnapshotFromConfig } from "../runtime/agentDefaults.js";
 import { agentSessionLifecycleSnapshotFromConfig } from "../runtime/agentSessionLifecycle.js";
+import { claudeRuntimeSnapshotFromConfig } from "../runtime/agentClaudeRuntime.js";
 import { SessionLifecycleSweeper } from "./sessionLifecycleSweeper.js";
 import { remoteShareModelEntries } from "../config/providerModels.js";
 import { normalizeProviderForRead } from "../config/providers.js";
@@ -100,6 +101,7 @@ import { CollaborationApprovalSupervisor } from "../collaboration/collaborationA
 import { buildCollaborationCapabilities } from "../collaboration/collaborationCapabilities.js";
 import { AiApprovalReviewer } from "../runtime/aiApprovalReviewer.js";
 import { ExtensionService } from "../extensions/extensionService.js";
+import { ProviderRelayService } from "../local/providerRelayService.js";
 import { AgentInjectionService } from "../context/agentInjections.js";
 import { RewindSettingsService } from "../rewind/rewindSettings.js";
 import { FileHistoryStore } from "../rewind/fileHistoryStore.js";
@@ -119,7 +121,10 @@ import {
   registerCliDeviceE2eeIdentity,
 } from "../security/deviceE2eeClient.js";
 import {
+  cachedDeviceStatus,
+  deviceE2eeDirectoryNamespace,
   ensureDeviceE2eeDirectoryCacheMigrated,
+  readDeviceE2eeDirectoryCache,
   storeDeviceE2eeDirectoryCache,
 } from "../security/deviceE2eeDirectoryCache.js";
 import {
@@ -635,8 +640,25 @@ export async function startDaemon(args) {
     rotateGroupKey: (sessionId) => { try { deviceE2eeRelay?.rotateSessionGroupKey?.(sessionId); } catch {} },
   });
   externalAgentRelayRouter.teamRuntimeService = teamRuntimeService;
+  const verifyTrustedPeer = (sourceDeviceId) => {
+    if (!sourceDeviceId) return false;
+    try {
+      const cache = readDeviceE2eeDirectoryCache(stateDir, {
+        namespace: deviceE2eeDirectoryNamespace(deviceE2eeRelay.credential),
+      });
+      if (!cache || cache.policy?.new_device_approval_required !== true) {
+        return false;
+      }
+      return cachedDeviceStatus(cache, sourceDeviceId) === "trusted";
+    } catch {
+      return false;
+    }
+  };
   const extensionService = new ExtensionService({
-    stateDir, catalog: agentCatalog, deviceId: effectiveDeviceId,
+    stateDir,
+    catalog: agentCatalog,
+    deviceId: effectiveDeviceId,
+    verifyTrustedPeer,
   });
   externalAgentRelayRouter.extensionService = extensionService;
   const deviceToolService = new DeviceToolService({broker:deviceToolApprovalBroker, registry:externalAgentRegistry,
@@ -943,6 +965,11 @@ export async function startDaemon(args) {
         port,
       }),
   };
+  externalAgentRelayRouter.providerRelayService = new ProviderRelayService({
+    stateDir,
+    localApiCtx,
+    verifyTrustedPeer,
+  });
   // Port selection is fallback-only. Precedence, highest first:
   //
   //   1. an explicit `--local-port` / `ORIGINROUTER_LOCAL_PORT`, which is a
@@ -1277,6 +1304,7 @@ export async function startDaemon(args) {
         agentBudgets: agentBudgetStore.snapshot(),
         agentDefaults: agentDefaultsSnapshotFromConfig(config),
         sessionLifecycle: agentSessionLifecycleSnapshotFromConfig(config),
+        claudeRuntime: claudeRuntimeSnapshotFromConfig(config),
         compatibility: sessionManager.compatibilityStatus(),
         updates: sessionManager.updatesStatus(),
       },

@@ -83,7 +83,11 @@ export async function buildSessionContextManifest(registry, sessionId, { deviceI
   const inventory = await scanner(runtime, workspacePath, { home, stateDir });
   const wire = getProxySnapshot(sessionId);
   let contextUsage = session.contextUsage?.available ? session.contextUsage : null;
-  if (wire && contextUsage?.maxTokens > 0 && contextUsage.totalTokens > contextUsage.maxTokens) {
+  const physicalWindow = Math.max(
+    contextUsage?.maxTokens || 0,
+    session.usage?.contextWindowTokens || 0,
+  );
+  if (wire && physicalWindow > 0 && contextUsage?.totalTokens > physicalWindow) {
     contextUsage = { ...contextUsage, maxTokens: null, windowUnreliable: true };
   }
   const metadata = session.contextMetadata || {};

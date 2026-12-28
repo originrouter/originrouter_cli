@@ -1,4 +1,5 @@
 import { getLitellmProfile } from "./litellmCatalog.js";
+import { normalizeModelContextWindow } from "../config/providerModels.js";
 
 const DEFAULT_BASE_URLS = Object.freeze({
   anthropic: "https://api.anthropic.com/v1",
@@ -75,6 +76,26 @@ function modelHeaders(provider, profile, env) {
   return headers;
 }
 
+function extractContextWindow(item) {
+  if (!item || typeof item !== "object") return null;
+  const candidates = [
+    item.context_window,
+    item.context_length,
+    item.max_input_tokens,
+    item.max_model_len,
+    item.input_token_limit,
+    item.extra_properties?.context_window,
+    item.limits?.context,
+    item.architecture?.context_length,
+  ];
+  for (const raw of candidates) {
+    if (raw == null || raw === "") continue;
+    const normalized = normalizeModelContextWindow(raw, { strict: false });
+    if (normalized != null) return normalized;
+  }
+  return null;
+}
+
 function extractModelIds(payload) {
   const candidates = Array.isArray(payload?.data)
     ? payload.data
@@ -92,6 +113,7 @@ function extractModelIds(payload) {
     const id = typeof raw === "string" ? raw.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const contextWindow = extractContextWindow(item);
     models.push({
       id,
       label: typeof item?.display_name === "string"
@@ -100,6 +122,7 @@ function extractModelIds(payload) {
           ? item.name
           : id,
       ownedBy: typeof item?.owned_by === "string" ? item.owned_by : null,
+      ...(contextWindow != null ? { contextWindow } : {}),
     });
     if (models.length >= 500) break;
   }

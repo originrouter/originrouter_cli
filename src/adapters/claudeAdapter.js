@@ -948,6 +948,10 @@ export class ClaudeAdapter extends TerminalAdapter {
     this.settingsOverride = override || null;
   }
 
+  setClaudeContextEnv(env) {
+    this.claudeContextEnv = env && typeof env === "object" ? { ...env } : null;
+  }
+
   setInjections({ instructions = "", deviceMcpConfig = null }) {
     const optionArgs = this.args.slice(0, this.args.includes("--") ? this.args.indexOf("--") : this.args.length);
     const has = (flag) => optionArgs.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
@@ -1379,6 +1383,7 @@ export class ClaudeAdapter extends TerminalAdapter {
       registerElicitation: true,
       registerHttpPreToolUse,
       settingsOverride: this.settingsOverride,
+      claudeContextEnv: this.claudeContextEnv,
       allowDeviceToolsMcp: this.supportsDeviceTools,
       // Same value the hook server was started with above. Read again rather
       // than held in a field so a config change between the two is not

@@ -41,7 +41,9 @@ test("Rules reject traversals and symlinks, use optimistic saves, and create ref
     }
     const view = await request("rules.get", { path: allowed }, { remote: true });
     await assert.rejects(request("rules.set", { path: allowed, mtimeMs: 1, content: "# Updated" }), { statusCode: 409 });
+    await service.handle("policy.set", { remoteWritePolicy: "direct_only" }, { remote: false });
     await assert.rejects(request("rules.set", { path: allowed, mtimeMs: view.mtimeMs, content: "# Updated" }, { remote: true }), { statusCode: 403 });
+    await service.handle("policy.set", { remoteWritePolicy: "e2ee_trusted" }, { remote: false });
     await request("rules.set", { path: allowed, mtimeMs: view.mtimeMs, content: "# Updated" });
     await request("rules.link");
     assert.equal(await readFile(allowed, "utf8"), "# Updated");

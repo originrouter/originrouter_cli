@@ -36,8 +36,12 @@ import {
   buildClaudeSettingsOverride,
   describeClaudeSettingsConflicts,
   remoteCodingRouteTarget,
+  resolveActiveConcreteTarget,
+  resolveClaudeContextEnv,
   willRouteRemoteCoding,
 } from "../config/claudeConfig.js";
+import { extractCodexCliModelArg } from "../adapters/codexAdapter.js";
+import { resolveModelContextWindow } from "../runtime/modelEffortCatalog.js";
 import {
   formatClaudeSettingsConflicts,
   readClaudeForeignSettings,
@@ -163,6 +167,39 @@ export {
   handleRemoteEvent,
   normalizePtyInteraction,
 } from "./agentSessionPrimitives.js";
+
+export function resolveInitialLocalSessionModel({
+  agent,
+  useNativeConfig = false,
+  stateDir,
+  accountStateDir = stateDir,
+  sessionId,
+  requestedResumeId = "",
+  localConfig,
+  providerResult,
+} = {}) {
+  if (useNativeConfig) return null;
+  let sessionModel = getSessionModel(stateDir, sessionId);
+  if (!sessionModel && requestedResumeId) {
+    const catalog = new AgentCatalog({ stateDir: accountStateDir });
+    try {
+      const previous = findPriorConversationSessionModel(stateDir, catalog, {
+        agent,
+        nativeSessionId: requestedResumeId,
+      });
+      sessionModel = validatePriorSessionModel(localConfig, previous, providerResult);
+      if (sessionModel) {
+        setSessionModel(stateDir, sessionId, { agent, ...sessionModel, launchAlias: null });
+      }
+    } finally {
+      catalog.close();
+    }
+  }
+  return sessionModel ?? seedSessionModelFromDeviceRoute(localConfig, stateDir, sessionId, {
+    agent,
+    providerResult,
+  });
+}
 
 export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedRuntime = null } = {}) {
   const { options, passthrough } = extractOriginRouterOptions(rawArgs);
@@ -322,7 +359,8 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
         remoteCodingStatus,
       });
   let originrouterCodingProxy = null;
-  const effortCatalogue = agent === "codex" && providerResult.source === "originrouter-coding"
+  const effortCatalogue = (agent === "claude" || agent === "codex")
+    && providerResult.source === "originrouter-coding"
     ? await loadEffortCatalogue({ stateDir })
     : [];
   if (!useNativeConfig) {
@@ -339,6 +377,57 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   const providerEnv = providerResult.env;
   const resolvedProvider = providerResult.provider;
   const providerSource = providerResult.source;
+  // The session's model is a snapshot pinned at birth, not a pointer at the
+  // device route: restore a resumed conversation's prior model (or seed from
+  // the device default) *before* computing Claude/Codex context window limits
+  // so `--resume` honors the conversation's own model rather than the current
+  // device route.
+  let sessionModel = resolveInitialLocalSessionModel({
+    agent,
+    useNativeConfig,
+    stateDir,
+    accountStateDir: relayAccount.stateDir,
+    sessionId,
+    requestedResumeId,
+    localConfig,
+    providerResult,
+  });
+  const claudeContextEnv = agent === "claude"
+    ? resolveClaudeContextEnv({
+        config: localConfig,
+        providerResult,
+        sessionModel,
+        catalogue: effortCatalogue,
+      })
+    : null;
+  const codexContextWindow = agent === "codex" && !useNativeConfig
+    ? (() => {
+        const explicitCliModel = extractCodexCliModelArg(passthrough);
+        if (explicitCliModel) {
+          // Explicit CLI --model / -m: resolve for that model only; if unknown,
+          // omit -c model_context_window instead of falling back to routes.codex.main.
+          return resolveModelContextWindow({
+            config: localConfig,
+            modelId: explicitCliModel,
+            providerName: providerResult?.routes?.main?.provider || resolvedProvider?.name || null,
+            catalogue: effortCatalogue,
+          });
+        }
+        const target = resolveActiveConcreteTarget("codex", {
+          config: localConfig,
+          providerResult,
+          sessionModel,
+        });
+        return target?.model
+          ? resolveModelContextWindow({
+              config: localConfig,
+              modelId: target.model,
+              providerName: target.provider,
+              catalogue: effortCatalogue,
+            })
+          : null;
+      })()
+    : null;
   const telemetry = createTelemetryPipeline({ stateDir, uploadOwner: false });
   if (typeof adapter.setRoutedModel === "function") {
     adapter.setRoutedModel(providerEnv.OPENAI_MODEL);
@@ -352,9 +441,13 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       ...(modelControlForTransport(providerSource) === "supported" ? {
         modelCatalogUrl: `${String(providerEnv.OPENAI_BASE_URL).replace(/\/+$/, "")}/codex-models`,
       } : {}),
+      ...(codexContextWindow != null ? { contextWindow: codexContextWindow } : {}),
       envKey: "OPENAI_API_KEY",
       wireApi: "responses",
     } : null);
+  }
+  if (typeof adapter.setClaudeContextEnv === "function" && claudeContextEnv) {
+    adapter.setClaudeContextEnv(claudeContextEnv);
   }
   // Claude Code merges `~/.claude/settings.json` env *above* the subprocess
   // environment, so providerEnv alone loses to a stale settings file. The
@@ -363,11 +456,15 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
   // settings layer. buildClaudeSettingsOverride returns null for
   // native-config and inherited routes, leaving native behavior untouched.
   if (typeof adapter.setSettingsOverride === "function") {
-    const settingsOverride = buildClaudeSettingsOverride(providerResult);
+    const settingsOverride = buildClaudeSettingsOverride(providerResult, {
+      contextEnv: claudeContextEnv,
+    });
     adapter.setSettingsOverride(settingsOverride);
-    if (settingsOverride) {
+    const conflictTarget = settingsOverride
+      || (claudeContextEnv ? { env: claudeContextEnv } : null);
+    if (conflictTarget) {
       for (const line of formatClaudeSettingsConflicts(
-        settingsOverride,
+        conflictTarget,
         readClaudeForeignSettings(cwd),
         describeClaudeSettingsConflicts,
       )) {
@@ -375,7 +472,11 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       }
     }
   }
-  const baseEnv = inheritSystemProxyEnv({ ...process.env, ...providerEnv });
+  const baseEnv = inheritSystemProxyEnv({
+    ...process.env,
+    ...providerEnv,
+    ...(claudeContextEnv || {}),
+  });
   let exited = false;
   let finalizing = false;
   let shutdownRequested = false;
@@ -508,25 +609,6 @@ export async function runLocalAgentSession(agent, rawArgs, { runtime: requestedR
       }
     }
   };
-  // The session's model is a snapshot pinned at birth, not a pointer at the
-  // device route: a session with none yet — a fresh one, or a stored session
-  // from before sessions carried their own — gets the device's current
-  // default written as its own override here.
-  let sessionModel = useNativeConfig ? null : getSessionModel(stateDir, sessionId);
-  if (!useNativeConfig && !sessionModel && requestedResumeId) {
-    const catalog = new AgentCatalog({ stateDir: relayAccount.stateDir });
-    try {
-      const previous = findPriorConversationSessionModel(stateDir, catalog, { agent, nativeSessionId: requestedResumeId });
-      sessionModel = validatePriorSessionModel(localConfig, previous, providerResult);
-      if (sessionModel) setSessionModel(stateDir, sessionId, { agent, ...sessionModel, launchAlias: null });
-    } finally {
-      catalog.close();
-    }
-  }
-  if (!useNativeConfig) sessionModel ??= seedSessionModelFromDeviceRoute(localConfig, stateDir, sessionId, {
-    agent,
-    providerResult,
-  });
   adapter.setModelContext?.({
     config: localConfig,
     model: sessionModel?.model || providerResult.routes?.main?.model || resolvedProvider?.model,

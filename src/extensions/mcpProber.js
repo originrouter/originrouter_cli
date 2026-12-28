@@ -4,12 +4,37 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { estimateTokens, redactText, secretValues } from "../context/tokenEstimator.js";
 
+function collectSecrets(config) {
+  const secrets = secretValues(config, secretValues(process.env));
+  for (const record of [config.env, config.headers, config.http_headers]) {
+    for (const value of Object.values(record || {})) {
+      if (typeof value === "string" && value.length >= 4) secrets.add(value);
+    }
+  }
+  return secrets;
+}
+
+function classifyProbeError(error, expired, stderrTail) {
+  if (expired) return "timeout";
+  const code = String(error?.code || "");
+  const message = `${error?.message || ""} ${stderrTail || ""}`;
+  if (code === "ENOENT" || code === "EACCES" || /not found|spawn\s+/i.test(message)) {
+    return "spawn_failed";
+  }
+  if (/\b(401|403|unauthorized|forbidden|invalid.?token|auth)/i.test(message)) {
+    return "auth_failed";
+  }
+  return "handshake_failed";
+}
+
 export async function probeMcp(config, { cwd, timeoutMs = 8000 } = {}) {
   const clock = performance.now();
   let transport;
   let timer;
   let expired = false;
+  let stderrBuffer = "";
   const client = new Client({ name: "originrouter-extensions", version: "1.0.0" });
+  const secrets = collectSecrets(config);
   try {
     const url = config.url || config.httpUrl;
     if (url) {
@@ -27,7 +52,12 @@ export async function probeMcp(config, { cwd, timeoutMs = 8000 } = {}) {
         command: config.command, args: config.args || [], cwd: config.cwd || cwd,
         env: config.env || {}, stderr: "pipe",
       });
-      transport.stderr?.resume();
+      transport.stderr?.on("data", (chunk) => {
+        stderrBuffer += chunk.toString("utf8");
+        if (stderrBuffer.length > 8192) {
+          stderrBuffer = stderrBuffer.slice(-8192);
+        }
+      });
     }
     const response = await Promise.race([
       (async () => {
@@ -40,21 +70,37 @@ export async function probeMcp(config, { cwd, timeoutMs = 8000 } = {}) {
       }),
     ]);
     const tools = response.tools.slice(0, 256);
-    const secrets = secretValues(config, secretValues(process.env));
-    for (const record of [config.env, config.headers, config.http_headers]) {
-      for (const value of Object.values(record || {})) {
-        if (typeof value === "string" && value.length >= 4) secrets.add(value);
-      }
-    }
     return {
-      ok: true, latencyMs: Math.round(performance.now() - clock), toolCount: response.tools.length,
-      tools: tools.map((tool) => ({ name: redactText(tool.name, secrets).slice(0, 191),
-        description: redactText(tool.description, secrets).slice(0, 400) })),
-      estimatedTokens: estimateTokens(response.tools), error: null,
+      ok: true,
+      latencyMs: Math.round(performance.now() - clock),
+      toolCount: response.tools.length,
+      tools: tools.map((tool) => ({
+        name: redactText(tool.name, secrets).slice(0, 191),
+        description: redactText(tool.description, secrets).slice(0, 400),
+      })),
+      estimatedTokens: estimateTokens(response.tools),
+      error: null,
+      errorCode: null,
+      errorDetail: null,
+      stderrTail: null,
     };
-  } catch {
-    return { ok: false, latencyMs: Math.round(performance.now() - clock),
-      toolCount: 0, tools: [], estimatedTokens: 0, error: expired ? "probe_timeout" : "mcp_unreachable" };
+  } catch (error) {
+    const rawTail = stderrBuffer.trim().slice(-2000);
+    const stderrTail = rawTail ? redactText(rawTail, secrets) : null;
+    const errorCode = classifyProbeError(error, expired, rawTail);
+    const rawDetail = error instanceof Error ? error.message : String(error || "");
+    const errorDetail = rawDetail ? redactText(rawDetail, secrets).slice(0, 800) : null;
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - clock),
+      toolCount: 0,
+      tools: [],
+      estimatedTokens: 0,
+      error: expired ? "probe_timeout" : "mcp_unreachable",
+      errorCode,
+      errorDetail,
+      stderrTail,
+    };
   } finally {
     clearTimeout(timer);
     // Closing the SDK transport terminates stdio, including an unresponsive child.

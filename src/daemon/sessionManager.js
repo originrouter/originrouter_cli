@@ -11,7 +11,9 @@ import { createAdapter } from "../adapters/createAdapter.js";
 import {
   buildAgentProviderEnv,
   buildClaudeSettingsOverride,
+  resolveClaudeContextEnv,
 } from "../config/claudeConfig.js";
+import { loadEffortCatalogue } from "../runtime/modelEffortCatalog.js";
 import { clearRoute, replaceAgentRoutes, setRoute } from "../config/routes.js";
 import { createExecutor } from "../executors/createExecutor.js";
 import { staticProxyStatusFn } from "../proxy/snapshot.js";
@@ -34,6 +36,10 @@ import {
   agentSessionLifecycleSnapshotFromConfig,
   setAgentSessionLifecycle,
 } from "../runtime/agentSessionLifecycle.js";
+import {
+  claudeRuntimeSnapshotFromConfig,
+  setClaudeRuntime,
+} from "../runtime/agentClaudeRuntime.js";
 import { buildAuditEvidenceBundle } from "../inquiry/auditEvidenceAdapter.js";
 import { AiAuditQueryPlanner } from "../runtime/aiAuditQueryPlanner.js";
 import { browseAgentWorkspaces, expandWorkspaceBrowsePath, requireRegisteredOrSafeWorkspacePath } from "./workspaceBrowser.js";
@@ -731,6 +737,13 @@ export class SessionManager {
       await this.onLocalControlChanged?.();
       return { action: "session_lifecycle.set", persisted: true, sessionLifecycle: snapshot };
     }
+    if (payload.type === "local_control.claude_runtime.set") {
+      const next = setClaudeRuntime(readConfig(), payload);
+      writeConfig(next);
+      const snapshot = claudeRuntimeSnapshotFromConfig(readConfig());
+      await this.onLocalControlChanged?.();
+      return { action: "claude_runtime.set", persisted: true, claudeRuntime: snapshot };
+    }
     throw new Error(`unsupported local-control command: ${String(payload.type || "")}`);
   }
 
@@ -916,11 +929,13 @@ export class SessionManager {
       // target openai-compatible provider, buildAgentProviderEnv routes through
       // it instead of throwing.
       let providerResult;
+      const currentConfig = readConfig();
+      let claudeContextEnv = null;
       try {
         const proxySnapshot = this.proxyManager
           ? await this.proxyManager.status()
           : null;
-        providerResult = await this.buildAgentProviderEnvFn(agent, readConfig(), {
+        providerResult = await this.buildAgentProviderEnvFn(agent, currentConfig, {
           provider: payload.provider,
           // The session id rides along as the route credential, so the gateway
           // in front of the agent can apply this session's model override. The
@@ -930,15 +945,28 @@ export class SessionManager {
           sessionId,
           proxyStatus: staticProxyStatusFn(proxySnapshot),
         });
+        const stateDir = ensureStateDir();
+        const effortCatalogue = (agent === "claude" || agent === "codex")
+          && providerResult.source === "originrouter-coding"
+          ? await loadEffortCatalogue({ stateDir }).catch(() => [])
+          : [];
         const protectedResult = await protectOriginrouterCodingEnv(agent, providerResult, {
-          stateDir: ensureStateDir(),
+          stateDir,
           runId: payload.runId,
           // Same reason: the proxy resolves the alias against this session's
           // own override.
           sessionId,
+          effortCatalogue,
         });
         providerResult = protectedResult.providerResult;
         session.originrouterCodingProxy = protectedResult.proxy;
+        if (agent === "claude") {
+          claudeContextEnv = resolveClaudeContextEnv({
+            config: currentConfig,
+            providerResult,
+            catalogue: effortCatalogue,
+          });
+        }
       } catch (providerErr) {
         if (providerErr.code === "PROVIDER_UNSUPPORTED") {
           send("session.error", { message: providerErr.message });
@@ -946,17 +974,25 @@ export class SessionManager {
         }
         throw providerErr;
       }
-      const providerEnv = providerResult.env;
+      const providerEnv = {
+        ...providerResult.env,
+        ...(claudeContextEnv || {}),
+      };
       resolvedProvider = providerResult.provider;
       providerSource = providerResult.source;
       if (typeof adapter.setRoutedModel === "function") {
         adapter.setRoutedModel(providerEnv.OPENAI_MODEL);
       }
+      if (typeof adapter.setClaudeContextEnv === "function" && claudeContextEnv) {
+        adapter.setClaudeContextEnv(claudeContextEnv);
+      }
       // Must precede beforeStart(): the Claude adapter writes its --settings
       // file there, and that file carries the transport override that keeps a
       // stale ~/.claude/settings.json from replacing the resolved route.
       if (typeof adapter.setSettingsOverride === "function") {
-        adapter.setSettingsOverride(buildClaudeSettingsOverride(providerResult));
+        adapter.setSettingsOverride(buildClaudeSettingsOverride(providerResult, {
+          contextEnv: claudeContextEnv,
+        }));
       }
 
       // Runs after provider resolution so the adapter has the resolved route

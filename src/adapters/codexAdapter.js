@@ -27,12 +27,53 @@ import {
 // takes precedence). Otherwise we inject --model <CODEX_MAIN_ALIAS> so
 // Codex Code's model lookup hits the local LiteLLM proxy alias, which
 // routes.codex.main routes to the configured upstream.
-function userProvidedModel(args) {
-  for (const a of args) {
-    if (a === "--model" || a === "-m") return true;
-    if (a.startsWith("--model=") || a.startsWith("-m=")) return true;
+export function extractCodexCliModelArg(args = []) {
+  for (let index = 0; index < args.length; index += 1) {
+    const a = String(args[index] ?? "");
+    if (a === "--") break;
+    if ((a === "--model" || a === "-m") && index + 1 < args.length) {
+      const value = String(args[index + 1] ?? "").trim();
+      return value || null;
+    }
+    if (a.startsWith("--model=")) {
+      const value = a.slice("--model=".length).trim();
+      return value || null;
+    }
+    if (a.startsWith("-m=")) {
+      const value = a.slice("-m=".length).trim();
+      return value || null;
+    }
+  }
+  return null;
+}
+
+export function codexArgsDefineConfigKey(args = [], key = "") {
+  const wanted = String(key || "").trim();
+  if (!wanted) return false;
+  const prefix = `${wanted}=`;
+  for (let index = 0; index < args.length; index += 1) {
+    const a = String(args[index] ?? "");
+    if (a === "--") break;
+    if ((a === "-c" || a === "--config") && index + 1 < args.length) {
+      const expr = String(args[index + 1] ?? "").trim();
+      if (expr === wanted || expr.startsWith(prefix)) return true;
+      index += 1;
+      continue;
+    }
+    if (a.startsWith("-c=")) {
+      const expr = a.slice("-c=".length).trim();
+      if (expr === wanted || expr.startsWith(prefix)) return true;
+    } else if (a.startsWith("--config=")) {
+      const expr = a.slice("--config=".length).trim();
+      if (expr === wanted || expr.startsWith(prefix)) return true;
+    }
   }
   return false;
+}
+
+function userProvidedModel(args) {
+  return extractCodexCliModelArg(args) !== null
+    || args.some((a) => a === "--model" || a === "-m" || a.startsWith("--model=") || a.startsWith("-m="));
 }
 
 export class CodexAdapter extends TerminalAdapter {
@@ -261,7 +302,11 @@ export class CodexAdapter extends TerminalAdapter {
         env: {},
       };
     }
-    const providerArgs = buildCodexModelProviderConfigArgs(this.modelProvider);
+    const effectiveModelProvider = this.modelProvider
+      && codexArgsDefineConfigKey(args, "model_context_window")
+      ? { ...this.modelProvider, contextWindow: null }
+      : this.modelProvider;
+    const providerArgs = buildCodexModelProviderConfigArgs(effectiveModelProvider);
     const launchModel = this.routedModel || CODEX_MAIN_ALIAS;
     if (!userProvidedModel(args)) {
       // routes.codex.main is the source of truth. Proxy routes resolve to the

@@ -15,6 +15,12 @@ import { HookManager } from "./hooks.js";
 import { accessRule, inventoryRules } from "./rules.js";
 import { SkillManager } from "./skills.js";
 import { probeMcp } from "./mcpProber.js";
+import {
+  appendControlAudit,
+  assertRemoteWriteAllowed,
+  readRemoteWritePolicy,
+  writeRemoteWritePolicy,
+} from "./remoteWritePolicy.js";
 
 const adapters = [claudeAdapter, codexAdapter, agyAdapter];
 const harnesses = adapters.map((adapter) => adapter.name);
@@ -35,6 +41,21 @@ const managedMcp = new Set(["originrouter", "originrouter_device", "originrouter
 const validName = /^[\w][\w.-]{0,95}$/;
 const str = z.string().max(4096);
 const keyValues = z.record(z.string().min(1).max(191), str);
+const patchSchema = z.object({
+  set: keyValues.optional(),
+  remove: z.array(z.string().min(1).max(191)).max(256).optional(),
+}).strict();
+
+function applyCredentialPatch(existing, patch) {
+  const next = { ...(existing || {}) };
+  for (const key of patch.remove || []) {
+    delete next[key];
+  }
+  for (const [key, value] of Object.entries(patch.set || {})) {
+    next[key] = value;
+  }
+  return next;
+}
 const inputSchema = z.object({
   command: str.optional(),
   args: z.array(str).max(128).optional(),
@@ -103,15 +124,19 @@ function publicEntry(config) {
   }
   return { transport: value.type, command: value.command ? redact(value.command) : null,
     args: value.args.map(redact), url,
-    envKeys: Object.keys(value.env), maskedEnv: Object.fromEntries(Object.keys(value.env).map((key) => [key, "••••"])),
+    envKeys: Object.keys(value.env),
+    headerKeys: Object.keys(value.headers),
+    maskedEnv: Object.fromEntries(Object.keys(value.env).map((key) => [key, "••••"])),
   };
 }
 
 export class ExtensionService {
-  constructor({ stateDir, catalog, deviceId, home = homedir(), probe = probeMcp } = {}) {
+  constructor({ stateDir, catalog, deviceId, home = homedir(), probe = probeMcp, verifyTrustedPeer = null } = {}) {
+    this.stateDir = stateDir;
     this.home = home;
     this.catalog = catalog;
     this.deviceId = deviceId;
+    this.verifyTrustedPeer = verifyTrustedPeer;
     this.store = new DisabledExtensionStore(stateDir);
     this.probe = probe;
     this.skills = new SkillManager(this.store, stateDir);
@@ -170,6 +195,17 @@ export class ExtensionService {
     const [rules, skills] = await Promise.all([inventoryRules(paths), this.skills.list(paths)]);
     return {
       schemaVersion: 1,
+      capabilities: {
+        mcpPatchCredentials: true,
+        mcpProbeDiagnostics: true,
+        skillsInspect: true,
+        skillsRead: true,
+        skillsUpdate: true,
+        hooksUpsert: true,
+        hooksTest: true,
+        remoteE2eeTier2: true,
+      },
+      remoteWritePolicy: readRemoteWritePolicy(this.stateDir),
       installedHarnesses: installedHarnesses(),
       mcp: this.mcpState(paths).map((group) => this.mcpPublic(group, paths)),
       ...rules,
@@ -231,23 +267,193 @@ export class ExtensionService {
     }
   }
 
-  async handle(action, input = {}, { remote = false } = {}) {
+  async handle(action, input = {}, { remote = false, sourceDeviceId = "" } = {}) {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw contextError(400, "invalid_extension_request");
+    if (action === "policy.set") {
+      const currentPolicy = readRemoteWritePolicy(this.stateDir);
+      if (remote && currentPolicy === "direct_only") {
+        appendControlAudit(this.stateDir, {
+          action: "extensions.policy.set",
+          tier: 2,
+          remote,
+          sourceDeviceId,
+          target: input.remoteWritePolicy,
+          outcome: "denied",
+          reason: "direct_required",
+        });
+        throw contextError(403, "direct_required");
+      }
+      if (remote) {
+        const verified = typeof this.verifyTrustedPeer === "function"
+          ? await this.verifyTrustedPeer(sourceDeviceId)
+          : false;
+        if (!verified) {
+          appendControlAudit(this.stateDir, {
+            action: "extensions.policy.set",
+            tier: 2,
+            remote,
+            sourceDeviceId,
+            target: input.remoteWritePolicy,
+            outcome: "denied",
+            reason: "verified_device_required",
+          });
+          throw contextError(403, "verified_device_required");
+        }
+      }
+      const nextPolicy = writeRemoteWritePolicy(this.stateDir, input.remoteWritePolicy);
+      appendControlAudit(this.stateDir, {
+        action: "extensions.policy.set",
+        tier: 2,
+        remote,
+        sourceDeviceId,
+        target: nextPolicy,
+        outcome: "ok",
+      });
+      return { remoteWritePolicy: nextPolicy };
+    }
     const paths = await this.paths(input.workspacePath);
     if (action === "inventory") return this.inventory(paths);
-    if (action === "rules.get") return accessRule(action, paths, input, { remote });
+    if (action === "rules.get") return accessRule(action, paths, input);
     if (action === "rules.set" || action === "rules.link") {
-      return this.mutation(() => accessRule(action, paths, input, { remote }));
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 1,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: `extensions.${action}`,
+        target: input.path || paths.workspace || null,
+      });
+      return this.mutation(() => accessRule(action, paths, input));
+    }
+    if (action === "skills.inspect") {
+      return this.skills.inspect(paths, input, { remote });
+    }
+    if (action === "skills.read") {
+      return this.skills.read(paths, input);
+    }
+    if (action === "skills.check") {
+      return this.skills.checkUpdates(paths, input);
+    }
+    if (action === "skills.update") {
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 1,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: "extensions.skills.update",
+        target: input.id || null,
+      });
+      return this.mutation(async () => {
+        await this.skills.update(paths, input);
+        appendControlAudit(this.stateDir, {
+          action: "extensions.skills.update",
+          tier: 1,
+          remote,
+          sourceDeviceId,
+          target: input.id || null,
+          outcome: "ok",
+        });
+        return this.inventory(paths);
+      });
     }
     if (["skills.install", "skills.target", "skills.delete"].includes(action)) {
+      const tier = action === "skills.install" ? 2 : 1;
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: `extensions.${action}`,
+        target: input.name || input.id || input.source || null,
+      });
       return this.mutation(async () => {
         await this.skills.change(action, paths, input, { remote });
+        if (tier >= 2 || action === "skills.delete") {
+          appendControlAudit(this.stateDir, {
+            action: `extensions.${action}`,
+            tier,
+            remote,
+            sourceDeviceId,
+            target: input.name || input.id || input.source || null,
+            outcome: "ok",
+          });
+        }
+        return this.inventory(paths);
+      });
+    }
+    if (action === "hooks.test") {
+      const hasSavedId = typeof input.id === "string" && input.id.trim().length > 0;
+      const tier = hasSavedId ? 1 : 2;
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: "extensions.hooks.test",
+        target: hasSavedId ? input.id.trim() : `draft:${input.handlerType || input.type || "command"}`,
+      });
+      const result = await this.hooks.test(paths, input);
+      if (tier >= 2) {
+        appendControlAudit(this.stateDir, {
+          action: "extensions.hooks.test",
+          tier,
+          remote,
+          sourceDeviceId,
+          target: `draft:${input.handlerType || input.type || "command"}`,
+          outcome: result?.ok ? "ok" : "error",
+        });
+      }
+      return result;
+    }
+    if (action === "hooks.upsert") {
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 2,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: "extensions.hooks.upsert",
+        target: `${input.harness || ""}:${input.event || ""}`,
+      });
+      return this.mutation(() => {
+        this.hooks.upsert(paths, input);
+        appendControlAudit(this.stateDir, {
+          action: "extensions.hooks.upsert",
+          tier: 2,
+          remote,
+          sourceDeviceId,
+          target: `${input.harness || ""}:${input.event || ""}`,
+          outcome: "ok",
+        });
         return this.inventory(paths);
       });
     }
     if (action === "hooks.target" || action === "hooks.delete") {
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 1,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: `extensions.${action}`,
+        target: input.id || null,
+      });
       return this.mutation(() => {
-        this.hooks.change(action, paths, input, { remote });
+        this.hooks.change(action, paths, input);
+        if (action === "hooks.delete") {
+          appendControlAudit(this.stateDir, {
+            action: "extensions.hooks.delete",
+            tier: 1,
+            remote,
+            sourceDeviceId,
+            target: input.id || null,
+            outcome: "ok",
+          });
+        }
         return this.inventory(paths);
       });
     }
@@ -265,9 +471,41 @@ export class ExtensionService {
       const result = await this.probe(config, { cwd: scope === "project" ? paths.workspace : dirname(adapter.configPath(scope, paths)) });
       const key = JSON.stringify([paths.workspace, scope, name]);
       this.probes.delete(key);
-      this.probes.set(key, { toolCount: result.toolCount, estimatedTokens: result.estimatedTokens });
+      this.probes.set(key, {
+        toolCount: result.toolCount,
+        estimatedTokens: result.estimatedTokens,
+        lastProbe: {
+          ok: Boolean(result.ok),
+          latencyMs: result.latencyMs ?? null,
+          checkedAt: new Date().toISOString(),
+          errorCode: result.errorCode ?? null,
+          errorDetail: result.errorDetail ?? null,
+          stderrTail: result.stderrTail ?? null,
+        },
+      });
       if (this.probes.size > 128) this.probes.delete(this.probes.keys().next().value);
       return result;
+    }
+    if (action === "mcp.upsert") {
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 2,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: "extensions.mcp.upsert",
+        target: name,
+      });
+    } else if (action === "mcp.target" || action === "mcp.delete") {
+      await assertRemoteWriteAllowed({
+        stateDir: this.stateDir,
+        tier: 1,
+        remote,
+        sourceDeviceId,
+        verifyTrustedPeer: this.verifyTrustedPeer,
+        action: `extensions.${action}`,
+        target: name,
+      });
     }
     return this.mutation(() => {
       const group = this.mcpState(paths).find((row) => row.name === name && row.scope === scope);
@@ -276,9 +514,12 @@ export class ExtensionService {
       }
       const archiveKey = (harness) => JSON.stringify([scope, scope === "project" ? paths.workspace : "", name, harness]);
       if (action === "mcp.upsert") {
-        if (remote) throw contextError(403, "direct_required");
         const definition = inputSchema.safeParse(input.definition);
         if (!definition.success) throw contextError(400, "invalid_mcp_definition");
+        const envPatch = input.envPatch != null ? patchSchema.safeParse(input.envPatch) : null;
+        if (envPatch && !envPatch.success) throw contextError(400, "invalid_mcp_definition");
+        const headersPatch = input.headersPatch != null ? patchSchema.safeParse(input.headersPatch) : null;
+        if (headersPatch && !headersPatch.success) throw contextError(400, "invalid_mcp_definition");
         const targets = targetNames(input.targets);
         if (group && !input.revision && targets.some((harness) => group.rows.has(harness))) {
           throw contextError(409, "extensions_conflict");
@@ -291,6 +532,12 @@ export class ExtensionService {
           if (definition.data.url) merged.command = null;
           if (input.keepUrl === true && previous && keep.url) merged.url = keep.url;
           if (input.keepArgs === true && previous) merged.args = keep.args;
+          if (envPatch) {
+            merged.env = applyCredentialPatch(keep.env, envPatch.data);
+          }
+          if (headersPatch) {
+            merged.headers = applyCredentialPatch(keep.headers, headersPatch.data);
+          }
 
           return [harness, adapted(merged, harness)];
         });
@@ -298,6 +545,14 @@ export class ExtensionService {
         this.updateMcpTargets(targets, scope, paths, (harness, adapter) => {
           adapter.write(scope, paths, name, byHarness.get(harness));
           this.store.update("mcp", archiveKey(harness), null);
+        });
+        appendControlAudit(this.stateDir, {
+          action: "extensions.mcp.upsert",
+          tier: 2,
+          remote,
+          sourceDeviceId,
+          target: name,
+          outcome: "ok",
         });
       } else if (action === "mcp.target") {
         const [harness] = targetNames([input.harness]);
@@ -326,11 +581,18 @@ export class ExtensionService {
           this.store.update("mcp", archiveKey(harness), null);
         }
       } else if (action === "mcp.delete") {
-        if (remote) throw contextError(403, "direct_required");
         const targets = targetNames(input.targets).filter((harness) => group?.rows.has(harness));
         this.updateMcpTargets(targets, scope, paths, (harness, adapter) => {
           adapter.write(scope, paths, name, null);
           this.store.update("mcp", archiveKey(harness), null);
+        });
+        appendControlAudit(this.stateDir, {
+          action: "extensions.mcp.delete",
+          tier: 1,
+          remote,
+          sourceDeviceId,
+          target: name,
+          outcome: "ok",
         });
       } else {
         throw contextError(404, "unsupported");
@@ -346,15 +608,35 @@ export function extensionHttpAction(method, pathname) {
   if (!pathname.startsWith(base)) return null;
   const path = pathname.slice(base.length);
   if (method === "GET" && path === "inventory") return { action: "inventory" };
+  if (method === "PUT" && path === "policy") return { action: "policy.set" };
   if (method === "POST" && path === "mcp") return { action: "mcp.upsert" };
   if (path === "rules/content" && ["GET", "PUT"].includes(method)) {
     return { action: method === "GET" ? "rules.get" : "rules.set" };
   }
   if (path === "rules/link" && method === "POST") return { action: "rules.link" };
+  if (path === "skills/inspect" && method === "POST") return { action: "skills.inspect" };
+  if (path === "skills/check" && method === "POST") return { action: "skills.check" };
   if (path === "skills/install" && method === "POST") return { action: "skills.install" };
+  const skillContent = /^skills\/([^/]+)\/content$/.exec(path);
+  if (skillContent && method === "GET") {
+    return { action: "skills.read", id: decodeURIComponent(skillContent[1]) };
+  }
+  const skillUpdate = /^skills\/([^/]+)\/update$/.exec(path);
+  if (skillUpdate && method === "POST") {
+    return { action: "skills.update", id: decodeURIComponent(skillUpdate[1]) };
+  }
+  if (path === "hooks" && method === "POST") return { action: "hooks.upsert" };
+  if (path === "hooks/test" && method === "POST") return { action: "hooks.test" };
+  const hookTest = /^hooks\/([^/]+)\/test$/.exec(path);
+  if (hookTest && method === "POST") {
+    return { action: "hooks.test", id: decodeURIComponent(hookTest[1]) };
+  }
   const hook = /^hooks\/([^/]+)$/.exec(path);
-  if (hook && ["PATCH", "DELETE"].includes(method)) {
-    return { action: method === "PATCH" ? "hooks.target" : "hooks.delete", id: hook[1] };
+  if (hook && ["PUT", "PATCH", "DELETE"].includes(method)) {
+    return {
+      action: method === "PUT" ? "hooks.upsert" : method === "PATCH" ? "hooks.target" : "hooks.delete",
+      id: decodeURIComponent(hook[1]),
+    };
   }
   const skill = /^skills\/([^/]+)$/.exec(path);
   if (skill && ["PATCH", "DELETE"].includes(method)) {

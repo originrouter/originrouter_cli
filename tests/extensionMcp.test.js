@@ -75,8 +75,10 @@ test("native soft disable preserves secrets, supports cross-Harness sync, and ma
     assert.deepEqual({ ...parse(await readFile(join(home, ".codex", "config.toml"), "utf8")).mcp_servers.sample.env }, original.env);
     await execute("mcp.target", { harness: "claude", enabled: true, revision: mcp[0].revision });
     assert.deepEqual(JSON.parse(await readFile(claude, "utf8")).mcpServers.sample, original);
+    await service.handle("policy.set", { remoteWritePolicy: "direct_only" }, { remote: false });
     await assert.rejects(execute("mcp.upsert", { targets: ["claude"], definition: original }, { remote: true }),
       { code: "direct_required" });
+    await service.handle("policy.set", { remoteWritePolicy: "e2ee_trusted" }, { remote: false });
     await assert.rejects(service.handle("mcp.delete", { name: "originrouter_device", targets: ["claude"] }), { statusCode: 403 });
     await assert.rejects(execute("mcp.target", { harness: "codex", enabled: false, revision: "stale" }), { statusCode: 409 });
     assert.ok(await readFile(`${claude}.bak`, "utf8"));

@@ -1,7 +1,14 @@
 import { CODEX_MAIN_ALIAS } from "../config/routes.js";
+import { normalizeModelContextWindow } from "../config/providerModels.js";
 import { effortLevelsForModel } from "./agentEffort.js";
 import { codexAstraPersistentModelMessages } from "./codexAstraPersistentModelMessages.js";
-import { buildEffortCatalogue, knownEffortLevels, readerEffortLevels } from "./modelEffortCatalog.js";
+import {
+  buildEffortCatalogue,
+  knownContextWindow,
+  knownEffortLevels,
+  readerEffortLevels,
+  resolveModelContextWindow,
+} from "./modelEffortCatalog.js";
 
 // The levels Codex is told a model has.
 //
@@ -33,12 +40,20 @@ export function codexModelInfo(model, levels = [], defaults = {}, {
   if (!slug) return null;
   const supported = Array.isArray(levels) ? levels : [];
   const persistentBudget = supported.includes("persistent") ? defaults.persistentTurnBudget : null;
+  const contextWindow = normalizeModelContextWindow(
+    defaults?.contextWindow
+      ?? model?.contextWindow
+      ?? model?.extra_properties?.context_window
+      ?? model?.context_window,
+    { strict: false },
+  );
   return {
     slug,
     display_name: typeof model.name === "string" && model.name.trim()
       ? model.name.trim()
       : slug,
     base_instructions: "",
+    ...(contextWindow != null ? { context_window: contextWindow } : {}),
     supported_reasoning_levels: supported.map((effort) => ({
       effort,
       description: CODEX_EFFORT_DESCRIPTIONS[effort] || "",
@@ -70,13 +85,36 @@ export function codexModelInfo(model, levels = [], defaults = {}, {
 export function buildCodexCatalogPayload({ upstreamModels = [], catalogue = null, aliasEntries = [] } = {}) {
   const models = [];
   const aliasSlugs = new Set();
+  const upstreamById = new Map();
+  for (const model of upstreamModels) {
+    const id = String(model?.id || "").trim();
+    if (!id) continue;
+    upstreamById.set(id, model);
+    if (!upstreamById.has(id.toLowerCase())) upstreamById.set(id.toLowerCase(), model);
+  }
   for (const alias of aliasEntries) {
     const slug = String(alias?.slug || "").trim();
     if (!slug || aliasSlugs.has(slug)) continue;
     aliasSlugs.add(slug);
     const concrete = alias.resolveModel?.() || null;
     const info = catalogue?.levelsFor(concrete);
-    models.push(codexModelInfo({ id: slug, name: slug }, info?.levels, info ?? undefined, {
+    const upstreamMatch = concrete
+      ? (upstreamById.get(concrete) ?? upstreamById.get(String(concrete).toLowerCase()) ?? null)
+      : null;
+    const contextWindow = info?.contextWindow
+      ?? normalizeModelContextWindow(
+        upstreamMatch?.contextWindow
+          ?? upstreamMatch?.extra_properties?.context_window
+          ?? upstreamMatch?.context_window,
+        { strict: false },
+      )
+      ?? catalogue?.contextWindowFor?.(concrete)
+      ?? knownContextWindow(concrete);
+    const defaults = {
+      ...(info || {}),
+      ...(contextWindow != null ? { contextWindow } : {}),
+    };
+    models.push(codexModelInfo({ id: slug, name: slug }, info?.levels, defaults, {
       concreteModelId: concrete,
     }));
   }
@@ -84,7 +122,20 @@ export function buildCodexCatalogPayload({ upstreamModels = [], catalogue = null
   for (const model of upstreamModels) {
     if (aliasSlugs.has(String(model?.id || "").trim())) continue;
     const info = catalogue?.levelsFor(model?.id);
-    const entry = codexModelInfo(model, info?.levels, info ?? undefined, visibility);
+    const contextWindow = info?.contextWindow
+      ?? normalizeModelContextWindow(
+        model?.contextWindow
+          ?? model?.extra_properties?.context_window
+          ?? model?.context_window,
+        { strict: false },
+      )
+      ?? catalogue?.contextWindowFor?.(model?.id)
+      ?? knownContextWindow(model?.id);
+    const defaults = {
+      ...(info || {}),
+      ...(contextWindow != null ? { contextWindow } : {}),
+    };
+    const entry = codexModelInfo(model, info?.levels, defaults, visibility);
     if (entry) models.push(entry);
   }
   return { models };
@@ -100,8 +151,19 @@ export function codexEffortLevelsForConfig(config, modelId, providerName, fallba
 export function buildRoutedCodexCatalog(config, target, launchAliases = []) {
   const model = target?.model;
   const levels = codexEffortLevelsForConfig(config, model, target?.provider);
+  const contextWindow = resolveModelContextWindow({
+    config,
+    modelId: model,
+    providerName: target?.provider,
+  });
   const catalogue = model
-    ? buildEffortCatalogue({ models: [{ id: model, effortLevels: levels }] })
+    ? buildEffortCatalogue({
+        models: [{
+          id: model,
+          effortLevels: levels,
+          ...(contextWindow != null ? { contextWindow } : {}),
+        }],
+      })
     : null;
   return buildCodexCatalogPayload({
     catalogue,

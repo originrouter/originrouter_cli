@@ -1,5 +1,5 @@
 import { deviceMaintenanceOperations } from "../runtime/deviceMaintenance.js";
-import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
+import { extensionBridgeTypes, providerBridgeTypes } from "../extensions/bridgeTypes.js";
 import { buildSessionContextManifest } from "../context/sessionContextManifest.js";
 import { readContextFile, sessionContextErrorReason } from "../context/staticScanner.js";
 import { agyPromptContent } from "../adapters/agy/acpContent.js";
@@ -100,15 +100,48 @@ export class ExternalAgentRelayRouter {
           typeof payload.requestId !== "string" || !payload.requestId) return true;
       const result = { requestId: payload.requestId, ok: false };
       try {
+        if (payload.__originrouterTeamGrant) {
+          throw Object.assign(new Error(), { code: "extensions_owner_only", statusCode: 403 });
+        }
         if (!this.extensionService) throw Object.assign(new Error(), { code: "unsupported", statusCode: 404 });
         const { type, ...input } = payload;
-        result.data = await this.extensionService.handle(type.slice("local_control.extensions.".length), input, { remote: true });
+        result.data = await this.extensionService.handle(
+          type.slice("local_control.extensions.".length),
+          input,
+          { remote: true, sourceDeviceId: payload.__originrouterSourceDeviceId },
+        );
         result.ok = true;
       } catch (error) {
         result.error = error.statusCode ? error.code : "extension_operation_failed";
         result.reason = result.error;
       }
       await reply("local_control.extensions.result", result);
+      return true;
+    }
+
+    if (providerBridgeTypes.includes(payload.type) && !payload.type.endsWith(".result")) {
+      if (!payload.__originrouterE2eeSessionId || !payload.__originrouterSourceDeviceId ||
+          typeof payload.requestId !== "string" || !payload.requestId) return true;
+      const result = { requestId: payload.requestId, ok: false };
+      try {
+        if (payload.__originrouterTeamGrant) {
+          throw Object.assign(new Error(), { code: "providers_owner_only", statusCode: 403 });
+        }
+        if (!this.providerRelayService) {
+          throw Object.assign(new Error(), { code: "unsupported", statusCode: 404 });
+        }
+        const { type, ...input } = payload;
+        result.data = await this.providerRelayService.handle(
+          type.slice("local_control.providers.".length),
+          input,
+          { remote: true, sourceDeviceId: payload.__originrouterSourceDeviceId },
+        );
+        result.ok = true;
+      } catch (error) {
+        result.error = error.code || "provider_operation_failed";
+        result.reason = error.message || result.error;
+      }
+      await reply("local_control.providers.result", result);
       return true;
     }
 

@@ -72,6 +72,10 @@ import {
   agentSessionLifecycleSnapshotFromConfig,
   setAgentSessionLifecycle,
 } from "../runtime/agentSessionLifecycle.js";
+import {
+  claudeRuntimeSnapshotFromConfig,
+  setClaudeRuntime,
+} from "../runtime/agentClaudeRuntime.js";
 import { ExternalAgentRegistry } from "./externalAgentRegistry.js";
 import { agyPromptContent } from '../adapters/agy/acpContent.js';
 import { LocalAuditStore } from "../persistence/localAuditStore.js";
@@ -1004,6 +1008,30 @@ async function dispatch(ctx, req, res) {
         }
       }
       return sendError(res, 405, `method ${req.method} not allowed on /agent/lifecycle`);
+    }
+    if (pathname === "/agent/claude-runtime") {
+      if (req.method === "GET") {
+        return sendOk(res, {
+          claudeRuntime: claudeRuntimeSnapshotFromConfig(readConfig()),
+        });
+      }
+      if (req.method === "PUT") {
+        const body = await readJsonBody(req).catch((err) => ({ __error: err.message }));
+        if (body.__error) return sendError(res, 400, body.__error);
+        try {
+          const next = setClaudeRuntime(readConfig(), body);
+          writeConfig(next);
+          await ctx.sessionManager?.onLocalControlChanged?.();
+          return sendOk(res, {
+            claudeRuntime: claudeRuntimeSnapshotFromConfig(next),
+          });
+        } catch (error) {
+          return sendError(res, 400, error.message || "invalid claude runtime settings", {
+            reason: String(error.code || "invalid_claude_runtime").toLowerCase(),
+          });
+        }
+      }
+      return sendError(res, 405, `method ${req.method} not allowed on /agent/claude-runtime`);
     }
     if (pathname === "/agent-budgets") {
       if (req.method === "GET") {

@@ -16,14 +16,22 @@
 // This is the same list the App reads, so the device and the App look at one
 // list — the list the requests are answered out of.
 
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
 import { accessTokenFor, OAUTH_RESOURCES } from "./authContract.js";
 import { ensureFreshAccessToken } from "./oauthTokenRefresher.js";
 import { effortLevelsFromMetadata } from "./agentEffort.js";
+import { normalizeModelContextWindow } from "../config/providerModels.js";
 import { DEFAULT_ORIGINROUTER_BASE_URL } from "../config/providerRoutes.js";
+import { activeAccountStateDir } from "../persistence/accounts.js";
+import { atomicWriteFileSync } from "../utils/atomicFile.js";
 
 // The catalogue is asked for a couple of times a session at most, and a
 // catalogue that cannot be reached must not hold a session up.
 const REQUEST_TIMEOUT_MS = 10_000;
+export const CODING_MODEL_CATALOGUE_CACHE_TTL_MS = 10 * 60 * 1000;
+const CODING_MODEL_CATALOGUE_CACHE_FILE = "coding-model-catalogue-cache.json";
 
 function trimBaseUrl(value) {
   return String(value || "").replace(/\/+$/, "");
@@ -136,17 +144,102 @@ export async function fetchCodingModelCatalogue({
         }
       : null;
     const promotion = parsePromotion(extra.promotion);
+    const contextWindow = normalizeModelContextWindow(
+      extra.context_window ?? entry?.context_window,
+      { strict: false },
+    );
+    const rawMaxTokens = extra.max_tokens ?? entry?.max_tokens;
+    const maxOutputTokens = Number.isInteger(rawMaxTokens) && rawMaxTokens > 0
+      ? rawMaxTokens
+      : null;
     models.push({
       id,
       name: nonEmptyString(entry?.name) || id,
       origin: nonEmptyString(extra.origin_name) || originKey || "OriginRouter",
       originKey,
       effortLevels: effortLevelsFromMetadata(extra),
+      ...(contextWindow != null ? { contextWindow } : {}),
+      ...(maxOutputTokens != null ? { maxOutputTokens } : {}),
       ...(persistentTurnBudget ? { persistentTurnBudget } : {}),
       ...(promotion ? { promotion } : {}),
     });
   }
   return models;
+}
+
+export function codingModelCatalogueCachePath(stateDir) {
+  if (!stateDir) return null;
+  return join(activeAccountStateDir(stateDir), CODING_MODEL_CATALOGUE_CACHE_FILE);
+}
+
+export function readCodingModelCatalogueCache(stateDir) {
+  const path = codingModelCatalogueCachePath(stateDir);
+  if (!path || !existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    if (
+      !parsed
+      || typeof parsed !== "object"
+      || !Array.isArray(parsed.models)
+      || typeof parsed.fetchedAt !== "number"
+    ) {
+      return null;
+    }
+    return {
+      fetchedAt: parsed.fetchedAt,
+      models: parsed.models,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCodingModelCatalogueCache(stateDir, models, { now = Date.now() } = {}) {
+  const path = codingModelCatalogueCachePath(stateDir);
+  if (!path || !Array.isArray(models)) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(
+      path,
+      `${JSON.stringify({ version: 1, fetchedAt: now, models })}\n`,
+      { mode: 0o600 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadCodingModelCatalogueWithCache({
+  stateDir,
+  fetchFn = globalThis.fetch,
+  env = process.env,
+  ensureFreshAccessTokenFn = ensureFreshAccessToken,
+  ttlMs = CODING_MODEL_CATALOGUE_CACHE_TTL_MS,
+  useCache = fetchFn === globalThis.fetch,
+  now = () => Date.now(),
+} = {}) {
+  const cached = useCache ? readCodingModelCatalogueCache(stateDir) : null;
+  if (cached && now() - cached.fetchedAt <= ttlMs) {
+    return cached.models;
+  }
+  try {
+    const models = await fetchCodingModelCatalogue({
+      stateDir,
+      fetchFn,
+      env,
+      ensureFreshAccessTokenFn,
+    });
+    if (useCache) {
+      writeCodingModelCatalogueCache(stateDir, models, { now: now() });
+    }
+    return models;
+  } catch (error) {
+    if (cached?.models?.length) {
+      return cached.models;
+    }
+    throw error;
+  }
 }
 
 /// The promotion a catalogue entry carries, or null.

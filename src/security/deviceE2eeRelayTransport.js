@@ -1,5 +1,5 @@
 import { deviceMaintenanceTypes } from "../runtime/deviceMaintenance.js";
-import { extensionBridgeTypes } from "../extensions/bridgeTypes.js";
+import { extensionBridgeTypes, providerBridgeTypes } from "../extensions/bridgeTypes.js";
 import { rewindBridgeTypes } from "../rewind/rewindBridgeTypes.js";
 import { teamBridgeTypes } from "../team/teamBridgeTypes.js";
 
@@ -50,6 +50,7 @@ const WORKSPACE_REPLIES = new Map([
 
 export const PROTECTED_DEVICE_MESSAGE_TYPES = new Set([
   ...extensionBridgeTypes,
+  ...providerBridgeTypes,
   ...rewindBridgeTypes,
   ...deviceMaintenanceTypes,
   ...teamBridgeTypes,
