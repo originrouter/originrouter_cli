@@ -102,10 +102,17 @@ try {
 
   const npmRoot = join(root, "global", "node_modules", "@originrouter", "cli");
   mkdirSync(npmRoot, { recursive: true });
-  const npmContext = detectInstallContext({
-    packageRoot: npmRoot,
-    entryPath: join(npmRoot, "bin", "originrouter.js"),
-  });
+  // Keep this shared fixture on the non-staged global npm path on both POSIX and
+  // Windows (win32 treats any parent of node_modules as a valid npm_prefix, while
+  // POSIX requires .../lib/node_modules). Staged npm updates are tested below with
+  // posixCtx and in tests/npmStagedUpdate.test.js.
+  const npmContext = {
+    ...detectInstallContext({
+      packageRoot: npmRoot,
+      entryPath: join(npmRoot, "bin", "originrouter.js"),
+    }),
+    npm_prefix: null,
+  };
   assert.equal(npmContext.method, "npm");
   assert.deepEqual(npmContext.args, ["install", "--global", "@originrouter/cli@latest"]);
 
