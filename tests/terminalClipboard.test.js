@@ -10,13 +10,21 @@ function fakeSpawn(behaviour) {
   const spawnFn = (cmd, args) => {
     const child = new EventEmitter();
     child.stdin = new EventEmitter();
+    let hold = null;
     child.killed = false;
-    child.kill = () => { child.killed = true; };
+    child.kill = () => {
+      child.killed = true;
+      if (hold) {
+        clearInterval(hold);
+        hold = null;
+      }
+    };
     child.stdin.end = () => {
       const mode = behaviour(cmd);
       if (mode === "ok") setImmediate(() => child.emit("close", 0));
       if (mode === "missing") setImmediate(() => child.emit("error", Object.assign(new Error("ENOENT"), { code: "ENOENT" })));
       if (mode === "epipe") setImmediate(() => child.stdin.emit("error", Object.assign(new Error("EPIPE"), { code: "EPIPE" })));
+      if (mode === "hang") hold = setInterval(() => {}, 1000);
     };
     spawned.push({ cmd, args, child });
     return child;
