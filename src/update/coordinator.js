@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { readApiToken } from "../persistence/authToken.js";
 import { DEFAULT_BIND_ADDRESS } from "../local/localApi.js";
 import { loopbackDialHost } from "../local/localApiHttp.js";
@@ -12,7 +12,7 @@ import { verifyPackageIntegrity } from "../utils/installIntegrity.js";
 import { spawnCommand } from "../utils/spawn.js";
 import { inheritSystemProxyEnv } from "../utils/systemProxy.js";
 import { VERSION } from "../constants.js";
-import { cachedUpdateStatus, checkForUpdate } from "./checker.js";
+import { buildUpdateStatus, cachedUpdateStatus, checkForUpdate } from "./checker.js";
 import { detectInstallContext, readInstalledVersion } from "./installContext.js";
 import {
   cleanupStaleStagingDirs,
@@ -25,9 +25,20 @@ import {
   readActiveManagedState,
   readActiveManagedVersion,
   removeDirBestEffort,
+  resolveActiveSlotPackageRoot,
   switchManagedSlot,
   verifyStagedSlot,
 } from "./managedSlots.js";
+import {
+  NPM_UPDATE_LOCK,
+  canUseStagedNpmUpdate,
+  cleanupStaleNpmUpdateDirs,
+  createNpmStagingDir,
+  resolveNpmStagePaths,
+  restoreNpmRetiredInstall,
+  swapStagedNpmInstall,
+  verifyStagedNpmPackage,
+} from "./npmStaging.js";
 import { updateChannelFromConfig, updateModeFromConfig } from "./settings.js";
 import { compareSemver, parseSemver } from "./semver.js";
 import {
@@ -70,14 +81,14 @@ export function isTransientInstallError(error) {
 export async function runInstallerWithRetry(command, args, options = {}) {
   const maxRetries = Number.isInteger(options.maxRetries) ? Math.max(0, options.maxRetries) : 2;
   const retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(0, options.retryDelayMs) : 3_000;
-  const sleepFn = options.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  let lastError;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
       return await runInstaller(command, args, options);
     } catch (error) {
-      lastError = error;
-      if (attempt >= maxRetries || !isTransientInstallError(error)) {
+      if (error?.interrupt_deferred && !error.keep_update_lock) {
+        throw makeInterruptedError("SIGINT", options);
+      }
+      if (attempt >= maxRetries || error?.keep_update_lock || !isTransientInstallError(error)) {
         throw error;
       }
       const waitMs = retryDelayMs * (attempt + 1);
@@ -85,10 +96,40 @@ export async function runInstallerWithRetry(command, args, options = {}) {
         options.progressStream ?? process.stderr,
         `Network error during install (${error.code || "transient"}); retrying (${attempt + 1}/${maxRetries}) in ${Math.max(1, Math.round(waitMs / 1000))}s...\n`,
       );
-      if (waitMs > 0) await sleepFn(waitMs);
+      if (waitMs > 0) await interruptibleSleep(waitMs, options);
     }
   }
-  throw lastError;
+}
+
+function interruptibleSleep(ms, { signalTarget = process, sleepFn, ...options }) {
+  return new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signalTarget?.off?.("SIGINT", onInt);
+      signalTarget?.off?.("SIGTERM", onTerm);
+      signalTarget?.off?.("SIGHUP", onHup);
+    };
+    const cancel = (signal) => {
+      cleanup();
+      reject(makeInterruptedError(signal, options));
+    };
+    const onInt = () => cancel("SIGINT");
+    const onTerm = () => cancel("SIGTERM");
+    const onHup = () => cancel("SIGHUP");
+    signalTarget?.on?.("SIGINT", onInt);
+    signalTarget?.on?.("SIGTERM", onTerm);
+    if (process.platform !== "win32") signalTarget?.on?.("SIGHUP", onHup);
+    const done = () => { cleanup(); resolve(); };
+    if (!sleepFn) {
+      timer = setTimeout(done, ms);
+    } else {
+      Promise.resolve().then(() => sleepFn(ms)).then(done, (error) => {
+        cleanup();
+        reject(error);
+      });
+    }
+  });
 }
 
 export function resolveInstallerTimeoutMs(env = process.env) {
@@ -358,6 +399,8 @@ export async function forceStopUpdateActivity({
   stopTimeoutMs = 5_000,
   pollIntervalMs = 200,
   requestTimeoutMs = 3_000,
+  abortSignal,
+  continueStopping = () => true,
 } = {}) {
   const empty = {
     stopped_agents: [],
@@ -386,10 +429,11 @@ export async function forceStopUpdateActivity({
   if (!details) return empty;
 
   const withTimeout = async (fn) => {
+    abortSignal?.throwIfAborted();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
-      return await fn(controller.signal);
+      return await fn(abortSignal ? AbortSignal.any([abortSignal, controller.signal]) : controller.signal);
     } finally {
       clearTimeout(timer);
     }
@@ -397,6 +441,8 @@ export async function forceStopUpdateActivity({
 
   const stoppedAgents = [];
   for (const rawAgent of details.managed_agents || []) {
+    abortSignal?.throwIfAborted();
+    if (!continueStopping()) break;
     if (!rawAgent.session_id) continue;
     let enriched = { ...rawAgent };
     // Enrich missing metadata from the local catalog endpoint (covers older
@@ -457,6 +503,8 @@ export async function forceStopUpdateActivity({
 
   const stoppedSessions = [];
   for (const session of details.sessions || []) {
+    abortSignal?.throwIfAborted();
+    if (!continueStopping()) break;
     if (!session.session_id) continue;
     try {
       await withTimeout((signal) => localApiPostJson(
@@ -478,6 +526,8 @@ export async function forceStopUpdateActivity({
 
   const pausedCollaborations = [];
   for (const run of details.collaborations || []) {
+    abortSignal?.throwIfAborted();
+    if (!continueStopping()) break;
     if (!run.run_id) continue;
     try {
       await withTimeout((signal) => localApiPostJson(
@@ -497,7 +547,8 @@ export async function forceStopUpdateActivity({
       `Stopping ${targetIds.size} active Agent session${targetIds.size === 1 ? "" : "s"} before updating…\n`,
     );
     const deadline = Date.now() + Math.max(0, stopTimeoutMs);
-    while (remainingIds.size > 0 && Date.now() < deadline) {
+    while (remainingIds.size > 0 && Date.now() < deadline && continueStopping()) {
+      abortSignal?.throwIfAborted();
       if (pollIntervalMs > 0) await sleepFn(pollIntervalMs);
       try {
         const snapshot = await withTimeout((signal) => localApiJson(
@@ -514,8 +565,11 @@ export async function forceStopUpdateActivity({
         break;
       }
     }
-    if (remainingIds.size > 0) {
+    if (remainingIds.size > 0 && continueStopping()) {
+      abortSignal?.throwIfAborted();
       for (const agent of stoppedAgents) {
+        abortSignal?.throwIfAborted();
+        if (!continueStopping()) break;
         if (!remainingIds.has(agent.session_id)) continue;
         const pid = Number(agent.pid);
         if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
@@ -524,6 +578,8 @@ export async function forceStopUpdateActivity({
       }
       if (pollIntervalMs > 0) await sleepFn(Math.min(1_500, Math.max(pollIntervalMs, 500)));
       for (const agent of stoppedAgents) {
+        abortSignal?.throwIfAborted();
+        if (!continueStopping()) break;
         if (!remainingIds.has(agent.session_id)) continue;
         const pid = Number(agent.pid);
         if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && processIsAlive(pid)) {
@@ -560,6 +616,7 @@ export async function reopenStoppedUpdateActivity({
   requestTimeoutMs = 5_000,
   previousDaemonPid = null,
   expectNewDaemon = false,
+  abortSignal,
 } = {}) {
   const allStopped = stopped?.stopped_agents || [];
   const seenConversations = new Set();
@@ -585,10 +642,11 @@ export async function reopenStoppedUpdateActivity({
   }
 
   const withTimeout = async (fn) => {
+    abortSignal?.throwIfAborted();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
-      return await fn(controller.signal);
+      return await fn(abortSignal ? AbortSignal.any([abortSignal, controller.signal]) : controller.signal);
     } finally {
       clearTimeout(timer);
     }
@@ -604,6 +662,7 @@ export async function reopenStoppedUpdateActivity({
   );
   const deadline = Date.now() + Math.max(0, readyTimeoutMs);
   while (true) {
+    abortSignal?.throwIfAborted();
     const state = readDaemonState(stateDir);
     const token = readApiToken(stateDir);
     const currentPid = Number(state?.pid);
@@ -649,6 +708,7 @@ export async function reopenStoppedUpdateActivity({
   }
 
   for (const agent of reopenCandidates) {
+    abortSignal?.throwIfAborted();
     const sessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const hasResumeIdentity = Boolean(agent.conversation_id && agent.native_session_id);
     const nativeConfig = agent.native_config === true
@@ -709,6 +769,7 @@ export async function reopenStoppedUpdateActivity({
   }
 
   for (const run of pausedCollaborations) {
+    abortSignal?.throwIfAborted();
     try {
       await withTimeout((signal) => localApiPostJson(
         `/collaboration/local/runs/${encodeURIComponent(run.run_id)}/resume`,
@@ -831,14 +892,16 @@ function forceKillInstaller(child) {
   return signalInstaller(child, "SIGKILL");
 }
 
-function makeInterruptedError(signal, { terminationConfirmed = true, recoveryCommand = null } = {}) {
-  const hint = recoveryCommand
+function makeInterruptedError(signal, {
+  terminationConfirmed = true, recoveryCommand = null, existingIntact = false,
+} = {}) {
+  const hint = existingIntact ? " Your existing installation was not modified." : recoveryCommand
     ? ` If the CLI is incomplete, run: ${recoveryCommand}`
     : "";
   const error = new Error(`OriginRouter update was interrupted (${signal}).${hint}`);
   error.code = "UPDATE_INTERRUPTED";
   error.signal = signal;
-  error.exitCode = signal === "SIGINT" ? 130 : 143;
+  error.exitCode = signal === "SIGINT" ? 130 : signal === "SIGHUP" ? 129 : 143;
   error.termination_confirmed = terminationConfirmed;
   error.keep_update_lock = !terminationConfirmed;
   return error;
@@ -859,8 +922,14 @@ export function runInstaller(command, args, {
   signalTarget = process,
   interruptMode = "immediate",
   recoveryCommand = null,
+  existingIntact = false,
+  abortSignal = null,
 } = {}) {
   return new Promise((resolve, reject) => {
+    if (abortSignal?.aborted) {
+      reject(abortSignal.reason);
+      return;
+    }
     const child = spawnFn(command, args, {
       stdio,
       shell: false,
@@ -938,12 +1007,14 @@ export function runInstaller(command, args, {
         error.code = "UPDATE_TIMEOUT";
         error.termination_confirmed = exited;
         error.keep_update_lock = !exited;
+        error.interrupt_deferred = deferNoticeShown;
         finishReject(error);
         return;
       }
       finishReject(makeInterruptedError(signal, {
         terminationConfirmed: exited,
         recoveryCommand,
+        existingIntact,
       }));
     };
 
@@ -982,6 +1053,7 @@ export function runInstaller(command, args, {
       void terminate("interrupt", "SIGHUP");
     };
 
+    const onAbort = () => { void terminate("interrupt", abortSignal.reason?.signal || "SIGTERM"); };
     const attachSignals = () => {
       if (!signalTarget?.on) return;
       signalTarget.on("SIGINT", onSigint);
@@ -989,12 +1061,14 @@ export function runInstaller(command, args, {
       if (process.platform !== "win32") signalTarget.on("SIGHUP", onSighup);
     };
     const cleanupSignals = () => {
+      abortSignal?.removeEventListener("abort", onAbort);
       if (!signalTarget?.off) return;
       signalTarget.off("SIGINT", onSigint);
       signalTarget.off("SIGTERM", onSigterm);
       if (process.platform !== "win32") signalTarget.off("SIGHUP", onSighup);
     };
     attachSignals();
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
       void terminate("timeout", "SIGTERM");
@@ -1002,6 +1076,7 @@ export function runInstaller(command, args, {
 
     child.once("error", (error) => {
       markExited();
+      error.interrupt_deferred = deferNoticeShown;
       if (!terminating) finishReject(error);
     });
     child.once("exit", (code, signal) => {
@@ -1014,6 +1089,7 @@ export function runInstaller(command, args, {
         );
         error.code = "UPDATE_INSTALL_FAILED";
         error.install_stderr = stderrTail;
+        error.interrupt_deferred = deferNoticeShown;
         finishReject(error);
       }
     });
@@ -1027,6 +1103,9 @@ async function runInstalledServiceCommand({
   extraEnv = null,
   spawnFn = spawnCommand,
   currentPlatform = process.platform,
+  signalTarget = process,
+  abortSignal,
+  onSpawn,
 }) {
   let cliEntry = null;
   if (installContext?.method === "managed" && installContext?.managed_root) {
@@ -1046,6 +1125,9 @@ async function runInstalledServiceCommand({
   // systemd, and Windows Task Scheduler keep pointing at a version-independent path.
   await runInstaller(process.execPath, [cliEntry, "service", ...args], {
     spawnFn,
+    signalTarget,
+    abortSignal,
+    onSpawn,
     timeoutMs: 180_000,
     env: {
       ...process.env,
@@ -1093,6 +1175,7 @@ export function shouldStartServiceAfterUpdate({
 
 function waitForActiveUpdateRelease({
   stateDir,
+  filename,
   waitTimeoutMs = 5 * 60_000,
   pollIntervalMs = 500,
   progressStream = process.stderr,
@@ -1130,7 +1213,7 @@ function waitForActiveUpdateRelease({
     }
     const tick = () => {
       if (done) return;
-      if (!isUpdateLockActive(stateDir)) {
+      if (!isUpdateLockActive(stateDir, { filename })) {
         done = true;
         cleanup();
         resolve(true);
@@ -1148,6 +1231,107 @@ function waitForActiveUpdateRelease({
   });
 }
 
+async function acquireInstallLocks({
+  stateDir, scopeDir, targetVersion, phase, wait, waitTimeoutMs, pollIntervalMs, progressStream, signalTarget,
+}) {
+  const deadline = Date.now() + waitTimeoutMs;
+  let waited = false;
+  while (true) {
+    let stateLock;
+    let scopeLock;
+    try {
+      stateLock = acquireUpdateLock(stateDir, { targetVersion, phase });
+      if (scopeDir) scopeLock = acquireUpdateLock(scopeDir, { targetVersion, phase, filename: NPM_UPDATE_LOCK });
+      return { stateLock, scopeLock, waited };
+    } catch (error) {
+      stateLock?.release();
+      if (error?.code !== "UPDATE_LOCKED") throw error;
+      if (!wait) return { active: error };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || !await waitForActiveUpdateRelease({
+        stateDir: stateLock ? scopeDir : stateDir,
+        filename: stateLock ? NPM_UPDATE_LOCK : undefined,
+        waitTimeoutMs: remaining,
+        pollIntervalMs,
+        progressStream,
+        signalTarget,
+      })) throw error;
+      waited = true;
+    }
+  }
+}
+
+function protectUpdateActivation(signalTarget, progressStream) {
+  const abort = new AbortController();
+  let pending = null;
+  let swapping = false;
+  const handle = (signal) => {
+    if (pending) {
+      abort.abort(makeInterruptedError(signal));
+      return;
+    }
+    pending = signal;
+    safeWrite(progressStream, swapping
+      ? "Update is switching versions or restoring service. Waiting for it to finish safely. Press Ctrl+C again to force exit.\n"
+      : "Update interrupted before switching versions. Restoring stopped services and Agent sessions. Press Ctrl+C again to force exit.\n");
+  };
+  const onInt = () => handle("SIGINT");
+  const onTerm = () => handle("SIGTERM");
+  const onHup = () => handle("SIGHUP");
+  signalTarget?.on?.("SIGINT", onInt);
+  signalTarget?.on?.("SIGTERM", onTerm);
+  if (process.platform !== "win32") signalTarget?.on?.("SIGHUP", onHup);
+  const check = () => {
+    abort.signal.throwIfAborted();
+    if (pending && !swapping) throw makeInterruptedError(pending);
+  };
+  return {
+    check,
+    beginSwap() { check(); swapping = true; },
+    get beforeSwapSignal() { return swapping ? null : pending; },
+    get signal() { return pending; },
+    abortSignal: abort.signal,
+    async waitFor(operation) {
+      abort.signal.throwIfAborted();
+      let rejectOnAbort;
+      const cancelled = new Promise((resolve, reject) => {
+        rejectOnAbort = () => reject(abort.signal.reason);
+        abort.signal.addEventListener("abort", rejectOnAbort, { once: true });
+      });
+      try {
+        return await Promise.race([cancelled, operation()]);
+      } finally {
+        abort.signal.removeEventListener("abort", rejectOnAbort);
+      }
+    },
+    release() {
+      signalTarget?.off?.("SIGINT", onInt);
+      signalTarget?.off?.("SIGTERM", onTerm);
+      signalTarget?.off?.("SIGHUP", onHup);
+    },
+  };
+}
+
+function assertInstalledVersion(installedVersion, targetVersion, installContext) {
+  if (parseSemver(installedVersion) && compareSemver(installedVersion, targetVersion) >= 0) return;
+  const path = installContext.package_json_path || installContext.package_root;
+  throw Object.assign(new Error(`The update command completed, but ${targetVersion} could not be verified at ${path}.`),
+    { code: "UPDATE_POST_INSTALL_VERSION_MISMATCH" });
+}
+
+function npmRecoveryHint(scopeDir, prefix, currentPlatform) {
+  if (currentPlatform === "win32") {
+    const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+    const install = prefix
+      ? `npm.cmd install --global --prefix ${quote(prefix)} @originrouter/cli`
+      : "npm.cmd install --global @originrouter/cli";
+    return `In PowerShell, run: Get-ChildItem -Force -Directory -LiteralPath ${quote(scopeDir)} -Filter '.cli-*' | Remove-Item -Recurse -Force; ${install}`;
+  }
+  const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const install = prefix ? `npm install --global --prefix ${quote(prefix)} @originrouter/cli` : "npm install --global @originrouter/cli";
+  return `Run: rm -rf -- ${quote(scopeDir)}/.cli-* && ${install}`;
+}
+
 async function reconcileCompletedInstall({
   stateDir,
   config,
@@ -1157,10 +1341,14 @@ async function reconcileCompletedInstall({
   spawnFn,
   refreshServiceFn,
   serviceInstalledFn,
+  heldLock,
+  onInstallerSpawn,
+  keepLocks,
 }) {
-  let lock;
+  let lock = heldLock;
   try {
-    lock = acquireUpdateLock(stateDir, { targetVersion: VERSION, phase: "reconciling" });
+    lock ||= acquireUpdateLock(stateDir, { targetVersion: VERSION, phase: "reconciling" });
+    if (heldLock) heldLock.setPhase("reconciling");
   } catch (error) {
     if (error?.code === "UPDATE_LOCKED") {
       return { updated: false, reason: "already_current", status: checked };
@@ -1181,12 +1369,15 @@ async function reconcileCompletedInstall({
     let service_restart_error = null;
     if (serviceWasInstalled && !activity.active) {
       try {
-        await refreshServiceFn({ installContext, stateDir, start: shouldStart, spawnFn });
+        await refreshServiceFn({ installContext, stateDir, start: shouldStart, spawnFn, onSpawn: onInstallerSpawn });
         service_refreshed = true;
         service_restarted = shouldStart;
       } catch (error) {
         service_restart_error = String(error?.message || error);
-        if (error?.keep_update_lock) releaseLock = false;
+        if (error?.keep_update_lock) {
+          releaseLock = false;
+          keepLocks?.();
+        }
       }
     }
     writeUpdateState(stateDir, {
@@ -1208,7 +1399,7 @@ async function reconcileCompletedInstall({
       status: cachedUpdateStatus({ stateDir, config, installContext }),
     };
   } finally {
-    if (releaseLock) lock.release();
+    if (!heldLock && releaseLock) lock.release();
   }
 }
 
@@ -1226,16 +1417,26 @@ export async function healMissingPlatformPackages({
   onSpawn = () => {},
   progressStream = process.stderr,
   signalTarget = process,
+  existingIntact = false,
+  isolated = false,
 } = {}) {
   const initial = integrityCheckFn(packageRoot, {
     currentPlatform,
     env,
     loadNative: false,
     allowFallbackClaude: false,
+    isolated,
   });
   const targetPrefixDir = initial?.healPrefixDir || prefixDir;
   if (!initial || initial.ok || !(initial.missingPackages?.length > 0) || command !== "npm" || !targetPrefixDir) {
     return { healed: false, integrity: initial };
+  }
+  if (isolated) {
+    const inside = relative(realpathSync(packageRoot), realpathSync(targetPrefixDir));
+    if (inside === ".." || inside.startsWith(".." + sep) || isAbsolute(inside)) {
+      throw Object.assign(new Error("Cannot repair staged dependencies outside the staged CLI package."),
+        { code: "UPDATE_INTEGRITY_FAILED", integrity: initial, missingPackages: initial.missingPackages });
+    }
   }
   const healEnv = buildUpdateInstallerEnv(env, { clearNpmPrefix: true, currentPlatform });
   await runInstallerWithRetry(command, [
@@ -1259,12 +1460,14 @@ export async function healMissingPlatformPackages({
     progressStream,
     signalTarget,
     interruptMode: "immediate",
+    existingIntact,
   });
   const verified = integrityCheckFn(packageRoot, {
     currentPlatform,
     env,
     loadNative: false,
     allowFallbackClaude: false,
+    isolated,
   });
   return { healed: Boolean(verified?.ok), integrity: verified };
 }
@@ -1348,6 +1551,29 @@ async function prepareManagedSlot({
   } finally {
     removeDirBestEffort(stagingDir);
   }
+}
+
+async function prepareNpmStaging({
+  stageDir, paths, installContext, targetVersion, currentPlatform, smokeTestFn, integrityCheckFn, installer,
+}) {
+  const env = buildUpdateInstallerEnv(process.env, { clearNpmPrefix: true, currentPlatform });
+  await runInstallerWithRetry(installContext.command, [
+    "install", "--global", "--prefix", stageDir, "--no-audit", "--no-fund", "--include=optional",
+    `@originrouter/cli@${targetVersion}`,
+  ], {
+    ...installer, env, interruptMode: "immediate", existingIntact: true,
+    progressLabel: `Staging @originrouter/cli@${targetVersion} with ${installContext.command}`,
+  });
+  const packageRoot = join(stageDir, paths.stagedCliSubpath);
+  const { healed } = await healMissingPlatformPackages({
+    ...installer, env, packageRoot, prefixDir: packageRoot, command: installContext.command,
+    currentPlatform, integrityCheckFn, existingIntact: true, isolated: true,
+  });
+  const verified = verifyStagedNpmPackage(stageDir, {
+    expectedVersion: targetVersion, currentPlatform, integrityCheckFn, env,
+    smokeTestFn: currentPlatform === process.platform || smokeTestFn !== defaultSmokeTestSlot ? smokeTestFn : null,
+  });
+  return { ...verified, healed };
 }
 
 export async function stageManagedUpdate({
@@ -1618,160 +1844,237 @@ export async function installLatestVersion({
   forceStopActivityFn = forceStopUpdateActivity,
   reopenActivityFn = reopenStoppedUpdateActivity,
 } = {}) {
-  const checked = forceCheck
-    ? await checkForUpdate({ stateDir, config, fetchFn, force: true, installContext })
-    : cachedUpdateStatus({ stateDir, config, installContext });
-  const targetVersion = stagedOnly
-    ? checked.staged_version
-    : checked.update_available ? checked.latest_version : checked.effective_version;
-  if (stagedOnly && (!targetVersion || checked.state !== "ready_to_activate")) {
-    return { updated: false, reason: checked.update_in_progress ? "update_in_progress" : "staged_update_unavailable", status: checked };
-  }
-  if (automatic && checked.failed_versions.includes(targetVersion)) {
-    return { updated: false, reason: "automatic_update_disabled", status: checked };
-  }
-  let effectiveRepair = repair;
-  if (!stagedOnly && !checked.update_available && !effectiveRepair) {
-    const rawState = readUpdateState(stateDir);
-    if (rawState.last_result === "installing" && !isUpdateLockActive(stateDir)) {
-      return reconcileCompletedInstall({
-        stateDir,
-        config,
-        installContext,
-        checked,
-        fetchFn,
-        spawnFn,
-        refreshServiceFn,
-        serviceInstalledFn,
-      });
-    }
-    let integrity = null;
-    if (installContext?.package_root && existsSync(installContext.package_root)) {
-      try {
-        integrity = integrityCheckFn(installContext.package_root, {
-          currentPlatform,
-          loadNative: false,
-          allowFallbackClaude: false,
-        });
-      } catch {}
-    }
-    // Foolproof self-healing: when a user runs `originrouter update` manually
-    // and we detect missing/mismatched runtime dependencies on the current
-    // version, automatically repair them instead of asking for a second command.
-    if (
-      integrity
-      && integrity.ok === false
-      && !automatic
-      && installContext?.command
-      && installContext?.writable
-      && (integrity.missingPackages?.length > 0)
-    ) {
-      effectiveRepair = true;
-    } else {
-      return {
-        updated: false,
-        reason: "already_current",
-        status: checked,
-        ...(integrity ? {
-          integrity_ok: integrity.ok,
-          missing_packages: integrity.missingPackages || [],
-          integrity_summary: integrity.ok ? null : integrity.summary,
-        } : {}),
-      };
-    }
-  }
-  if (!installContext.command) {
-    const error = new Error(
-      "This OriginRouter CLI is running from a source checkout or unsupported installation. Update it with the tool that installed it.",
-    );
-    error.code = "UPDATE_INSTALL_METHOD_UNSUPPORTED";
-    writeUpdateState(stateDir, {
-      last_attempt_at: new Date().toISOString(),
-      last_result: "failed",
-      last_error: error.message,
-      last_failure_kind: "unsupported_install_method",
-    });
-    throw error;
-  }
-  if (automatic && !installContext.writable) {
-    return { updated: false, reason: "install_directory_not_writable", status: checked };
-  }
-  if (!installContext.writable) {
-    const error = new Error(
-      `The global ${installContext.method || "package manager"} install directory is not writable. OriginRouter will not invoke sudo; configure a user-writable global prefix, then run ${installContext.command_string || "the package-manager update command"}.`,
-    );
-    error.code = "EACCES";
-    writeUpdateState(stateDir, {
-      last_attempt_at: new Date().toISOString(),
-      last_result: "failed",
-      last_error: error.message,
-      last_failure_kind: "no_permissions",
-    });
-    throw error;
-  }
-
-  let lock;
-  let waitedForActiveUpdate = false;
-  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
-    try {
-      lock = acquireUpdateLock(stateDir, {
-        targetVersion,
-        phase: stagedOnly ? "activating" : "preflight",
-      });
-      break;
-    } catch (error) {
-      if (error?.code !== "UPDATE_LOCKED") {
-        writeUpdateState(stateDir, {
-          last_attempt_at: new Date().toISOString(),
-          last_result: "failed",
-          last_error: String(error?.message || error),
-          last_failure_kind: classifyUpdateFailure(error),
-        });
-        throw error;
-      }
-      // Never overwrite update-state.json on lock contention: another updater
-      // owns the active state transition.
-      if (!waitForLock || automatic) {
-        return {
-          updated: false,
-          reason: "update_in_progress",
-          active_update: error.lock || null,
-          status: cachedUpdateStatus({ stateDir, config, installContext }),
-        };
-      }
-      if (lockAttempt === 0) {
-        const released = await waitForActiveUpdateRelease({
-          stateDir,
-          waitTimeoutMs: lockWaitTimeoutMs,
-          pollIntervalMs: lockPollIntervalMs,
-          progressStream,
-          signalTarget,
-        });
-        if (!released) throw error;
-        waitedForActiveUpdate = true;
-        const diskVersion = readInstalledVersionFn(installContext);
-        if (parseSemver(diskVersion) && compareSemver(diskVersion, checked.latest_version) >= 0) {
-          return {
-            updated: false,
-            reason: "already_current",
-            waited_for_active_update: true,
-            installed_version: diskVersion,
-            restart_required: compareSemver(diskVersion, VERSION) > 0,
-            status: cachedUpdateStatus({ stateDir, config, installContext }),
-          };
-        }
-        continue;
-      }
-      throw error;
-    }
-  }
-
   const isManaged = installContext.method === "managed" && Boolean(installContext.managed_root);
+  const isStagedNpm = canUseStagedNpmUpdate(installContext);
+  const npmPaths = installContext.method === "npm" && resolveNpmStagePaths(installContext, currentPlatform);
+  const stagesUpdate = isManaged || isStagedNpm;
+  let lock;
+  let scopeLock;
+  let waitedForActiveUpdate = false;
   let releaseLock = true;
   let serviceStoppedBeforeInstall = false;
   let activity = { daemon_running: false, active: false, reason: null };
   let forcedStop = null;
+  let activation;
+  let obsoleteBackup;
+  let installedVersion;
+  let swappedOnDisk = false;
+  let installerStarted = false;
+  let recordFailure = false;
+  const setInstallerPid = (child) => {
+    lock.setInstallerPid(child?.pid);
+    scopeLock?.setInstallerPid(child?.pid);
+  };
+  const acquire = async (targetVersion) => {
+    const result = await acquireInstallLocks({
+      stateDir, scopeDir: npmPaths?.scopeDir, targetVersion,
+      phase: stagedOnly ? "activating" : "preflight", wait: waitForLock && !automatic,
+      waitTimeoutMs: lockWaitTimeoutMs, pollIntervalMs: lockPollIntervalMs, progressStream, signalTarget,
+    });
+    ({ stateLock: lock, scopeLock } = result);
+    waitedForActiveUpdate = result.waited;
+    return result.active;
+  };
+  const lockedResult = (error) => ({
+    updated: false, reason: "update_in_progress", active_update: error.lock || null,
+    status: cachedUpdateStatus({ stateDir, config, installContext }),
+  });
+  const entryPath = installContext.package_root
+    ? join(npmPaths?.liveCliDir || installContext.package_root, "bin", "originrouter.js") : null;
+  let entryExistedBefore = Boolean(entryPath && existsSync(entryPath));
+  let versionReadableBefore = entryExistedBefore && Boolean(parseSemver(readInstalledVersion(installContext)));
+  const entryIntact = () => {
+    if (isManaged) {
+      const root = resolveActiveSlotPackageRoot(installContext.managed_root);
+      return Boolean(root && existsSync(join(root, "bin", "originrouter.js")));
+    }
+    if (!entryExistedBefore && !isStagedNpm) return true;
+    return existsSync(entryPath) && (!(versionReadableBefore || isStagedNpm)
+      || Boolean(parseSemver(readInstalledVersionFn(installContext))));
+  };
+  const serviceCommand = async (fn, args = {}) => {
+    const builtin = [refreshInstalledService, startInstalledService, stopInstalledService].includes(fn);
+    const options = {
+      installContext, stateDir, spawnFn, currentPlatform, onSpawn: setInstallerPid, ...args,
+      ...(activation ? { signalTarget: null, abortSignal: activation.abortSignal } : {}),
+    };
+    if (!activation || builtin) return fn(options);
+    return activation.waitFor(() => fn(options));
+  };
+  const agentAction = (fn, args) => activation
+    ? activation.waitFor(() => fn({ ...args, abortSignal: activation.abortSignal })) : fn(args);
+  const deferred = (checked) => ({
+    updated: false, reason: activity.reason, activity_details: activity.details || null, status: checked,
+  });
+  const completedWhileWaiting = (checked) => {
+    if (!waitedForActiveUpdate || !parseSemver(checked.latest_version)) return null;
+    const diskVersion = readInstalledVersionFn(installContext);
+    if (!parseSemver(diskVersion) || compareSemver(diskVersion, checked.latest_version) < 0) return null;
+    return {
+      updated: false,
+      reason: "already_current",
+      waited_for_active_update: true,
+      installed_version: diskVersion,
+      restart_required: compareSemver(diskVersion, VERSION) > 0,
+      status: checked,
+    };
+  };
+  const stopAgents = async () => {
+    lock.setPhase("stopping_agents");
+    forcedStop = await agentAction(forceStopActivityFn, {
+      stateDir, fetchFn, activity, progressStream,
+      ...(activation ? { continueStopping: () => !activation.beforeSwapSignal } : {}),
+    });
+    activation?.check();
+  };
+  const stopWindowsService = async (serviceWasInstalled) => {
+    if (currentPlatform !== "win32" || !serviceWasInstalled) return;
+    lock.setPhase("stopping_service");
+    try {
+      await serviceCommand(stopServiceFn);
+      serviceStoppedBeforeInstall = true;
+    } catch (error) {
+      if (activation?.beforeSwapSignal) serviceStoppedBeforeInstall = true;
+      if (error?.code === "UPDATE_INTERRUPTED") throw error;
+      error.message = `Cannot stop the previous background service before updating: ${error.message}`;
+      error.code = "UPDATE_SERVICE_STOP_FAILED";
+      throw error;
+    }
+    activation?.check();
+  };
+  const prepareActivation = async (checked, previousState) => {
+    activation = protectUpdateActivation(signalTarget, progressStream);
+    await new Promise((resolve) => setImmediate(resolve));
+    activation.check();
+    if (automatic || force) {
+      activity = await activation.waitFor(() => inspectUpdateActivity({ stateDir, fetchFn, includeDetails: true }));
+      activation.check();
+      const stoppedByUser = automatic && isServiceStoppedByUser(stateDir);
+      if (stoppedByUser || (activity.active && !force)) {
+        writeUpdateState(stateDir, previousState);
+        return stoppedByUser
+          ? { updated: false, reason: "service_stopped_by_user", status: checked }
+          : deferred(checked);
+      }
+    }
+    if (activity.active && force) await stopAgents();
+    return null;
+  };
   try {
+    // With a shared npm prefix, even the registry check must wait for both
+    // locks so a contending updater cannot write its state before backing off.
+    if (npmPaths && installContext.writable && installContext.command) {
+      const active = await acquire();
+      if (active) return lockedResult(active);
+    }
+    if (forceCheck) await checkForUpdate({ stateDir, config, fetchFn, force: true, installContext });
+    const checked = lock
+      ? buildUpdateStatus({ config, state: readUpdateState(stateDir), installContext })
+      : cachedUpdateStatus({ stateDir, config, installContext });
+    const completed = completedWhileWaiting(checked);
+    if (completed) return completed;
+    const targetVersion = stagedOnly
+      ? checked.staged_version
+      : checked.update_available ? checked.latest_version : checked.effective_version;
+    if (stagedOnly && (!targetVersion || checked.state !== "ready_to_activate")) {
+      return { updated: false, reason: checked.update_in_progress ? "update_in_progress" : "staged_update_unavailable", status: checked };
+    }
+    if (automatic && checked.failed_versions.includes(targetVersion)) {
+      return { updated: false, reason: "automatic_update_disabled", status: checked };
+    }
+    let effectiveRepair = repair;
+    if (!stagedOnly && !checked.update_available && !effectiveRepair) {
+      const rawState = readUpdateState(stateDir);
+      if (rawState.last_result === "installing" && (lock || !isUpdateLockActive(stateDir))) {
+        return await reconcileCompletedInstall({
+          stateDir,
+          config,
+          installContext,
+          checked,
+          fetchFn,
+          spawnFn,
+          refreshServiceFn,
+          serviceInstalledFn,
+          heldLock: lock,
+          onInstallerSpawn: lock ? setInstallerPid : undefined,
+          keepLocks: () => { releaseLock = false; },
+        });
+      }
+      let integrity = null;
+      if (installContext?.package_root && existsSync(installContext.package_root)) {
+        try {
+          integrity = integrityCheckFn(installContext.package_root, {
+            currentPlatform,
+            loadNative: false,
+            allowFallbackClaude: false,
+          });
+        } catch {}
+      }
+      // Foolproof self-healing: when a user runs `originrouter update` manually
+      // and we detect missing/mismatched runtime dependencies on the current
+      // version, automatically repair them instead of asking for a second command.
+      if (
+        integrity
+        && integrity.ok === false
+        && !automatic
+        && installContext?.command
+        && installContext?.writable
+        && (integrity.missingPackages?.length > 0)
+      ) {
+        effectiveRepair = true;
+      } else {
+        return {
+          updated: false,
+          reason: "already_current",
+          status: checked,
+          ...(integrity ? {
+            integrity_ok: integrity.ok,
+            missing_packages: integrity.missingPackages || [],
+            integrity_summary: integrity.ok ? null : integrity.summary,
+          } : {}),
+        };
+      }
+    }
+    if (!installContext.command) {
+      const error = new Error(
+        "This OriginRouter CLI is running from a source checkout or unsupported installation. Update it with the tool that installed it.",
+      );
+      error.code = "UPDATE_INSTALL_METHOD_UNSUPPORTED";
+      writeUpdateState(stateDir, {
+        last_attempt_at: new Date().toISOString(),
+        last_result: "failed",
+        last_error: error.message,
+        last_failure_kind: "unsupported_install_method",
+      });
+      throw error;
+    }
+    if (automatic && !installContext.writable) {
+      return { updated: false, reason: "install_directory_not_writable", status: checked };
+    }
+    if (!installContext.writable) {
+      const error = new Error(
+        `The global ${installContext.method || "package manager"} install directory is not writable. OriginRouter will not invoke sudo; configure a user-writable global prefix, then run ${installContext.command_string || "the package-manager update command"}.`,
+      );
+      error.code = "EACCES";
+      writeUpdateState(stateDir, {
+        last_attempt_at: new Date().toISOString(),
+        last_result: "failed",
+        last_error: error.message,
+        last_failure_kind: "no_permissions",
+      });
+      throw error;
+    }
+
+    if (!lock) {
+      const active = await acquire(targetVersion);
+      if (active) return lockedResult(active);
+      const completed = completedWhileWaiting(checked);
+      if (completed) return completed;
+    } else {
+      lock.update({ target_version: targetVersion });
+      scopeLock?.update({ target_version: targetVersion });
+    }
+    recordFailure = true;
     if (automatic && isServiceStoppedByUser(stateDir)) {
       return { updated: false, reason: "service_stopped_by_user", status: checked };
     }
@@ -1784,40 +2087,48 @@ export async function installLatestVersion({
       return { updated: false, reason: "service_stopped_by_user", status: checked };
     }
     if (activity.active) {
-      if (!force) {
-        return {
-          updated: false,
-          reason: activity.reason,
-          activity_details: activity.details || null,
-          status: checked,
-        };
-      }
-      lock.setPhase("stopping_agents");
-      forcedStop = await forceStopActivityFn({
-        stateDir,
-        fetchFn,
-        activity,
-        progressStream,
-      });
+      if (!force) return deferred(checked);
     }
+    if (npmPaths) {
+      if (isStagedNpm) lock.setPhase("staging");
+      const { restored } = cleanupStaleNpmUpdateDirs(npmPaths.scopeDir, {
+        binDir: npmPaths.binDir, currentPlatform,
+      });
+      entryExistedBefore ||= restored;
+      versionReadableBefore ||= restored;
+    }
+    if (activity.active && !stagesUpdate) await stopAgents();
     const serviceWasInstalled = serviceInstalledFn();
     // Decide whether the refreshed service should start BEFORE any pre-install
     // stop on Windows can delete daemon.state.json.
-    const shouldStartService = shouldStartServiceAfterUpdate({
+    let shouldStartService = shouldStartServiceAfterUpdate({
       stateDir,
       daemonRunning: activity.daemon_running,
       automatic,
     });
 
-    writeUpdateState(stateDir, {
+    const attempt = {
       last_attempt_at: new Date().toISOString(),
       last_result: "installing",
       target_version: targetVersion,
       last_error: null,
       last_failure_kind: null,
-    });
+    };
+    const previousState = readUpdateState(stateDir);
+    const previousAttempt = Object.fromEntries(Object.keys(attempt).map((key) => [key, previousState[key]]));
+    writeUpdateState(stateDir, attempt);
 
-    let installedVersion;
+    const installer = {
+      spawnFn,
+      timeoutMs: installerTimeoutMs,
+      killGraceMs: installerKillGraceMs,
+      forceKillWaitMs: installerForceKillWaitMs,
+      onSpawn: setInstallerPid,
+      ...(progressStream ? {} : { stdio: ["ignore", "ignore", "pipe"] }),
+      progressStream,
+      signalTarget,
+    };
+
     let previousSlotVersion = null;
     let integrityRepaired = false;
     if (isManaged) {
@@ -1827,7 +2138,13 @@ export async function installLatestVersion({
             smokeTestFn, integrityCheckFn, installerTimeoutMs, installerKillGraceMs,
             installerForceKillWaitMs, progressStream, signalTarget, repair: effectiveRepair,
           });
+      const cancelled = await prepareActivation(checked, previousAttempt);
+      if (cancelled) return cancelled;
+      shouldStartService = shouldStartServiceAfterUpdate({
+        stateDir, daemonRunning: activity.daemon_running, automatic,
+      });
       lock.setPhase("activating");
+      activation.beginSwap();
       const switched = switchManagedSlot(installContext.managed_root, staged.version, {
         platformName: currentPlatform,
         pendingVerification: true,
@@ -1835,67 +2152,72 @@ export async function installLatestVersion({
       integrityRepaired = staged.integrity_repaired;
       installedVersion = switched.version;
       previousSlotVersion = switched.previous_version;
+      swappedOnDisk = true;
       pruneManagedSlots(installContext.managed_root, { keepVersions: [VERSION] });
+    } else if (isStagedNpm) {
+      const stageDir = createNpmStagingDir(npmPaths.scopeDir);
+      try {
+        const verified = await prepareNpmStaging({
+          stageDir, paths: npmPaths, installContext, targetVersion, currentPlatform,
+          smokeTestFn, integrityCheckFn, installer,
+        });
+        const cancelled = await prepareActivation(checked, previousAttempt);
+        if (cancelled) return cancelled;
+        shouldStartService = shouldStartServiceAfterUpdate({
+          stateDir, daemonRunning: activity.daemon_running, automatic,
+        });
+        await stopWindowsService(serviceWasInstalled);
+        lock.setPhase("installing");
+        activation.beginSwap();
+        const swapped = swapStagedNpmInstall({
+          ...npmPaths, stageDir, stagedCliDir: verified.stagedCliDir, currentPlatform, signalTarget: null,
+          deferBackupCleanup: true,
+          verifyInstalled() {
+            lock.setPhase("verifying");
+            installedVersion = readInstalledVersionFn(installContext) || verified.version;
+            assertInstalledVersion(installedVersion, targetVersion, installContext);
+          },
+        });
+        obsoleteBackup = swapped.backupDir;
+        integrityRepaired = verified.healed;
+        swappedOnDisk = true;
+      } catch (error) {
+        if (error?.keep_update_lock) releaseLock = false;
+        throw error;
+      } finally {
+        if (releaseLock) removeDirBestEffort(stageDir);
+      }
     } else {
       const installArgs = installContext.args.map((arg) =>
         arg === "@originrouter/cli@latest" ? `@originrouter/cli@${targetVersion}` : arg);
       const recoveryCommand = [installContext.command, ...installArgs].join(" ");
-      if (currentPlatform === "win32" && serviceWasInstalled) {
-        // Windows cannot remove a loaded native module. Release the old daemon
-        // before npm replaces its directory, then restore its prior running state
-        // through the newly installed CLI below.
-        lock.setPhase("stopping_service");
-        try {
-          await stopServiceFn({ installContext, stateDir, spawnFn });
-          serviceStoppedBeforeInstall = true;
-        } catch (error) {
-          error.message = `Cannot stop the previous background service before updating: ${error.message}`;
-          error.code = "UPDATE_SERVICE_STOP_FAILED";
-          throw error;
-        }
-      }
+      await stopWindowsService(serviceWasInstalled);
       lock.setPhase("installing");
       const installerEnv = buildUpdateInstallerEnv(process.env, {
         npmPrefix: installContext.method === "npm" ? installContext.npm_prefix : null,
         currentPlatform,
       });
+      installerStarted = true;
       await runInstallerWithRetry(installContext.command, installArgs, {
-        spawnFn,
+        ...installer,
         env: installerEnv,
-        timeoutMs: installerTimeoutMs,
-        killGraceMs: installerKillGraceMs,
-        forceKillWaitMs: installerForceKillWaitMs,
-        onSpawn: (child) => lock.setInstallerPid(child?.pid),
+        killGraceMs: installerKillGraceMs ?? 10_000,
         progressLabel: `Installing @originrouter/cli@${targetVersion} with ${installContext.command}`,
-        progressStream,
-        signalTarget,
         interruptMode: "defer-then-force",
         recoveryCommand,
       });
       lock.setPhase("verifying");
       installedVersion = readInstalledVersionFn(installContext);
-      if (!parseSemver(installedVersion) || compareSemver(installedVersion, targetVersion) < 0) {
-        const error = new Error(
-          `The update command completed, but ${targetVersion} could not be verified at ${installContext.package_json_path || installContext.package_root}.`,
-        );
-        error.code = "UPDATE_POST_INSTALL_VERSION_MISMATCH";
-        throw error;
-      }
+      assertInstalledVersion(installedVersion, targetVersion, installContext);
       if (installContext.package_root && existsSync(installContext.package_root)) {
         const healResult = await healMissingPlatformPackages({
+          ...installer,
           packageRoot: installContext.package_root,
           prefixDir: installContext.package_root,
           command: installContext.command,
           currentPlatform,
           env: installerEnv,
-          spawnFn,
           integrityCheckFn,
-          timeoutMs: installerTimeoutMs,
-          killGraceMs: installerKillGraceMs,
-          forceKillWaitMs: installerForceKillWaitMs,
-          onSpawn: (child) => lock.setInstallerPid(child?.pid),
-          progressStream,
-          signalTarget,
         });
         integrityRepaired = healResult.healed;
         if (healResult.integrity && healResult.integrity.ok === false) {
@@ -1909,6 +2231,11 @@ export async function installLatestVersion({
         }
       }
     }
+    if (activation) {
+      // Let Node deliver any OS signal queued during the synchronous switch.
+      await new Promise((resolve) => setImmediate(resolve));
+      activation.abortSignal.throwIfAborted();
+    }
 
     let service_restarted = false;
     let service_refreshed = false;
@@ -1917,24 +2244,20 @@ export async function installLatestVersion({
     if (serviceWasInstalled) {
       lock.setPhase("refreshing_service");
       try {
-        await refreshServiceFn({
-          installContext,
-          stateDir,
-          start: shouldStartService,
-          spawnFn,
-          currentPlatform,
-        });
+        await serviceCommand(refreshServiceFn, { start: shouldStartService });
         service_refreshed = true;
         service_restarted = shouldStartService;
+        serviceStoppedBeforeInstall = false;
       } catch (error) {
-        service_restart_error = String(error?.message || error);
         if (error?.keep_update_lock) releaseLock = false;
+        if (activation?.abortSignal.aborted) throw error;
+        service_restart_error = String(error?.message || error);
       }
     }
     let reopened = null;
     if (forcedStop && (service_restarted || (activity.daemon_running && !serviceWasInstalled))) {
       lock.setPhase("reopening_agents");
-      reopened = await reopenActivityFn({
+      reopened = await agentAction(reopenActivityFn, {
         stateDir,
         fetchFn,
         stopped: forcedStop,
@@ -1986,6 +2309,8 @@ export async function installLatestVersion({
       to_version: targetVersion,
       previous_version: previousSlotVersion,
       atomic_slot: isManaged,
+      staged_swap: isStagedNpm,
+      ...(activation?.signal ? { interrupted_after_swap: activation.signal } : {}),
       waited_for_active_update: waitedForActiveUpdate,
       daemon_was_running: activity.daemon_running,
       service_restarted,
@@ -2008,29 +2333,61 @@ export async function installLatestVersion({
       status: cachedUpdateStatus({ stateDir, config, installContext }),
       state,
     };
-  } catch (error) {
+  } catch (caught) {
+    if (!recordFailure) throw caught;
+    let error = caught;
     if (error?.keep_update_lock) releaseLock = false;
-    if (serviceStoppedBeforeInstall && activity.daemon_running) {
+    if (activation?.beforeSwapSignal && error?.code !== "UPDATE_INTERRUPTED") {
+      error = makeInterruptedError(activation.beforeSwapSignal, { terminationConfirmed: releaseLock });
+    }
+    if (npmPaths && installerStarted && releaseLock) {
+      let restored;
+      try { restored = restoreNpmRetiredInstall(installContext, { currentPlatform }); } catch {}
+      if (restored?.restored) {
+        error.message += ` Previous OriginRouter CLI ${restored.version} was restored automatically.`;
+      } else if (entryExistedBefore && !entryIntact()) {
+        error.message = error.message.split(" If the CLI is incomplete, run:")[0] + " "
+          + npmRecoveryHint(npmPaths.scopeDir, installContext.npm_prefix, currentPlatform);
+      }
+    }
+    if (serviceStoppedBeforeInstall && activity.daemon_running && entryIntact() && !activation?.abortSignal.aborted) {
       // Best-effort restore of the previously running Windows service so an
       // interrupted or failed install does not leave the daemon permanently off.
       try {
-        await startServiceFn({ installContext, stateDir, spawnFn });
-      } catch {}
+        await serviceCommand(startServiceFn);
+      } catch (restoreError) {
+        if (restoreError?.keep_update_lock) releaseLock = false;
+      }
     }
     if (forcedStop && activity.daemon_running) {
       // Best-effort reopen of background sessions we stopped before a failed update.
-      try {
-        await reopenActivityFn({ stateDir, fetchFn, stopped: forcedStop, progressStream });
-      } catch {}
+      if (!entryIntact()) {
+        safeWrite(progressStream, "Skipping Agent session reopen because the installed OriginRouter CLI is incomplete.\n");
+      } else if (!activation?.abortSignal.aborted) {
+        try {
+          await agentAction(reopenActivityFn, { stateDir, fetchFn, stopped: forcedStop, progressStream });
+        } catch {}
+      }
     }
+    const message = String(error?.message || error);
     writeUpdateState(stateDir, {
       last_result: error?.code === "UPDATE_INTERRUPTED" ? "interrupted" : "failed",
-      last_error: String(error?.message || error),
+      last_error: message,
       last_failure_kind: classifyUpdateFailure(error),
+      ...(swappedOnDisk && installedVersion ? {
+        installed_version: installedVersion,
+        installed_at: new Date().toISOString(),
+        service_restart_error: message,
+      } : {}),
     });
     throw error;
   } finally {
-    if (releaseLock) lock.release();
+    removeDirBestEffort(obsoleteBackup);
+    if (releaseLock) {
+      scopeLock?.release();
+      lock?.release();
+    }
+    activation?.release();
   }
 }
 

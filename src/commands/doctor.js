@@ -20,6 +20,8 @@ import {
 } from "../runtime/authContract.js";
 import { getStateDir, readConfig, readDaemonState } from "../persistence/state.js";
 import { liveDaemonPid } from "../daemon/daemonPrimitives.js";
+import { detectInstallContext } from "../update/installContext.js";
+import { findOrphanedNpmUpdateArtifacts } from "../update/npmStaging.js";
 import { checkLinuxSystemdLinger, isServiceInstalled, isServiceStoppedByUser } from "./service.js";
 import {
   detectDuplicateOriginRouterInstalls,
@@ -92,6 +94,7 @@ export async function runDoctorChecks(options = {}) {
       ["windows_powershell_policy", _checkWindowsPowerShellPolicy()],
     ] : []),
     ["cli_installations", _checkDuplicateInstalls()],
+    ["update_staging_health", _checkUpdateLeftovers(options.installContext)],
     ["routes", _checkRoutesConfig(config)],
     ["surety", surety],
     ["gateway", gateway],
@@ -104,6 +107,20 @@ export async function runDoctorChecks(options = {}) {
     return { id, name: check.name, status: check.status, detail: check.detail, action_hint: check.next };
   });
   return { summary, checked_at: new Date().toISOString(), checks };
+}
+
+function _checkUpdateLeftovers(installContext = detectInstallContext()) {
+  const name = "Update staging health";
+  try {
+    const paths = findOrphanedNpmUpdateArtifacts(installContext);
+    if (!paths.length) return { name, status: "pass", detail: "no leftover update directories" };
+    return {
+      name, status: "warn", detail: `found leftover update artifacts: ${paths.join(", ")}`,
+      next: "The next OriginRouter update will try to restore or clean up these artifacts.",
+    };
+  } catch (error) {
+    return { name, status: "warn", detail: `could not inspect update artifacts: ${error.message}` };
+  }
 }
 
 export async function runDoctor(options = {}) {

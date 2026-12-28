@@ -418,6 +418,9 @@ async function runUpdateCommand(action, args, dependencies, internal = false) {
       force,
     });
     if (result.service_restart_error) process.exitCode = 1;
+    else if (result.interrupted_after_swap) {
+      process.exitCode = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[result.interrupted_after_swap] ?? 1;
+    }
     if (result.updated) {
       result.completion = refreshCompletionAfterUpdate({
         shell: dependencies.shell,

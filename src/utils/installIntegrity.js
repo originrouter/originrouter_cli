@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CMD_SHIM_PATTERN, resolveWindowsCommand } from "./spawn.js";
@@ -311,6 +311,7 @@ export function verifyPackageIntegrity(packageRoot = DEFAULT_PACKAGE_ROOT, {
   env = process.env,
   loadNative = currentPlatform === process.platform && currentArch === process.arch,
   allowFallbackClaude = false,
+  isolated = false,
   homeDir = null,
 } = {}) {
   const root = resolve(packageRoot);
@@ -326,10 +327,18 @@ export function verifyPackageIntegrity(packageRoot = DEFAULT_PACKAGE_ROOT, {
   }
 
   const req = createRequire(pkgJsonPath);
+  const canonicalRoot = isolated ? realpathSync(root) : root;
+  const isLocal = (path) => {
+    if (!isolated) return true;
+    if (!path) return false;
+    const rel = relative(canonicalRoot, realpathSync(path));
+    return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+  };
 
   if (deps["better-sqlite3"]) {
     try {
       const resolved = req.resolve("better-sqlite3");
+      if (!isLocal(resolved)) throw new Error("better-sqlite3 resolves outside the staged package");
       if (loadNative) {
         const BetterSqlite3 = req("better-sqlite3");
         if (typeof BetterSqlite3 !== "function") {
@@ -349,8 +358,9 @@ export function verifyPackageIntegrity(packageRoot = DEFAULT_PACKAGE_ROOT, {
   if (deps["node-pty"]) {
     try {
       const resolved = req.resolve("node-pty");
+      if (!isLocal(resolved)) throw new Error("node-pty resolves outside the staged package");
       const ptyPkgDir = resolvePackageDir(root, "node-pty");
-      if (currentPlatform !== "win32" && ptyPkgDir) {
+      if (currentPlatform !== "win32" && ptyPkgDir && isLocal(ptyPkgDir)) {
         const spawnHelper = join(ptyPkgDir, "prebuilds", `${currentPlatform}-${currentArch}`, "spawn-helper");
         if (existsSync(spawnHelper)) {
           try {
@@ -385,13 +395,13 @@ export function verifyPackageIntegrity(packageRoot = DEFAULT_PACKAGE_ROOT, {
       isMusl,
       homeDir,
     });
-    if (!sdk.sdkInstalled) {
+    if (!sdk.sdkInstalled || !isLocal(sdk.sdkInstallPrefix)) {
       checks.push({
         name: "claude-agent-sdk",
         ok: false,
         detail: `${CLAUDE_SDK_PACKAGE} is not installed`,
       });
-    } else if (sdk.source === "bundled") {
+    } else if (sdk.source === "bundled" && isLocal(sdk.bundledBinaryPath)) {
       checks.push({
         name: "claude-agent-sdk",
         ok: true,

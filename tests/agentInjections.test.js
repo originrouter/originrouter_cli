@@ -10,14 +10,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 test("device tool defaults are backward compatible and all-off has no process configuration", () => {
-  assert.deepEqual(deviceToolGroups({}), ["remote_env", "scheduled"]);
+  assert.deepEqual(deviceToolGroups({}), ["remote_env", "scheduled", "drive"]);
   const options = { deviceTools: true, deviceToolGroups: [] };
   assert.equal(agentGatewayMcpConfig("session-a", options), null);
   assert.deepEqual(codexAgentGatewayConfigArgs("session-a", options), []);
   assert.ok(codexAgentGatewayConfigArgs("session-a").every(([key]) => !key.includes("originrouter_device")));
 });
 
-for (const [group, count] of [["remote_env", 7], ["scheduled", 5]]) {
+for (const [group, count, expectsInstructions] of [["remote_env", 7, true], ["scheduled", 5, false], ["drive", 7, true]]) {
   test(`${group} advertises only its tools in a real MCP process`, async () => {
     const options = agentGatewayMcpConfig("session-a", { deviceTools: true, deviceToolGroups: [group] });
     const transport = new StdioClientTransport(options);
@@ -27,7 +27,7 @@ for (const [group, count] of [["remote_env", 7], ["scheduled", 5]]) {
       const { tools } = await client.listTools();
       assert.equal(tools.length, count);
       assert.ok(tools.every(({ name }) => name.startsWith(group + "_")));
-      assert.equal(Boolean(client.getInstructions()), group === "remote_env");
+      assert.equal(Boolean(client.getInstructions()), expectsInstructions);
     } finally {
       await client.close();
     }
@@ -42,7 +42,7 @@ test("validates config, scopes instructions to the selected runtime, and applies
     syncAgy: async (options) => { sync.push(options.remove); },
   });
   await assert.rejects(service.set({}), { code: "invalid_injections" });
-  await service.set({ deviceTools: { remoteEnv: false, scheduled: false }, customInstructions: [
+  await service.set({ deviceTools: { remoteEnv: false, scheduled: false, drive: false }, customInstructions: [
     { id: "a", title: "First", enabled: true, targets: ["claude"], content: "a".repeat(7999) },
     { id: "b", title: "Second", enabled: true, targets: ["claude", "codex"], content: "second" },
   ] });
@@ -69,7 +69,7 @@ test("Disabling AGY devices removes owned MCP entries and preserves a running se
   const service = new AgentInjectionService({
     read: () => ({}), write: () => {}, syncAgy: (options) => configureAgyDeviceMcp({ ...options, home }),
   });
-  await service.set({ deviceTools: { remoteEnv: false, scheduled: false }, customInstructions: [] });
+  await service.set({ deviceTools: { remoteEnv: false, scheduled: false, drive: false }, customInstructions: [] });
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")).mcpServers, { user: { command: "user-tool" } });
   assert.equal(await readFile(forwarder, "utf8"), script);
   await configureAgyDeviceMcp({ home, remove: true, keepForwarder: false });

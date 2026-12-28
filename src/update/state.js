@@ -14,7 +14,6 @@ import { join } from "node:path";
 
 const STATE_FILENAME = "update-state.json";
 const LOCK_FILENAME = "update.lock";
-const RECLAIM_LOCK_FILENAME = "update.lock.reclaim";
 const LOCK_STALE_MS = 15 * 60_000;
 const LOCK_INIT_GRACE_MS = 2_000;
 const RECLAIM_STALE_MS = 10_000;
@@ -118,8 +117,9 @@ export function readUpdateLock(stateDir) {
 export function isUpdateLockActive(stateDir, {
   now = new Date(),
   staleMs = LOCK_STALE_MS,
+  filename = LOCK_FILENAME,
 } = {}) {
-  const path = updateLockPath(stateDir);
+  const path = join(stateDir, filename);
   if (!existsSync(path)) return false;
   const existing = readJson(path);
   const mtimeMs = fileMtimeMs(path);
@@ -206,10 +206,11 @@ export function acquireUpdateLock(stateDir, {
   staleMs = LOCK_STALE_MS,
   targetVersion = null,
   phase = "initializing",
+  filename = LOCK_FILENAME,
 } = {}) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const path = updateLockPath(stateDir);
-  const reclaimPath = join(stateDir, RECLAIM_LOCK_FILENAME);
+  const path = join(stateDir, filename);
+  const reclaimPath = path + ".reclaim";
   const token = randomBytes(16).toString("hex");
   const payload = {
     pid: process.pid,

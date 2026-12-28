@@ -960,7 +960,7 @@ try {
     );
   }
 
-  // POSIX global prefix detection pins npm_config_prefix and checks bin writability.
+  // POSIX global prefix detection stages separately and checks bin writability.
   {
     const prefixRoot = join(root, "posix-prefix");
     const posixPkg = join(prefixRoot, "lib", "node_modules", "@originrouter", "cli");
@@ -978,6 +978,7 @@ try {
     assert.equal(posixCtx.writable, true);
 
     let spawnedEnv;
+    let stagedPrefix;
     const prefixInstallDir = join(root, "prefix-pin");
     writeUpdateState(prefixInstallDir, { latest_version: "9.9.9", latest_channel: "stable" });
     await installLatestVersion({
@@ -985,15 +986,25 @@ try {
       installContext: posixCtx,
       forceCheck: false,
       serviceInstalledFn: () => false,
-      readInstalledVersionFn: () => "9.9.9",
-      spawnFn: (_cmd, _args, options) => {
+      currentPlatform: "darwin",
+      spawnFn: (_cmd, args, options) => {
         spawnedEnv = options.env;
+        assert.ok(args.includes("--global"));
+        stagedPrefix = args[args.indexOf("--prefix") + 1];
+        const stagedCli = join(stagedPrefix, "lib", "node_modules", "@originrouter", "cli");
+        mkdirSync(join(stagedCli, "bin"), { recursive: true });
+        writeFileSync(join(stagedCli, "package.json"), '{"version":"9.9.9"}');
+        writeFileSync(join(stagedCli, "bin", "originrouter.js"), 'console.log("9.9.9");\n');
         const child = new EventEmitter();
         queueMicrotask(() => child.emit("exit", 0, null));
         return child;
       },
     });
-    assert.equal(spawnedEnv.npm_config_prefix, prefixRoot);
+    assert.equal(spawnedEnv.npm_config_prefix, undefined);
+    assert.match(stagedPrefix, /[\\/]@originrouter[\\/]\.or-s-[a-f0-9]{6}$/);
+    assert.equal(readInstalledVersion(posixCtx), "9.9.9");
+    assert.equal(readlinkSync(join(posixBin, "originrouter")),
+      join("..", "lib", "node_modules", "@originrouter", "cli", "bin", "originrouter.js"));
 
     if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
       chmodSync(posixBin, 0o555);

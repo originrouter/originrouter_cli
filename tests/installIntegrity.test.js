@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -357,6 +357,7 @@ test("installLatestVersion reports incomplete deps on already_current and repair
 
     // Manual `or update` automatically self-heals incomplete deps without requiring a second command.
     const repairCalls = [];
+    let stagedCli;
     const repaired = await installLatestVersion({
       stateDir,
       installContext,
@@ -373,9 +374,17 @@ test("installLatestVersion reports incomplete deps on already_current and repair
       }),
       spawnFn: (cmd, args) => {
         repairCalls.push({ cmd, args });
+        if (args.includes("--global")) {
+          const stageDir = args[args.indexOf("--prefix") + 1];
+          stagedCli = join(stageDir, "node_modules", "@originrouter", "cli");
+          cpSync(pkgRoot, stagedCli, { recursive: true });
+          cpSync(join(root, "node_modules", "@anthropic-ai"), join(stagedCli, "node_modules", "@anthropic-ai"),
+            { recursive: true });
+        }
         if (args.includes("@anthropic-ai/claude-agent-sdk-win32-x64@0.3.333")) {
           const prefixIdx = args.indexOf("--prefix");
           const targetPrefix = prefixIdx >= 0 ? args[prefixIdx + 1] : root;
+          assert.equal(realpathSync(targetPrefix), realpathSync(stagedCli));
           const platDir = join(targetPrefix, "node_modules", "@anthropic-ai", "claude-agent-sdk-win32-x64");
           mkdirSync(platDir, { recursive: true });
           writeFileSync(join(platDir, "package.json"), JSON.stringify({
@@ -392,6 +401,8 @@ test("installLatestVersion reports incomplete deps on already_current and repair
     assert.equal(repaired.updated, true);
     assert.equal(repaired.repaired, true);
     assert.equal(repaired.integrity_repaired, true);
+    assert.equal(repaired.staged_swap, true);
+    assert.equal(existsSync(join(pkgRoot, "node_modules", "@anthropic-ai", "claude-agent-sdk-win32-x64", "claude.exe")), true);
     assert.ok(repairCalls.some((c) => c.args.includes("@anthropic-ai/claude-agent-sdk-win32-x64@0.3.333")));
   } finally {
     rmSync(root, { recursive: true, force: true });
