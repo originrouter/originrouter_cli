@@ -119,7 +119,10 @@ test("real offline npm global staging carries nested dependencies and leaves bot
   function run(bin) {
     const options = { encoding: "utf8" };
     return (process.platform === "win32"
-      ? execFileSync(resolveWindowsCmdExe(), ["/d", "/s", "/c", '""' + bin + '.cmd""'], options)
+      ? execFileSync(resolveWindowsCmdExe(), ["/d", "/s", "/c", '""' + bin + '.cmd""'], {
+          ...options,
+          windowsVerbatimArguments: true,
+        })
       : execFileSync(bin, [], options)).trim();
   }
   const dep = join(f.root, "dep");
